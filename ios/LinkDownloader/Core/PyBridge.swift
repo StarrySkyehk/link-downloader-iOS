@@ -129,10 +129,7 @@ final class PyBridge {
         defer { initLock.unlock() }
         if initialized { return }
 
-        var err: NSError?
-        guard PyBridgeRuntime.startRuntime(&err) else {
-            throw err ?? NSError(domain: "PyBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Python 运行时启动失败"])
-        }
+        try PyBridgeRuntime.startRuntime()
         let res = callDict("init", args: [
             "files_dir": StorageManager.pythonFilesDir.path,
             "cache_dir": StorageManager.pythonCacheDir.path,

@@ -126,38 +126,56 @@ final class DownloadTask: ObservableObject, Identifiable {
     @Published var burned: Bool = false
     @Published var coverSaved: Bool = false
 
-    private let lock = NSLock()
-    private var _cancelled = false
-    private var activeCallback: DownloadCallback?
+    private final class CancelBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var callback: DownloadCallback?
 
-    var isCancelledFlag: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _cancelled
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func setCallback(_ cb: DownloadCallback?) {
+            lock.lock()
+            callback = cb
+            if cancelled { cb?.cancelled = true }
+            lock.unlock()
+        }
+
+        func markCancelled() {
+            lock.lock()
+            cancelled = true
+            let cb = callback
+            lock.unlock()
+            cb?.cancelled = true
+        }
+
+        func reset() {
+            lock.lock()
+            cancelled = false
+            callback = nil
+            lock.unlock()
+        }
+    }
+
+    nonisolated private let cancelBox = CancelBox()
+
+    nonisolated var isCancelledFlag: Bool {
+        cancelBox.isCancelled
     }
 
     func setCallback(_ cb: DownloadCallback?) {
-        lock.lock()
-        activeCallback = cb
-        if _cancelled {
-            cb?.cancelled = true
-        }
-        lock.unlock()
+        cancelBox.setCallback(cb)
     }
 
     func markCancelled() {
-        lock.lock()
-        _cancelled = true
-        let cb = activeCallback
-        lock.unlock()
-        cb?.cancelled = true
+        cancelBox.markCancelled()
     }
 
     func resetForRetry() {
-        lock.lock()
-        _cancelled = false
-        activeCallback = nil
-        lock.unlock()
+        cancelBox.reset()
         status = "queued"
         phase = "等待下载…"
         progress = 0
@@ -566,7 +584,6 @@ final class DownloadRepo: ObservableObject {
 
             task.phase = "正在保存…"
             task.progress = 1.0
-            let subfolder = makeSubfolder(mode: folderModeNow, platform: platformNow, uploader: uploaderNow)
             let ext = mediaURL.pathExtension.isEmpty ? (task.option.ext.isEmpty ? "mp4" : task.option.ext) : mediaURL.pathExtension
             let cleanTitle = StorageManager.safeName(titleNow, maxLen: 80)
             let tagPart = tagNow.isEmpty ? "" : " [\(StorageManager.safeName(tagNow, maxLen: 24))]"
