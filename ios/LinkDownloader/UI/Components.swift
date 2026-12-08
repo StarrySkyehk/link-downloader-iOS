@@ -169,10 +169,24 @@ struct RoundIcon: View {
 
 struct PrimaryButton: View {
     let title: String
-    var icon: String? = nil
-    var enabled: Bool = true
-    var fillWidth: Bool = false
+    let icon: String?
+    let enabled: Bool
+    let fillWidth: Bool
     let action: () -> Void
+
+    init(
+        _ title: String,
+        icon: String? = nil,
+        enabled: Bool = true,
+        fillWidth: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.icon = icon
+        self.enabled = enabled
+        self.fillWidth = fillWidth
+        self.action = action
+    }
 
     @Environment(\.palette) private var P
     @Environment(\.typo) private var typo
@@ -203,10 +217,24 @@ struct PrimaryButton: View {
 
 struct OutlineButton: View {
     let title: String
-    var icon: String? = nil
-    var color: Color? = nil
-    var enabled: Bool = true
+    let icon: String?
+    let color: Color?
+    let enabled: Bool
     let action: () -> Void
+
+    init(
+        _ title: String,
+        icon: String? = nil,
+        color: Color? = nil,
+        enabled: Bool = true,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.icon = icon
+        self.color = color
+        self.enabled = enabled
+        self.action = action
+    }
 
     @Environment(\.palette) private var P
     @Environment(\.typo) private var typo
