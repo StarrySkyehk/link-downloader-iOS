@@ -33,8 +33,13 @@ _API = f'https://api.github.com/repos/{REPO}/releases/latest'
 _ASSET = {
     'windows': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-windows(?:-setup\.exe|\.zip)$'),
     'android': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-android\.apk$'),
+    'ios': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-ios\.ipa$'),
 }
-_PLATFORM_TAGS = {'windows': ('电脑版', 'Windows', 'PC', '桌面版'), 'android': ('安卓版', 'Android', '手机版')}
+_PLATFORM_TAGS = {
+    'windows': ('电脑版', 'Windows', 'PC', '桌面版'),
+    'android': ('安卓版', 'Android', '手机版'),
+    'ios': ('iOS版', 'iOS', 'iPhone', '苹果版', '手机版'),
+}
 GROUPS = ('新功能', '改进', '修复')
 
 
@@ -53,7 +58,7 @@ def parse_notes(body, platform):
                     and not lines[i].strip().startswith('###')), len(lines))
         lines = lines[start + 1:end]
     mine = _PLATFORM_TAGS.get(platform, ())
-    others = [t for p, tags in _PLATFORM_TAGS.items() if p != platform for t in tags]
+    others = [t for p, tags in _PLATFORM_TAGS.items() if p != platform for t in tags if t not in mine]
     groups, plain = [], []
     cur = None
     skipping = False
@@ -130,10 +135,11 @@ def _opener(proxy=''):
     return urllib.request.build_opener()
 
 
-def check(platform, current=APP_VERSION, timeout=10, proxy=''):
+def check(platform, current=APP_VERSION, timeout=10, proxy='', repo=REPO):
     """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。"""
-    req = urllib.request.Request(_API, headers={'User-Agent': 'LinkDownloader-update-check',
-                                                'Accept': 'application/vnd.github+json'})
+    api = f'https://api.github.com/repos/{repo}/releases/latest'
+    req = urllib.request.Request(api, headers={'User-Agent': 'LinkDownloader-update-check',
+                                               'Accept': 'application/vnd.github+json'})
     with _opener(proxy).open(req, timeout=timeout) as r:
         data = json.load(r)
     return parse_release(data, platform, current)

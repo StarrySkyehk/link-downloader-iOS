@@ -1,0 +1,104 @@
+name: iOS IPA 构建
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: 编译测试与打包 IPA (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go (pan/go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+
+      - name: 安装 Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 安装 XcodeGen 与查看工具链
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+          go version
+          python3 --version
+
+      - name: 缓存 CPython-Apple-support 压缩包
+        uses: actions/cache@v4
+        with:
+          path: ios/Generated/cache
+          key: py-apple-support-${{ hashFiles('ios/scripts/prepare_deps.sh') }}
+
+      - name: 准备 Python 3.13 框架与纯 Python 依赖
+        run: bash ios/scripts/prepare_deps.sh
+
+      - name: 编译 Go 网盘引擎 (PanEngine.xcframework)
+        run: bash ios/scripts/build_pan_ios.sh
+
+      - name: 生成 Xcode 工程
+        run: xcodegen generate --spec ios/project.yml
+
+      - name: 运行 iOS Simulator 单元测试 (XCTest)
+        run: |
+          SIM_UDID=$(python3 -c '
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          cands = []
+          for rt, devs in sorted(data.get("devices", {}).items()):
+              if "iOS" in rt:
+                  for d in devs:
+                      if "iPhone" in d.get("name", "") and d.get("isAvailable"):
+                          cands.append((rt, d["name"], d["udid"]))
+          assert cands, f"No available iPhone simulator found in {list(data.get(\"devices\", {}).keys())}"
+          print("Selected simulator:", cands[-1], flush=__import__("sys").stderr)
+          print(cands[-1][2])
+          ')
+          echo "Using Simulator UDID=$SIM_UDID"
+          xcodebuild test \
+            -project ios/LinkDownloader.xcodeproj \
+            -scheme LinkDownloader \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES
+
+      - name: 编译 Release 真机应用 (iphoneos arm64)
+        run: |
+          xcodebuild build \
+            -project ios/LinkDownloader.xcodeproj \
+            -scheme LinkDownloader \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath ios/build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: 打包并校验 IPA
+        run: |
+          APP_VER=$(python3 -c "import re; print(re.search(r\"APP_VERSION\s*=\s*'([^']+)'\", open('app/__init__.py').read()).group(1))")
+          bash ios/scripts/package_ipa.sh \
+            ios/build/DerivedData/Build/Products/Release-iphoneos/LinkDownloader.app \
+            "ios/build/LinkDownloader-${APP_VER}-ios.ipa"
+
+      - name: 上传 IPA 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkDownloader-ios-ipa
+          path: ios/build/LinkDownloader-*-ios.ipa
+          if-no-files-found: error
+          retention-days: 30

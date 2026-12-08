@@ -1,0 +1,131 @@
+name: LinkDownloader
+options:
+  bundleIdPrefix: com.videodl
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER: NO
+    ENABLE_BITCODE: NO
+    ALWAYS_SEARCH_USER_PATHS: NO
+
+targets:
+  LinkDownloader:
+    type: application
+    platform: iOS
+    sources:
+      - path: LinkDownloader
+        excludes:
+          - "Info.plist"
+      - path: Generated/pycore
+        type: folder
+        buildPhase: resources
+      - path: Generated/app_packages
+        type: folder
+        buildPhase: resources
+      - path: Generated/ios_python
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.videodl.ios
+        PRODUCT_NAME: LinkDownloader
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: LinkDownloader/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: LinkDownloader/Bridge/LinkDownloader-Bridging-Header.h
+        ENABLE_TESTABILITY: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+        "HEADER_SEARCH_PATHS[sdk=iphoneos*]":
+          - "$(inherited)"
+          - "$(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64/Python.framework/Headers"
+          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64/Headers"
+        "HEADER_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(inherited)"
+          - "$(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64_x86_64-simulator/Python.framework/Headers"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64-simulator/Python.framework/Headers"
+          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64-simulator/Headers"
+        "FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]":
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64"
+        "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64_x86_64-simulator"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64-simulator"
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]":
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64-simulator"
+    dependencies:
+      - framework: Vendor/Python.xcframework
+        embed: true
+      - framework: Vendor/PanEngine.xcframework
+        embed: false
+      - sdk: JavaScriptCore.framework
+      - sdk: AVFoundation.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Photos.framework
+      - sdk: PhotosUI.framework
+      - sdk: WebKit.framework
+      - sdk: Security.framework
+      - sdk: CryptoKit.framework
+      - sdk: UserNotifications.framework
+      - sdk: QuickLook.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: AuthenticationServices.framework
+      - sdk: Network.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: libresolv.tbd
+      - sdk: libsqlite3.tbd
+      - sdk: libz.tbd
+    postBuildScripts:
+      - name: Embed Python Stdlib and Frameworks
+        basedOnDependencyAnalysis: false
+        script: |
+          bash "$PROJECT_DIR/scripts/embed_python.sh"
+
+  LinkDownloaderTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: LinkDownloaderTests
+    dependencies:
+      - target: LinkDownloader
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.videodl.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/LinkDownloader.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LinkDownloader"
+        "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64_x86_64-simulator"
+          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64-simulator"
+
+schemes:
+  LinkDownloader:
+    build:
+      targets:
+        LinkDownloader: all
+        LinkDownloaderTests: [test]
+    test:
+      config: Debug
+      targets:
+        - LinkDownloaderTests

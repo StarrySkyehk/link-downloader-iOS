@@ -64,3 +64,13 @@ pan/internal/provider/telegram/builtin/api.txt
 
 # 开发交接记录（本地用，含测试账号/链接说明）
 /开发交接/
+
+# iOS generated dependencies and build outputs
+/ios/Vendor/
+/ios/Generated/
+/ios/LinkDownloader.xcodeproj/
+/ios/build/
+*.ipa
+*.xcarchive
+xcuserdata/
+
