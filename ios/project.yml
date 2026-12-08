@@ -45,32 +45,6 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-ObjC"
-        "HEADER_SEARCH_PATHS[sdk=iphoneos*]":
-          - "$(inherited)"
-          - "$(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64/Python.framework/Headers"
-          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64/Headers"
-        "HEADER_SEARCH_PATHS[sdk=iphonesimulator*]":
-          - "$(inherited)"
-          - "$(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64_x86_64-simulator/Python.framework/Headers"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64-simulator/Python.framework/Headers"
-          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64_x86_64-simulator/Headers"
-          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64-simulator/Headers"
-        "FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]":
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64"
-        "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]":
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64_x86_64-simulator"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64-simulator"
-        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]":
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64"
-        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64_x86_64-simulator"
-          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64-simulator"
     dependencies:
       - framework: Vendor/Python.xcframework
         embed: true
@@ -116,10 +90,6 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         BUNDLE_LOADER: "$(TEST_HOST)"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/LinkDownloader.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LinkDownloader"
-        "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]":
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64_x86_64-simulator"
-          - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64-simulator"
 
 schemes:
   LinkDownloader:
