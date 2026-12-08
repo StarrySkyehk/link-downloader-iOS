@@ -111,9 +111,9 @@ final class LinkDownloaderTests: XCTestCase {
         XCTAssertTrue(detectedPan.contains { ($0["provider"] as? String) == "baidu" })
 
         let detectedTg = await Task.detached {
-            PanEngine.shared.detect(text: "https://t.me/telegram/123")
+            PanEngine.shared.tgDetect(text: "https://t.me/telegram/123")
         }.value
-        XCTAssertTrue(detectedTg.contains { ($0["provider"] as? String) == "telegram" })
+        XCTAssertFalse(detectedTg.isEmpty)
 
         let (accRes, accErr) = await eng.callAsync("accounts")
         XCTAssertEqual(accErr, "")

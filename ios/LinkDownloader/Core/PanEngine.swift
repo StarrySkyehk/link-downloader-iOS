@@ -204,6 +204,15 @@ final class PanEngine: ObservableObject {
         return arr
     }
 
+    nonisolated func tgDetect(text: String) -> [[String: Any]] {
+        let (r, e) = callBlocking("tgDetect", params: ["text": text])
+        guard e.isEmpty, let dict = r as? [String: Any],
+              let arr = dict["shares"] as? [[String: Any]] else {
+            return []
+        }
+        return arr
+    }
+
     func handleEventLine(_ line: String) {
         guard let data = line.data(using: .utf8),
               let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {

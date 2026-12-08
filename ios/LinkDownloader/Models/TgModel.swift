@@ -65,7 +65,7 @@ func tgKindIcon(_ kind: String, _ name: String) -> String {
 
 @MainActor
 final class TgItem: ObservableObject, Identifiable {
-    let id: Int64
+    let id: String
     let kind: String
     let name: String
     let title: String
@@ -82,12 +82,20 @@ final class TgItem: ObservableObject, Identifiable {
     @Published var open: Bool = false
 
     init(dict: [String: Any]) {
-        self.id = (dict["id"] as? NSNumber)?.int64Value ?? 0
+        let parsedId: String
+        if let s = dict["id"] as? String {
+            parsedId = s
+        } else if let n = dict["id"] as? NSNumber {
+            parsedId = n.stringValue
+        } else {
+            parsedId = ""
+        }
+        self.id = parsedId
         self.kind = (dict["kind"] as? String) ?? "file"
         let n = (dict["name"] as? String) ?? ""
         self.name = n
         let t = (dict["title"] as? String) ?? ""
-        self.title = t.isEmpty ? (n.isEmpty ? "文件 #\(id)" : n) : t
+        self.title = t.isEmpty ? (n.isEmpty ? "文件 #\(parsedId)" : n) : t
         self.caption = (dict["caption"] as? String) ?? ""
         self.size = (dict["size"] as? NSNumber)?.int64Value ?? 0
         self.duration = (dict["duration"] as? NSNumber)?.intValue ?? 0
@@ -138,7 +146,7 @@ final class TgShare: ObservableObject, Identifiable {
     var saveDir: String = ""
     var reqId: Int64 = 0
     var scanReqId: Int64 = 0
-    var byId: [Int64: TgItem] = [:]
+    var byId: [String: TgItem] = [:]
 
     init(detected: [String: Any]) {
         self.detected = detected
@@ -160,7 +168,7 @@ final class TgShare: ObservableObject, Identifiable {
     }
 
     func picked() -> [TgItem] {
-        byId.values.filter { $0.checked }.sorted { $0.id > $1.id }
+        byId.values.filter { $0.checked }.sorted { (Int64($0.id) ?? 0) > (Int64($1.id) ?? 0) }
     }
 
     func messageUrl(_ item: TgItem) -> String {
@@ -234,7 +242,7 @@ final class TgModel: ObservableObject {
         let prevTg = eng.onTgScanProgress
         eng.onTgScanProgress = { [weak self] data in
             prevTg?(data)
-            guard let o = data as? [String: Any] else { return }
+            let o = data
             let sid = (o["sessionId"] as? String) ?? ""
             let msg = (o["message"] as? String) ?? ""
             let scanned = (o["scanned"] as? NSNumber)?.intValue ?? 0
@@ -295,12 +303,7 @@ final class TgModel: ObservableObject {
         s.scans.removeAll()
         s.byId.removeAll()
 
-        var params: [String: Any] = ["url": s.url]
-        if let kind = s.detected["kind"] as? String { params["kind"] = kind }
-        if !s.username.isEmpty { params["username"] = s.username }
-        if s.channelId > 0 { params["channel"] = s.channelId }
-
-        s.reqId = PanEngine.shared.call("openShare", params: params) { [weak self, weak s] res, err in
+        s.reqId = PanEngine.shared.call("tgOpen", params: ["url": s.url]) { [weak self, weak s] res, err in
             guard let self, let s else { return }
             s.reqId = 0
             if !err.isEmpty {

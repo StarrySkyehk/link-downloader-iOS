@@ -44,7 +44,7 @@ patch_sim_archive() {
     for obj in *.o; do
       [ -f "$obj" ] || continue
       info=$(xcrun vtool -show-build "$obj" 2>/dev/null || true)
-      if echo "$info" | grep -q "platform IOS$" || echo "$info" | grep -q "platform 2$"; then
+      if echo "$info" | grep -Eq "platform (IOS|2)([^A-Z0-9_]|$)"; then
         xcrun vtool -set-build-version iossim 16.0 16.0 -replace -output "$obj.patched" "$obj"
         mv "$obj.patched" "$obj"
         patched=$((patched + 1))

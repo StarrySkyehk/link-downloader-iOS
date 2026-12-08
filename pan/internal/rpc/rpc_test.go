@@ -99,7 +99,7 @@ func TestRPCEngineLifecycle(t *testing.T) {
 
 	// 2. detect (Baidu, Quark, 123Pan, Mega, Magnet)
 	sample := "https://pan.baidu.com/s/1abcDEF 提取码: ab12 https://pan.quark.cn/s/999888 " +
-		"https://www.123pan.com/s/abcd-1234 https://mega.nz/file/abc#xyz " +
+		"https://www.123pan.com/s/abcd-1234 https://mega.nz/file/Zk3mQ9pL#Xq1_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-Ab " +
 		"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
 	reqBytes, _ := json.Marshal(map[string]any{
 		"id":     2,

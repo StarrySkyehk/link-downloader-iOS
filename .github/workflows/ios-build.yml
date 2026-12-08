@@ -76,18 +76,15 @@ jobs:
           path: ios/Generated/cache
           key: py-apple-support-${{ hashFiles('ios/scripts/prepare_deps.sh') }}
 
-      - name: 准备 Python 3.13 框架与纯 Python 依赖
+      - name: 准备 Python 3.13 与 Go 网盘引擎依赖
         run: bash ios/scripts/prepare_deps.sh
-
-      - name: 编译 Go 网盘引擎 (PanEngine.xcframework)
-        run: bash ios/scripts/build_pan_ios.sh
 
       - name: 生成 Xcode 工程
         run: xcodegen generate --spec ios/project.yml
 
       - name: 运行 iOS Simulator 单元测试 (XCTest)
         run: |
-          SIM_UDID=$(python3 -c '
+          SIM_UDID=$(python3 - <<'PY'
           import json, subprocess, sys
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
           cands = []
@@ -96,10 +93,12 @@ jobs:
                   for d in devs:
                       if "iPhone" in d.get("name", "") and d.get("isAvailable"):
                           cands.append((rt, d["name"], d["udid"]))
-          assert cands, f"No available iPhone simulator found in {list(data.get(\"devices\", {}).keys())}"
+          if not cands:
+              raise SystemExit("No available iPhone simulator found in " + str(list(data.get("devices", {}).keys())))
           print("Selected simulator:", cands[-1], file=sys.stderr)
           print(cands[-1][2])
-          ')
+          PY
+          )
           echo "Using Simulator UDID=$SIM_UDID"
           xcodebuild test \
             -project ios/LinkDownloader.xcodeproj \

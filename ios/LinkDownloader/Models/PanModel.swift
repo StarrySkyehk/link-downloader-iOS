@@ -238,7 +238,7 @@ final class PanModel: ObservableObject {
         let prevAdd = eng.onAddProgress
         eng.onAddProgress = { [weak self] data in
             prevAdd?(data)
-            guard let o = data as? [String: Any] else { return }
+            let o = data
             let sid = (o["sessionId"] as? String) ?? ""
             let msg = (o["message"] as? String) ?? (o["phase"] as? String) ?? ""
             Task { @MainActor in
@@ -250,7 +250,7 @@ final class PanModel: ObservableObject {
         let prevList = eng.onListProgress
         eng.onListProgress = { [weak self] data in
             prevList?(data)
-            guard let o = data as? [String: Any] else { return }
+            let o = data
             let sid = (o["sessionId"] as? String) ?? ""
             let dirId = (o["dirId"] as? String) ?? ""
             let msg = (o["message"] as? String) ?? ""
@@ -325,8 +325,8 @@ final class PanModel: ObservableObject {
         s.treeAsked.removeAll()
         s.autoOpen.removeAll()
 
-        var params: [String: Any] = ["url": s.shareUrl]
-        if !s.code.isEmpty { params["code"] = s.code }
+        var params: [String: Any] = ["link": s.detected]
+        if !s.code.isEmpty { params["pwd"] = s.code }
 
         s.reqId = PanEngine.shared.call("openShare", params: params) { [weak self, weak s] res, err in
             guard let self, let s else { return }

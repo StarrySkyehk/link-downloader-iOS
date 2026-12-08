@@ -978,10 +978,10 @@ final class AppViewModel: ObservableObject {
             }
 
             if PanEngine.shared.alive {
-                let detected = await Task.detached(priority: .userInitiated) {
-                    PanEngine.shared.detect(text: text)
+                let (panList, tgList) = await Task.detached(priority: .userInitiated) {
+                    (PanEngine.shared.detect(text: text), PanEngine.shared.tgDetect(text: text))
                 }.value
-                for d in detected {
+                for d in panList {
                     let prov = (d["provider"] as? String) ?? ""
                     if let raw = d["raw"] as? String, !raw.isEmpty { claimedRaw.insert(raw) }
                     if let u = d["url"] as? String, !u.isEmpty { claimedRaw.insert(u) }
@@ -990,6 +990,11 @@ final class AppViewModel: ObservableObject {
                     } else if !prov.isEmpty {
                         detectedPan.append(d)
                     }
+                }
+                for d in tgList {
+                    if let raw = d["raw"] as? String, !raw.isEmpty { claimedRaw.insert(raw) }
+                    if let u = d["url"] as? String, !u.isEmpty { claimedRaw.insert(u) }
+                    detectedTg.append(d)
                 }
             }
 
