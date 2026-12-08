@@ -28,9 +28,21 @@ fi
 TARGET_LIB="$CODESIGNING_FOLDER_PATH/python/lib"
 mkdir -p "$TARGET_LIB"
 
+if [ "${EFFECTIVE_PLATFORM_NAME:-}" = "-iphonesimulator" ]; then
+  BUILD_ARCH="${CURRENT_ARCH:-${ARCHS:-$(uname -m)}}"
+  BUILD_ARCH="${BUILD_ARCH%% *}"
+  if [ "$BUILD_ARCH" = "undefined_arch" ] || [ -z "$BUILD_ARCH" ]; then
+    BUILD_ARCH="$(uname -m)"
+  fi
+else
+  BUILD_ARCH="arm64"
+fi
+
 if [ -d "$XCFW/lib" ]; then
   rsync -au --delete "$XCFW/lib/" "$TARGET_LIB/" --exclude 'libpython*.dylib'
-  if [ -d "$XCFW/$SLICE_FOLDER/lib-arm64" ]; then
+  if [ -d "$XCFW/$SLICE_FOLDER/lib-$BUILD_ARCH" ]; then
+    rsync -au "$XCFW/$SLICE_FOLDER/lib-$BUILD_ARCH/" "$TARGET_LIB/" --exclude 'libpython*.dylib'
+  elif [ -d "$XCFW/$SLICE_FOLDER/lib-arm64" ] && [ "$BUILD_ARCH" = "arm64" ]; then
     rsync -au "$XCFW/$SLICE_FOLDER/lib-arm64/" "$TARGET_LIB/" --exclude 'libpython*.dylib'
   elif [ -d "$XCFW/$SLICE_FOLDER/lib" ]; then
     rsync -au "$XCFW/$SLICE_FOLDER/lib/" "$TARGET_LIB/" --exclude 'libpython*.dylib'

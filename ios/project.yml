@@ -55,6 +55,7 @@ targets:
           - "$(BUILT_PRODUCTS_DIR)/Python.framework/Headers"
           - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64_x86_64-simulator/Python.framework/Headers"
           - "$(PROJECT_DIR)/Vendor/Python.xcframework/ios-arm64-simulator/Python.framework/Headers"
+          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64_x86_64-simulator/Headers"
           - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64-simulator/Headers"
         "FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]":
           - "$(inherited)"
@@ -68,6 +69,7 @@ targets:
           - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64"
         "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
           - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64_x86_64-simulator"
           - "$(PROJECT_DIR)/Vendor/PanEngine.xcframework/ios-arm64-simulator"
     dependencies:
       - framework: Vendor/Python.xcframework

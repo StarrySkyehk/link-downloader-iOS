@@ -9,9 +9,42 @@ on:
   workflow_dispatch:
 
 jobs:
+  check-core:
+    name: Python 离线测试与 Go 网盘引擎检查 (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 安装 Go (pan/go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+
+      - name: Python 语法与单元测试
+        run: |
+          python -m pip install -q requests
+          python -m compileall -q app android/app/src/main/python ios/python tools
+          python tools/test_app_update.py
+          python tools/test_core_offline.py
+
+      - name: Go 代码格式、静态检查与单元测试
+        working-directory: pan
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet -tags nowebtorrent,purego_utp ./...
+          go test -tags nowebtorrent,purego_utp ./...
+
   build-ios:
     name: 编译测试与打包 IPA (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 45
 
     steps:
@@ -32,6 +65,7 @@ jobs:
       - name: 安装 XcodeGen 与查看工具链
         run: |
           brew install xcodegen
+          uname -m
           xcodebuild -version
           go version
           python3 --version
@@ -54,7 +88,7 @@ jobs:
       - name: 运行 iOS Simulator 单元测试 (XCTest)
         run: |
           SIM_UDID=$(python3 -c '
-          import json, subprocess
+          import json, subprocess, sys
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
           cands = []
           for rt, devs in sorted(data.get("devices", {}).items()):
@@ -63,7 +97,7 @@ jobs:
                       if "iPhone" in d.get("name", "") and d.get("isAvailable"):
                           cands.append((rt, d["name"], d["udid"]))
           assert cands, f"No available iPhone simulator found in {list(data.get(\"devices\", {}).keys())}"
-          print("Selected simulator:", cands[-1], flush=__import__("sys").stderr)
+          print("Selected simulator:", cands[-1], file=sys.stderr)
           print(cands[-1][2])
           ')
           echo "Using Simulator UDID=$SIM_UDID"
