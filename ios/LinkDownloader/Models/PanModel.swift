@@ -98,7 +98,7 @@ final class PanShare: ObservableObject, Identifiable {
         let p = (detected["provider"] as? String) ?? ""
         self.provider = p
         self.providerName = PAN_PROVIDERS[p] ?? p
-        self.code = (detected["code"] as? String) ?? ""
+        self.code = (detected["pwd"] as? String) ?? (detected["code"] as? String) ?? ""
         self.title = (detected["title"] as? String) ?? shareUrl
     }
 }

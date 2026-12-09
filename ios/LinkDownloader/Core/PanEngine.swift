@@ -206,11 +206,14 @@ final class PanEngine: ObservableObject {
 
     nonisolated func tgDetect(text: String) -> [[String: Any]] {
         let (r, e) = callBlocking("tgDetect", params: ["text": text])
-        guard e.isEmpty, let dict = r as? [String: Any],
-              let arr = dict["shares"] as? [[String: Any]] else {
-            return []
+        guard e.isEmpty else { return [] }
+        if let arr = r as? [[String: Any]] {
+            return arr
         }
-        return arr
+        if let dict = r as? [String: Any], let arr = dict["shares"] as? [[String: Any]] {
+            return arr
+        }
+        return []
     }
 
     func handleEventLine(_ line: String) {
