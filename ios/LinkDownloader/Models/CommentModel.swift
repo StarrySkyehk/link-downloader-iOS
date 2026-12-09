@@ -145,6 +145,7 @@ func saveCommentFiles(_ r: [String: Any]) throws -> CommentResult {
     )
 }
 
+@MainActor
 func commentEstimate(job: CommentJob, opts: CommentOpts, hasKey: Bool) -> String {
     let count = job.count
     if count <= 0 {

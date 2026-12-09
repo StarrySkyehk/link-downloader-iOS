@@ -720,9 +720,10 @@ final class AppViewModel: ObservableObject {
     }
 
     func chooseConnections(_ n: Int) {
-        connections = min(32, max(1, n))
-        ud.set(connections, forKey: "connections")
-        Task.detached { PyBridge.shared.setConnections(self.connections) }
+        let clamped = min(32, max(1, n))
+        connections = clamped
+        ud.set(clamped, forKey: "connections")
+        Task.detached { PyBridge.shared.setConnections(clamped) }
     }
 
     func chooseCodecPref(_ pref: String) {
@@ -1233,8 +1234,8 @@ final class AppViewModel: ObservableObject {
         let videos = unlocked.filter { options[$0].kind == "video" }
         guard !videos.isEmpty else { return unlocked[0] }
         if targetRes <= 0 { return videos[0] }
-        if let exact = videos.first(where: { $0.res == targetRes }) { return exact }
-        if let below = videos.first(where: { $0.res > 0 && $0.res <= targetRes }) { return below }
+        if let exact = videos.first(where: { options[$0].res == targetRes }) { return exact }
+        if let below = videos.first(where: { options[$0].res > 0 && options[$0].res <= targetRes }) { return below }
         return videos.last ?? unlocked[0]
     }
 
@@ -1520,13 +1521,14 @@ final class AppViewModel: ObservableObject {
             for (k, v) in cntRaw {
                 if let n = v as? NSNumber { cntMap[k] = n.intValue }
             }
+            let counts = cntMap
 
             await MainActor.run {
                 if let dlList { self.history = dlList }
                 if let plList { self.parses = plList }
                 self.recent = recList
                 self.sections = secs
-                self.parseCounts = cntMap
+                self.parseCounts = counts
                 if self.historySection >= 0 && !secs.contains(where: { $0.id == self.historySection }) {
                     self.historySection = -1
                 }
@@ -1733,12 +1735,13 @@ final class AppViewModel: ObservableObject {
 
     func checkCoreLatest(silent: Bool = false, autoApply: Bool = false) {
         let ch = coreChannel
+        let curYtVer = core.ytDlpVersion
         Task.detached(priority: .utility) {
             await self.awaitReady()
             let r = PyBridge.shared.coreLatest(channel: ch)
             let err = (r["error"] as? String) ?? ""
             let latest = (r["latest"] as? String) ?? (r["version"] as? String) ?? ""
-            let hasUp = (r["newer"] as? Bool) ?? (r["has_update"] as? Bool) ?? (!latest.isEmpty && latest != self.core.ytDlpVersion)
+            let hasUp = (r["newer"] as? Bool) ?? (r["has_update"] as? Bool) ?? (!latest.isEmpty && latest != curYtVer)
             await MainActor.run {
                 if !err.isEmpty {
                     if !silent { self.toast("检查内核更新失败：\(err)") }
