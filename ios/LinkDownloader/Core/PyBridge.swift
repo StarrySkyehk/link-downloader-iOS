@@ -129,7 +129,7 @@ final class PyBridge {
         defer { initLock.unlock() }
         if initialized { return }
 
-        try PyBridgeRuntime.startRuntime()
+        try PyBridgeRuntime.start()
         let res = callDict("init", args: [
             "files_dir": StorageManager.pythonFilesDir.path,
             "cache_dir": StorageManager.pythonCacheDir.path,
