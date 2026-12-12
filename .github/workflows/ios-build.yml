@@ -8,6 +8,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+  actions: read
+
 jobs:
   check-core:
     name: Python 离线测试与 Go 网盘引擎检查 (Ubuntu)
@@ -135,3 +139,59 @@ jobs:
           path: ios/build/LinkDownloader-*-ios.ipa
           if-no-files-found: error
           retention-days: 30
+
+  publish-release:
+    name: 发布 GitHub Release (IPA)
+    needs: [check-core, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 下载 IPA 构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: LinkDownloader-ios-ipa
+          path: dist-ipa
+
+      - name: 校验并发布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          IPA_FILE=$(ls dist-ipa/LinkDownloader-*-ios.ipa | head -n 1)
+          test -f "$IPA_FILE"
+          unzip -tq "$IPA_FILE"
+          export IPA_NAME="$(basename "$IPA_FILE")"
+          export SHA="$(sha256sum "$IPA_FILE" | awk '{print $1}')"
+          export SIZE="$(stat -c '%s' "$IPA_FILE")"
+          NOTES_FILE="/tmp/release-notes.md"
+          python3 - <<'PY' > "$NOTES_FILE"
+          import os, textwrap
+          print(textwrap.dedent(f"""\
+          ## 更新内容
+          ### 新功能
+          - [iOS版] 全新原生 **iOS 16+ SwiftUI** 客户端，支持浅色 / 深色 / OLED 纯黑三套主题、Spark Drop 品牌动效、VDSans / VDSerif 字体与自定义字体导入。
+          - [iOS版] 进程内嵌入 **CPython 3.13** + `yt-dlp` + `yt-dlp-ejs` + **JavaScriptCore**，支持多平台视频 / 图文 / 剧集与 B站收藏夹解析。
+          - [iOS版] 进程内集成 **Go 网盘 / BT / Telegram 引擎 (`PanEngine.xcframework`)**，支持百度网盘、夸克网盘、123 云盘、Mega、Magnet/Torrent 与 Telegram 频道下载。
+          - [iOS版] 原生 `AVFoundation` / `VideoToolbox` 硬件探测、TS→MP4 无损封装与 60/120fps B站弹幕烧录；支持评论抓取、历史管理、系统「文件」与「照片」相册保存、URL Scheme 与共享菜单入口。
+
+          ## 安装说明
+          - 适用系统：**iOS 16.0+**（arm64 真机）。
+          - 下载附件 `{os.environ["IPA_NAME"]}` 后，可使用 **AltStore / SideStore / Sideloadly / TrollStore** 或 Xcode 重签名并安装到设备。
+          - 文件大小：`{os.environ["SIZE"]}` bytes | SHA-256：`{os.environ["SHA"]}`
+          - CI 构建记录：{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}/actions/runs/{os.environ["GITHUB_RUN_ID"]}
+          """).strip())
+          PY
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA_FILE" --clobber
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" "$IPA_FILE" \
+              --verify-tag \
+              --title "${TAG}：原生 iOS 16+ SwiftUI 客户端" \
+              --notes-file "$NOTES_FILE"
+          fi
+
