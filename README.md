@@ -381,6 +381,14 @@ B站片段的弹幕会自动对齐到片段时间（弹幕版照常生成）；�
 - **出错详情**：鼠标悬停在红色错误上可以看到原始信息；左下角头像菜单 →「查看日志」有完整记录，数据目录的 `logs\app.log` 里也有。
   日志里的签名参数、登录 Cookie 和 Windows 用户名已经打码，可以放心复制出来反馈问题。
 
+## iOS 版（iPhone / iPad）
+
+- **安装包获取**：在仓库 Actions 的 **iOS IPA 构建**工作流下载最新生成的 `LinkDownloader-x.y.z-ios.ipa`（或 Releases 页面下载），用 AltStore / SideStore / Sideloadly / TrollStore 或 Xcode 安装到 iOS 16+ 设备。
+- **内置引擎**：App 进程内直接嵌入 **CPython 3.13 + yt-dlp + JavaScriptCore**（YouTube 验证）、**Go `pan` 网盘 / BT / Telegram 引擎**（`PanEngine.xcframework`）、以及 **AVFoundation / VideoToolbox** 无损音视频合并与 60/120fps B站弹幕烧录；无需越狱，也无需单独安装外部运行库。
+- **文件保存位置**：下载的视频、音频、字幕、网盘文件、Telegram 媒体、BT 种子内容与评论存档保存在系统「**文件**」App 的 **我的 iPhone → 链接解析下载器**（同时可选自动存入系统「**照片**」相册的「链接解析下载器」相簿）。
+- **快捷入口**：支持通过系统「共享」菜单发送链接、`.torrent` 种子或 `cookies.txt` 到本应用，也支持 URL Scheme：`linkdownloader://?url=链接`。
+- **云端构建 IPA**：提交到 GitHub 后，`.github/workflows/ios-build.yml` 会在 macOS runner 上自动准备 Python 3.13 框架、编译 Go `PanEngine.xcframework`、生成 Xcode 工程、运行 Simulator XCTest 并打包签名验证后的 `.ipa`。
+
 ## 目录结构
 
 ```
@@ -388,8 +396,9 @@ app\            程序源码（gui.py 界面，core.py 视频解析/下载核心
                 browser.py / site_login.py 网站登录用的浏览器，page_sniff.py / sniffer.py 网页资源嗅探，secure_store.py 登录信息加密，
                 core_update.py / runtime_update.py / app_update.py 内核、Deno、软件本身的更新）
 android\        安卓版（Kotlin + Compose；Python 核心和电脑版共用 app\ 里的几个模块，构建时同步过去）
+ios\            iOS 版（SwiftUI + Embedded CPython 3.13 + JavaScriptCore + Go PanEngine.xcframework；macOS CI 自动打包 IPA）
 tools\          自检和单元测试（check_links.py 解析自检，test_app_update.py 发布说明解析和安装包校验的测试）
-pan\            网盘下载核心（Go，原 PanDL）：internal\ 各网盘适配与下载引擎，cmd\pan-engine 给界面用的后台进程，docs\ 设计与交接记录
+pan\            网盘下载核心（Go，原 PanDL）：internal\ 各网盘适配与下载引擎，cmd\pan-engine 与 cmd\pan-ios，docs\ 设计与交接记录
 编译网盘引擎.bat  编译 pan\bin\pan-engine.exe（需要 Go）
 测试解析.bat    解析自检（tools\check_links.py）
 ffmpeg\         合并音视频、转 MP3 用的 ffmpeg（来自 github.com/yt-dlp/FFmpeg-Builds）
@@ -424,12 +433,12 @@ pan\            网盘账号（加密）、网盘下载任务和设置
 
 ## 发布流程（开发用）
 
-1. 改版本号：`app\__init__.py` 的 `APP_VERSION`、`android\app\build.gradle.kts` 的 `versionName` / `versionCode`
+1. 改版本号：`app\__init__.py` 的 `APP_VERSION`、`android\app\build.gradle.kts` 的 `versionName` / `versionCode`、`ios\LinkDownloader\Info.plist` 的 `CFBundleShortVersionString`
    （安装包的版本号由 `打包.bat` 传给 `installer.iss`）。
-2. 跑 `测试解析.bat`、`.venv\Scripts\python.exe tools\test_app_update.py` 和 `.venv\Scripts\python.exe tools\test_core_offline.py`，再 `打包.bat` 生成电脑版的安装包和免安装版 zip（都在 `dist\installer`；程序文件夹里发现设置、登录、历史这类个人数据时不生成 zip），安卓用 `gradlew assembleRelease`。
+2. 跑 `测试解析.bat`、`.venv\Scripts\python.exe tools\test_app_update.py` 和 `.venv\Scripts\python.exe tools\test_core_offline.py`，再 `打包.bat` 生成电脑版的安装包和免安装版 zip（都在 `dist\installer`；程序文件夹里发现设置、登录、历史这类个人数据时不生成 zip），安卓用 `gradlew assembleRelease`，iOS 由 macOS GitHub Actions 工作流自动测试并生成 `LinkDownloader-x.y.z-ios.ipa`。
    安卓构建要一个 Python 3.13 来装依赖：在 `android\local.properties` 里写 `chaquopy.buildPython=Python 的路径`（或者设环境变量 `CHAQUOPY_BUILD_PYTHON`；都不写时 Chaquopy 自己找 `py -3.13`），不用改 Gradle 脚本。
    离线测试和网盘引擎的 `go test` 在 GitHub 上每次推送、每个 Pull Request 都会自动跑（仓库的 Actions 页面看结果）。
-3. 在 GitHub 新建 Release，上传 `LinkDownloader-x.y.z-windows-setup.exe`、`LinkDownloader-x.y.z-windows.zip`、`LinkDownloader-x.y.z-android.apk`
+3. 在 GitHub 新建 Release，上传 `LinkDownloader-x.y.z-windows-setup.exe`、`LinkDownloader-x.y.z-windows.zip`、`LinkDownloader-x.y.z-android.apk`、`LinkDownloader-x.y.z-ios.ipa`
    （文件名里的版本号就是软件判断有没有新版的依据；电脑版和安卓版可以不同时更新）。
    安装包的 sha256 由 GitHub 自动算出（API 里的 `digest`），软件内更新靠它校验，不需要另外上传校验文件。
 4. **发布说明的格式约定**（软件里的更新窗口按这个格式分组显示；格式不符时退回显示成普通列表）：
