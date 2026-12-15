@@ -207,8 +207,10 @@ final class LinkDownloaderTests: XCTestCase {
         }.value
         XCTAssertTrue(unwrapped.contains("bilibili.com"))
 
-        let reason = await Task.detached { PyBridge.shared.noLinkReason("hello world without link") }.value
-        XCTAssertFalse(reason.isEmpty)
+        let ftpReason = await Task.detached { PyBridge.shared.noLinkReason("ftp://files.example.com/a.mp4") }.value
+        XCTAssertTrue(ftpReason.contains("FTP"))
+        let plainReason = await Task.detached { PyBridge.shared.noLinkReason("hello world without link") }.value
+        XCTAssertEqual(plainReason, "")
 
         // structuredClone polyfill for yt-dlp-ejs 0.9.0 in JavaScriptCore
         let jsOut = await Task.detached { () -> String? in
