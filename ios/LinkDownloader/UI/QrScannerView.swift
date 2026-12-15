@@ -139,7 +139,7 @@ struct QrScannerView: View {
         torchOn = false
         vm.inputText = trimmed
         dismiss()
-        vm.submit(fresh: false)
+        vm.submit(trimmed)
     }
 
     private func decodePhotoItem(_ item: PhotosPickerItem) async {
