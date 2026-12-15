@@ -48,6 +48,14 @@ struct FormatOption: Identifiable, Hashable {
     let hdr: Bool
     let vcodec: String
     let fps: Double
+    let save: String
+}
+
+struct GalleryImageItem: Identifiable, Hashable {
+    let id: Int
+    let thumbURL: String
+    let live: Bool
+    let originalURL: String
 }
 
 struct CollectionInfo: Hashable {
@@ -69,12 +77,16 @@ final class VideoItem: ObservableObject, Identifiable {
     let id: String
     let url: String
     @Published var state: String // "parsing", "ok", "error", "list"
+    @Published var parseNote: String = ""
     @Published var key: String = ""
     @Published var title: String = ""
     @Published var platform: String = ""
     @Published var uploader: String = ""
     @Published var duration: Double = 0
     @Published var thumbURL: String = ""
+    @Published var galleryText: String = ""
+    @Published var images: [GalleryImageItem] = []
+    @Published var pick: String = ""
     @Published var options: [FormatOption] = []
     @Published var selected: Int = 0
     @Published var danmaku: Bool = false
@@ -83,7 +95,13 @@ final class VideoItem: ObservableObject, Identifiable {
     @Published var collection: CollectionInfo?
     @Published var history: [HistoryHit] = []
     @Published var error: String = ""
+    @Published var explainBody: String = ""
+    @Published var explainAct: String = ""
+    @Published var explainDead: Bool = false
+    @Published var explainHelp: String = ""
+    @Published var latestError: String = ""
     @Published var detail: String = ""
+    @Published var logText: String = ""
     @Published var outdated: Bool = false
     @Published var needLogin: Bool = false
     @Published var loginSite: String = ""
@@ -112,19 +130,25 @@ final class DownloadTask: ObservableObject, Identifiable {
     let title: String
     let platform: String
     let cloud: Bool
+    let section: (Double, Double)?
+    let pick: String
 
-    @Published var status: String = "queued" // queued, running, merging, burning, done, failed, cancelled
+    @Published var status: String = "queued" // queued, running, merging, burning, paused, done, failed, cancelled
     @Published var phase: String = "等待下载…"
     @Published var progress: Double = 0 // 0...1, < 0 indeterminate
     @Published var speedText: String = ""
     @Published var sizeText: String = ""
     @Published var error: String = ""
+    @Published var note: String = ""
     @Published var savedRef: String?
     @Published var savedURL: URL?
     @Published var savedPhotoId: String?
     @Published var savedTag: String
     @Published var burned: Bool = false
     @Published var coverSaved: Bool = false
+    @Published var heldByNet: Bool = false
+    @Published var exemptNet: Bool = false
+    var pausedByUser: Bool = false
 
     private final class CancelBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -182,14 +206,24 @@ final class DownloadTask: ObservableObject, Identifiable {
         speedText = ""
         sizeText = ""
         error = ""
+        note = ""
         burned = false
+        heldByNet = false
+        pausedByUser = false
     }
 
     var isActive: Bool {
         status == "queued" || status == "running" || status == "merging" || status == "burning"
     }
 
-    init(item: VideoItem, optIndex: Int, option: FormatOption, cloud: Bool) {
+    init(
+        item: VideoItem,
+        optIndex: Int,
+        option: FormatOption,
+        cloud: Bool,
+        section: (Double, Double)? = nil,
+        pick: String = ""
+    ) {
         self.id = UUID().uuidString
         self.item = item
         self.optIndex = optIndex
@@ -197,7 +231,14 @@ final class DownloadTask: ObservableObject, Identifiable {
         self.title = item.title.isEmpty ? item.url : item.title
         self.platform = item.platform
         self.cloud = cloud
-        self.savedTag = option.tag
+        self.section = section
+        self.pick = pick
+        let baseTag = option.tag
+        if let section {
+            self.savedTag = "\(baseTag)] [片段 \(ClipEngine.label(seconds: section.0))-\(ClipEngine.label(seconds: section.1))"
+        } else {
+            self.savedTag = baseTag
+        }
     }
 }
 
@@ -237,8 +278,9 @@ final class DownloadRepo: ObservableObject {
 
     var wantSubs: Bool = true
     var wantCover: Bool = false
-    var wantDanmaku: Bool = true
+    var wantDanmaku: Bool = false
     var danmakuFps: Int = 60
+    var danmakuArea: Int = 75
     var danmakuHevc: Bool = true
     var danmakuPreferFps: Bool = false
     var wantCloud: Bool = false
@@ -264,38 +306,87 @@ final class DownloadRepo: ObservableObject {
         return item.options[optIndex].kind == "video"
     }
 
-    func enqueue(_ item: VideoItem, _ optIndex: Int) {
+    private func workDir(for task: DownloadTask) -> URL {
+        StorageManager.cachesURL.appendingPathComponent("dl_\(task.id)", isDirectory: true)
+    }
+
+    func enqueue(
+        _ item: VideoItem,
+        _ optIndex: Int,
+        section: (Double, Double)? = nil,
+        pick: String? = nil
+    ) {
         guard optIndex >= 0, optIndex < item.options.count else { return }
         let opt = item.options[optIndex]
-        let task = DownloadTask(item: item, optIndex: optIndex, option: opt, cloud: wantCloud)
+        let task = DownloadTask(
+            item: item,
+            optIndex: optIndex,
+            option: opt,
+            cloud: wantCloud,
+            section: section,
+            pick: pick ?? item.pick
+        )
         tasks.insert(task, at: 0)
+        if NetGuard.shared.blocked {
+            task.status = "paused"
+            task.heldByNet = true
+            task.phase = "已暂停（等待 Wi-Fi）"
+            NetGuard.shared.promptIfBlocked()
+            refreshBackgroundState()
+            return
+        }
         startWorker(for: task)
     }
 
-    func retry(_ task: DownloadTask) {
-        guard !task.isActive else { return }
+    func pause(_ task: DownloadTask, byNet: Bool = false) {
+        guard task.isActive else { return }
+        task.heldByNet = byNet
+        task.pausedByUser = !byNet
+        task.markCancelled()
+        activeWorkers[task.id]?.cancel()
+        task.status = "paused"
+        task.phase = byNet ? "已暂停（等待 Wi-Fi）" : "已暂停"
+        task.speedText = ""
+        refreshBackgroundState()
+    }
+
+    func resume(_ task: DownloadTask) {
+        guard task.status == "paused" || task.status == "failed" || task.status == "cancelled" else { return }
+        if NetGuard.shared.blocked && !task.heldByNet {
+            task.exemptNet = true
+        }
         activeWorkers[task.id]?.cancel()
         task.resetForRetry()
         startWorker(for: task)
     }
 
+    func retry(_ task: DownloadTask) {
+        resume(task)
+    }
+
     func cancel(_ task: DownloadTask) {
+        task.heldByNet = false
+        task.pausedByUser = false
         task.markCancelled()
         activeWorkers[task.id]?.cancel()
         task.status = "cancelled"
         task.phase = "已取消"
         task.speedText = ""
+        try? FileManager.default.removeItem(at: workDir(for: task))
         refreshBackgroundState()
     }
 
     func remove(_ task: DownloadTask) {
         if task.isActive { cancel(task) }
+        else { try? FileManager.default.removeItem(at: workDir(for: task)) }
         tasks.removeAll { $0.id == task.id }
         refreshBackgroundState()
     }
 
     func clearFinished() {
-        tasks.removeAll { !$0.isActive }
+        let dead = tasks.filter { !$0.isActive && $0.status != "paused" }
+        dead.forEach { try? FileManager.default.removeItem(at: workDir(for: $0)) }
+        tasks.removeAll { !$0.isActive && $0.status != "paused" }
         refreshBackgroundState()
     }
 
@@ -310,7 +401,7 @@ final class DownloadRepo: ObservableObject {
 
     private func refreshBackgroundState() {
         BackgroundKeeper.shared.updateActiveState(
-            hasActiveWork: activeCount > 0 || PanEngine.shared.activeCount > 0,
+            hasActiveWork: activeCount > 0 || PanEngine.shared.activeCount > 0 || NetGuard.shared.holding,
             keepAwake: activeCount > 0 || PanEngine.shared.activeCount > 0
         )
     }
@@ -322,30 +413,38 @@ final class DownloadRepo: ObservableObject {
         }
 
         if task.isCancelledFlag || Task.isCancelled {
-            task.status = "cancelled"
-            task.phase = "已取消"
+            if task.status != "paused" {
+                task.status = "cancelled"
+                task.phase = "已取消"
+            }
             refreshBackgroundState()
             return
         }
 
         task.status = "running"
         task.phase = "正在连接…"
-        task.progress = -1
+        if task.progress < 0 { task.progress = 0 }
         refreshBackgroundState()
 
-        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("dl_\(task.id)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let wDir = workDir(for: task)
+        try? FileManager.default.createDirectory(at: wDir, withIntermediateDirectories: true)
         defer {
-            try? FileManager.default.removeItem(at: workDir)
+            if task.status != "paused" {
+                try? FileManager.default.removeItem(at: wDir)
+            }
             activeWorkers.removeValue(forKey: task.id)
         }
 
         let key = task.item.key
         let optIndex = task.optIndex
+        let durationNow = task.item.duration
+        let sectionNow = task.section
+        let pickNow = task.pick
         let wantSubsNow = wantSubs
         let wantCoverNow = wantCover
         let shouldBurn = willBurn(task.item, optIndex)
         let fpsNow = danmakuFps
+        let areaNow = danmakuArea
         let hevcNow = danmakuHevc
         let preferFpsNow = danmakuPreferFps
         let titleNow = task.title
@@ -356,45 +455,62 @@ final class DownloadRepo: ObservableObject {
         let tagNow = task.savedTag.isEmpty ? task.option.tag : task.savedTag
 
         do {
-            let dlRes: [String: Any] = try await withCheckedThrowingContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let cb = DownloadCallback { [weak task] done, total, speed, stage in
-                        Task { @MainActor in
-                            guard let task, !task.isCancelledFlag else { return }
-                            if total > 0 {
-                                task.progress = min(1.0, max(0.0, Double(done) / Double(total)))
-                                let dl = fmtSize(done).isEmpty ? "0 B" : fmtSize(done)
-                                task.sizeText = "\(dl) / \(fmtSize(total))"
-                            } else if done > 0 {
-                                task.progress = -1
-                                task.sizeText = fmtSize(done)
-                            }
-                            if speed > 0 { task.speedText = "\(fmtSize(speed))/s" }
-                            if !stage.isEmpty {
-                                task.phase = stage
-                            } else if task.progress >= 0 {
-                                task.phase = "下载中 \(Int(task.progress * 100))%"
-                            } else {
-                                task.phase = "正在下载…"
-                            }
-                        }
+            let cb = DownloadCallback { [weak task] done, total, speed, stage in
+                Task { @MainActor in
+                    guard let task, !task.isCancelledFlag else { return }
+                    if total > 0 {
+                        task.progress = min(1.0, max(0.0, Double(done) / Double(total)))
+                        let dl = fmtSize(done).isEmpty ? "0 B" : fmtSize(done)
+                        task.sizeText = "\(dl) / \(fmtSize(total))"
+                    } else if done > 0 {
+                        task.progress = -1
+                        task.sizeText = fmtSize(done)
                     }
-                    task.setCallback(cb)
-                    defer { task.setCallback(nil) }
-                    let res = PyBridge.shared.download(
-                        key: key,
-                        index: optIndex,
-                        outDir: workDir.path,
-                        callback: cb,
-                        wantSubs: wantSubsNow
-                    )
-                    cont.resume(returning: res)
+                    if speed > 0 { task.speedText = "\(fmtSize(speed))/s" }
+                    if !stage.isEmpty {
+                        task.phase = stage
+                    } else if task.progress >= 0 {
+                        task.phase = "下载中 \(Int(task.progress * 100))%"
+                    } else {
+                        task.phase = "正在下载…"
+                    }
+                }
+            }
+            task.setCallback(cb)
+            defer { task.setCallback(nil) }
+
+            let dlRes: [String: Any]
+            if let sec = sectionNow {
+                dlRes = await ClipEngine.download(
+                    key: key,
+                    optionIndex: optIndex,
+                    duration: durationNow,
+                    from: sec.0,
+                    to: sec.1,
+                    workDir: wDir,
+                    callback: cb
+                )
+            } else {
+                dlRes = await withCheckedThrowingContinuation { cont in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let res = PyBridge.shared.download(
+                            key: key,
+                            index: optIndex,
+                            outDir: wDir.path,
+                            callback: cb,
+                            wantSubs: wantSubsNow,
+                            pick: pickNow
+                        )
+                        cont.resume(returning: res)
+                    }
                 }
             }
 
             if task.isCancelledFlag || (dlRes["cancelled"] as? Bool) == true {
-                task.status = "cancelled"
-                task.phase = "已取消"
+                if task.status != "paused" {
+                    task.status = "cancelled"
+                    task.phase = "已取消"
+                }
                 refreshBackgroundState()
                 return
             }
@@ -405,6 +521,9 @@ final class DownloadRepo: ObservableObject {
 
             if let actualTag = dlRes["tag"] as? String, !actualTag.isEmpty {
                 task.savedTag = actualTag
+            }
+            if let n = dlRes["note"] as? String, !n.isEmpty {
+                task.note = n
             }
 
             let subfolder = makeSubfolder(mode: folderModeNow, platform: platformNow, uploader: uploaderNow)
@@ -418,16 +537,37 @@ final class DownloadRepo: ObservableObject {
                 var totalBytes: Int64 = 0
                 var firstPhotoId: String?
 
+                let galleryMotion = (dlRes["gallery_motion"] as? Bool) ?? false
+                let motionPairs = (dlRes["motion_pairs"] as? [[String]]) ?? []
+                var pairedPaths: Set<String> = []
+                if galleryMotion && savePhotosNow {
+                    for pair in motionPairs where pair.count >= 2 {
+                        let imgPath = pair[0]
+                        let vidPath = pair[1]
+                        if FileManager.default.fileExists(atPath: imgPath),
+                           FileManager.default.fileExists(atPath: vidPath) {
+                            pairedPaths.insert(imgPath)
+                            pairedPaths.insert(vidPath)
+                            if let pid = try? await StorageManager.saveLivePhotoToPhotos(
+                                imageURL: URL(fileURLWithPath: imgPath),
+                                videoURL: URL(fileURLWithPath: vidPath)
+                            ), firstPhotoId == nil {
+                                firstPhotoId = pid
+                            }
+                        }
+                    }
+                }
+
                 for fPath in files where FileManager.default.fileExists(atPath: fPath) {
                     let srcURL = URL(fileURLWithPath: fPath)
                     let saved = try StorageManager.saveToDownloads(from: srcURL, filename: srcURL.lastPathComponent, subfolder: subfolder)
                     if firstSaved == nil { firstSaved = saved }
                     let fSize = (try? FileManager.default.attributesOfItem(atPath: saved.url.path)[.size] as? NSNumber)?.int64Value ?? 0
                     totalBytes += fSize
-                    if savePhotosNow {
+                    if savePhotosNow && !pairedPaths.contains(fPath) {
                         let fExt = saved.url.pathExtension.lowercased()
                         let isVid = StorageManager.isVideoExtension(fExt)
-                        let isImg = ["jpg", "jpeg", "png", "webp", "heic"].contains(fExt)
+                        let isImg = ["jpg", "jpeg", "png", "webp", "heic", "gif"].contains(fExt)
                         if (isVid || isImg), let pid = try? await StorageManager.saveMediaToPhotos(fileURL: saved.url, isVideo: isVid), firstPhotoId == nil {
                             firstPhotoId = pid
                         }
@@ -473,7 +613,7 @@ final class DownloadRepo: ObservableObject {
                 task.phase = "正在合并音视频…"
                 task.progress = -1
                 task.speedText = ""
-                let mergedURL = workDir.appendingPathComponent("merged.mp4")
+                let mergedURL = wDir.appendingPathComponent("merged.mp4")
                 try await MediaMuxer.merge(
                     video: URL(fileURLWithPath: files[0]),
                     audio: URL(fileURLWithPath: files[1]),
@@ -488,8 +628,10 @@ final class DownloadRepo: ObservableObject {
             }
 
             if task.isCancelledFlag {
-                task.status = "cancelled"
-                task.phase = "已取消"
+                if task.status != "paused" {
+                    task.status = "cancelled"
+                    task.phase = "已取消"
+                }
                 refreshBackgroundState()
                 return
             }
@@ -498,11 +640,29 @@ final class DownloadRepo: ObservableObject {
                 task.status = "merging"
                 task.phase = "正在转为 MP4…"
                 task.progress = -1
-                let remuxedURL = workDir.appendingPathComponent("remuxed.mp4")
+                let remuxedURL = wDir.appendingPathComponent("remuxed.mp4")
                 try await Task.detached(priority: .userInitiated) {
                     try MediaMuxer.remuxTsToMp4(input: mediaURL, output: remuxedURL, isCancelled: { task.isCancelledFlag })
                 }.value
                 mediaURL = remuxedURL
+            }
+
+            if let gifLimitNum = dlRes["gif"] as? NSNumber {
+                task.status = "merging"
+                task.phase = "正在转为 GIF 动图…"
+                task.progress = -1
+                task.speedText = ""
+                let gifOut = wDir.appendingPathComponent("out.gif")
+                let gifRes = try await GifMaker.make(
+                    src: mediaURL,
+                    out: gifOut,
+                    limit: gifLimitNum.int64Value,
+                    isCancelled: { task.isCancelledFlag }
+                )
+                mediaURL = gifOut
+                if !gifRes.note.isEmpty {
+                    task.note = task.note.isEmpty ? gifRes.note : "\(task.note)；\(gifRes.note)"
+                }
             }
 
             var didBurn = false
@@ -514,13 +674,22 @@ final class DownloadRepo: ObservableObject {
 
                 let dmRes: [String: Any] = await withCheckedContinuation { cont in
                     DispatchQueue.global(qos: .userInitiated).async {
-                        cont.resume(returning: PyBridge.shared.danmakuPrepare(key: key, index: optIndex, outDir: workDir.path))
+                        cont.resume(returning: PyBridge.shared.danmakuPrepare(
+                            key: key,
+                            index: optIndex,
+                            outDir: wDir.path,
+                            start: sectionNow?.0 ?? 0,
+                            end: sectionNow?.1 ?? 0,
+                            area: areaNow
+                        ))
                     }
                 }
 
                 if task.isCancelledFlag {
-                    task.status = "cancelled"
-                    task.phase = "已取消"
+                    if task.status != "paused" {
+                        task.status = "cancelled"
+                        task.phase = "已取消"
+                    }
                     refreshBackgroundState()
                     return
                 }
@@ -528,13 +697,13 @@ final class DownloadRepo: ObservableObject {
                 let layoutPath = (dmRes["layout"] as? String)
                     ?? (dmRes["json"] as? String)
                     ?? (dmRes["path"] as? String)
-                    ?? workDir.appendingPathComponent("danmaku.json").path
+                    ?? wDir.appendingPathComponent("danmaku.json").path
 
                 if FileManager.default.fileExists(atPath: layoutPath),
                    let layout = try? DanmakuBurner.Layout.load(from: URL(fileURLWithPath: layoutPath)),
                    !layout.items.isEmpty {
                     let srcSize = (try? FileManager.default.attributesOfItem(atPath: mediaURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-                    let burnedURL = workDir.appendingPathComponent("burned.mp4")
+                    let burnedURL = wDir.appendingPathComponent("burned.mp4")
                     await burnGate.acquire()
                     defer { Task { await self.burnGate.release() } }
                     do {
@@ -565,8 +734,10 @@ final class DownloadRepo: ObservableObject {
                         }
                     } catch {
                         if task.isCancelledFlag {
-                            task.status = "cancelled"
-                            task.phase = "已取消"
+                            if task.status != "paused" {
+                                task.status = "cancelled"
+                                task.phase = "已取消"
+                            }
                             refreshBackgroundState()
                             return
                         }
@@ -576,8 +747,10 @@ final class DownloadRepo: ObservableObject {
             }
 
             if task.isCancelledFlag {
-                task.status = "cancelled"
-                task.phase = "已取消"
+                if task.status != "paused" {
+                    task.status = "cancelled"
+                    task.phase = "已取消"
+                }
                 refreshBackgroundState()
                 return
             }
@@ -610,17 +783,21 @@ final class DownloadRepo: ObservableObject {
 
             // Optional cover file alongside video
             if wantCoverNow {
-                _ = await saveCover(item: task.item, title: baseStem, workDir: workDir, subfolder: subfolder, toPhotos: false)
+                _ = await saveCover(item: task.item, title: baseStem, workDir: wDir, subfolder: subfolder, toPhotos: false)
                 task.coverSaved = true
             }
 
             // Optionally copy media to iOS Photos Library ("链接解析下载器" album)
             var photoId: String?
             if savePhotosNow {
-                let isVid = StorageManager.isVideoExtension(ext)
-                let isImg = ["jpg", "jpeg", "png", "webp", "heic"].contains(ext.lowercased())
-                if isVid || isImg {
-                    photoId = try? await StorageManager.saveMediaToPhotos(fileURL: saved.url, isVideo: isVid)
+                if ext.lowercased() == "gif" {
+                    photoId = try? await StorageManager.saveGifToPhotos(fileURL: saved.url)
+                } else {
+                    let isVid = StorageManager.isVideoExtension(ext)
+                    let isImg = ["jpg", "jpeg", "png", "webp", "heic"].contains(ext.lowercased())
+                    if isVid || isImg {
+                        photoId = try? await StorageManager.saveMediaToPhotos(fileURL: saved.url, isVideo: isVid)
+                    }
                 }
             }
 
@@ -652,6 +829,10 @@ final class DownloadRepo: ObservableObject {
             onDone?(task)
             refreshBackgroundState()
         } catch {
+            if task.status == "paused" {
+                refreshBackgroundState()
+                return
+            }
             if task.isCancelledFlag || Task.isCancelled {
                 task.status = "cancelled"
                 task.phase = "已取消"

@@ -281,7 +281,7 @@ private struct PanTreeRow: View {
             }
 
             TriCheckbox(state: node.state) {
-                vm.pan.toggle(node)
+                vm.pan.toggle(node, in: share)
             }
 
             LIcon(fileIcon(node.name, isDir: node.isDir), tint: P.text3, size: 17)
@@ -450,6 +450,9 @@ struct PanBatchCard: View {
                     .foregroundColor(P.text3)
                     .padding(.horizontal, 6)
 
+                    if st.active == 0 && st.needLogin && PAN_LOGIN_PROVIDERS.contains(batch.provider) {
+                        OutlineButton("登录", color: P.accent) { vm.pan.startLogin(batch.provider) }
+                    }
                     if st.active > 0 {
                         OutlineButton("暂停") { vm.pan.pause(batch) }
                     } else if st.failed > 0 {
@@ -569,7 +572,7 @@ private struct PanFileRow: View {
     }
 }
 
-// MARK: - Pan QR Login Sheet & Captcha Sheet
+// MARK: - Pan QR / Browser Login Sheet & Captcha Sheet
 
 struct PanLoginSheet: View {
     @ObservedObject var login: PanLogin
@@ -586,67 +589,110 @@ struct PanLoginSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 16).fill(Color.white).frame(width: 220, height: 220)
-                        if let img = login.image {
-                            Image(uiImage: img)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 196, height: 196)
-                        } else {
-                            SparkView(size: 36, busy: true)
+                    if login.web {
+                        if !login.hint.isEmpty {
+                            Text("\(login.hint)。授权完回到这里就行，浏览器停在打不开的页面也没关系。")
+                                .font(typo.sans(13.5))
+                                .foregroundColor(P.text2)
+                                .lineSpacing(3)
+                                .multilineTextAlignment(.center)
                         }
-                    }
 
-                    Text(login.status)
-                        .font(typo.sans(14, weight: .medium))
-                        .foregroundColor(login.expired ? P.err : P.text2)
+                        HStack(spacing: 8) {
+                            if !login.expired {
+                                SparkView(size: 18, busy: true)
+                            }
+                            Text(login.status)
+                                .font(typo.sans(14, weight: .medium))
+                                .foregroundColor(login.expired ? P.err : P.text2)
+                        }
+                        .padding(.vertical, 4)
 
-                    let hintPrefix = login.hint.isEmpty ? "请用\(login.name) App 扫码" : login.hint
-                    Text("\(hintPrefix)。\n先点「保存二维码」到相册，再去\(login.name) App 扫一扫选相册图片确认，然后回到这里。")
-                        .font(typo.sans(13))
-                        .foregroundColor(P.text3)
-                        .lineSpacing(3)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
-
-                    HStack(spacing: 12) {
                         if login.expired {
-                            PrimaryButton("刷新二维码", icon: "refresh") {
+                            PrimaryButton("重新开始", icon: "refresh") {
                                 vm.pan.requestQr(login)
                             }
                         } else {
-                            PrimaryButton("保存二维码到相册", icon: "image", enabled: login.image != nil) {
-                                guard let img = login.image else { return }
-                                Task {
-                                    do {
-                                        _ = try await StorageManager.saveImageToPhotos(img)
-                                        vm.toast("✓ 已保存到相册「链接解析下载器」，去\(login.name) App 扫一扫选这张图")
-                                    } catch {
-                                        vm.toast("保存失败：\(error.localizedDescription)，可以直接截屏")
+                            PrimaryButton("在浏览器里登录", icon: "globe", enabled: !login.link.isEmpty) {
+                                vm.pan.openLogin(login, url: login.link)
+                            }
+                            if !login.link2.isEmpty {
+                                Button("授权完这里没反应？换一种方式") {
+                                    vm.pan.openLogin(login, url: login.link2)
+                                }
+                                .font(typo.sans(13))
+                                .foregroundColor(P.text2)
+                            }
+                        }
+
+                        Text("授权是在 \(login.name) 自己的网页上点的，本软件看不到你的密码。网页上会写这不是 \(login.name) 发布的应用、没有核实过：第三方软件都这样，不是出错。登录信息使用 iOS Keychain 加密保存，只用于下载网盘分享。")
+                            .font(typo.sans(12))
+                            .foregroundColor(P.text3)
+                            .lineSpacing(3)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 16).fill(Color.white).frame(width: 220, height: 220)
+                            if let img = login.image {
+                                Image(uiImage: img)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 196, height: 196)
+                            } else {
+                                SparkView(size: 36, busy: true)
+                            }
+                        }
+
+                        Text(login.status)
+                            .font(typo.sans(14, weight: .medium))
+                            .foregroundColor(login.expired ? P.err : P.text2)
+
+                        let hintPrefix = login.hint.isEmpty ? "请用\(login.name) App 扫码" : login.hint
+                        Text("\(hintPrefix)。\n先点「保存二维码」到相册，再去\(login.name) App 扫一扫选相册图片确认，然后回到这里。")
+                            .font(typo.sans(13))
+                            .foregroundColor(P.text3)
+                            .lineSpacing(3)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+
+                        HStack(spacing: 12) {
+                            if login.expired {
+                                PrimaryButton("刷新二维码", icon: "refresh") {
+                                    vm.pan.requestQr(login)
+                                }
+                            } else {
+                                PrimaryButton("保存二维码到相册", icon: "image", enabled: login.image != nil) {
+                                    guard let img = login.image else { return }
+                                    Task {
+                                        do {
+                                            _ = try await StorageManager.saveImageToPhotos(img)
+                                            vm.toast("✓ 已保存到相册「链接解析下载器」，去\(login.name) App 扫一扫选这张图")
+                                        } catch {
+                                            vm.toast("保存失败：\(error.localizedDescription)，可以直接截屏")
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    Button("粘贴凭证登录（备用）") {
-                        showTokenPaste = true
-                    }
-                    .font(typo.sans(13))
-                    .foregroundColor(P.accent)
+                        Button("粘贴凭证登录（备用）") {
+                            showTokenPaste = true
+                        }
+                        .font(typo.sans(13))
+                        .foregroundColor(P.accent)
 
-                    Text("登录信息使用 iOS Keychain 加密保存，只用于下载网盘分享。")
-                        .font(typo.sans(12))
-                        .foregroundColor(P.text4)
+                        Text("登录信息使用 iOS Keychain 加密保存，只用于下载网盘分享。")
+                            .font(typo.sans(12))
+                            .foregroundColor(P.text4)
+                    }
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity)
             }
             .background(P.bg.ignoresSafeArea())
-            .navigationTitle("登录\(login.name)")
+            .navigationTitle(login.title)
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(login.web)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { vm.pan.login = nil }
@@ -687,7 +733,7 @@ struct PanCaptchaSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 if !captcha.prompt.isEmpty {
                     Text(captcha.prompt).font(typo.sans(13.5)).foregroundColor(P.text2)
                 }
@@ -698,7 +744,18 @@ struct PanCaptchaSheet: View {
                         .frame(height: 80)
                         .background(Color.white)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(P.border, lineWidth: 1))
+                        .onTapGesture {
+                            if !vm.pan.captchaBusy { vm.pan.refreshCaptcha() }
+                        }
                 }
+                Button(vm.pan.captchaBusy ? "正在换一张…" : "看不清，换一张") {
+                    vm.pan.refreshCaptcha()
+                }
+                .disabled(vm.pan.captchaBusy)
+                .font(typo.sans(13))
+                .foregroundColor(vm.pan.captchaBusy ? P.text4 : P.accent)
+
                 TextField("图片里的字符", text: $code)
                     .font(typo.sans(16))
                     .padding(12)
@@ -736,28 +793,44 @@ struct PanAccountRows: View {
             let sub: String = {
                 if !eng.alive { return eng.error.isEmpty ? "网盘解析组件正在启动…" : eng.error }
                 if let acc, acc.loggedIn {
+                    if acc.expired {
+                        return "登录已失效，点这里重新登录"
+                    }
                     let bits = [acc.nickname.isEmpty ? "已登录" : acc.nickname, acc.vip].filter { !$0.isEmpty }
-                    return "已登录：" + bits.joined(separator: " · ")
+                    let stateTag = acc.offline ? "（没连上，待核验）" : (acc.checked ? " · ✓ 有效" : "")
+                    return "已登录：" + bits.joined(separator: " · ") + stateTag
                 }
-                return acc?.note.isEmpty == false ? acc!.note : "扫码登录后才能下载"
+                return acc?.note.isEmpty == false ? acc!.note : (PAN_BROWSER_LOGIN.contains(p) ? "在浏览器里授权登录后即可下载" : "扫码登录后才能下载")
+            }()
+            let subColor: Color? = {
+                guard let acc, acc.loggedIn else { return nil }
+                return acc.expired ? P.err : P.ok
+            }()
+            let actionLabel: String = {
+                guard let acc, acc.loggedIn else { return PAN_BROWSER_LOGIN.contains(p) ? "去登录" : "扫码登录" }
+                return acc.expired ? "重新登录" : "退出"
             }()
             SettingsRow(
                 icon: PAN_LOGOS[p] ?? "folder",
                 title: name,
                 subtitle: sub,
-                subtitleColor: acc?.loggedIn == true ? P.ok : nil,
+                subtitleColor: subColor,
                 divider: true,
                 onClick: {
-                    if acc?.loggedIn == true {
-                        confirmLogoutProvider = p
+                    if let acc, acc.loggedIn {
+                        if acc.expired {
+                            vm.pan.startLogin(p)
+                        } else {
+                            confirmLogoutProvider = p
+                        }
                     } else {
                         vm.pan.startLogin(p)
                     }
                 }
             ) {
-                Text(acc?.loggedIn == true ? "退出" : "扫码登录")
+                Text(actionLabel)
                     .font(.system(size: 13.5))
-                    .foregroundColor(acc?.loggedIn == true ? P.text3 : P.accent)
+                    .foregroundColor(acc?.loggedIn == true && acc?.expired == false ? P.text3 : P.accent)
             }
         }
         SettingsRow(

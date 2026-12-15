@@ -194,6 +194,10 @@ struct HomeView: View {
                             vm.inputText = ""
                         }
                     } else {
+                        RoundIcon(icon: "qr", size: 32, iconSize: 17, tint: P.text2, bg: P.subtle) {
+                            inputFocused = false
+                            vm.showQrScanner = true
+                        }
                         RoundIcon(icon: "clipboard", size: 32, iconSize: 17, tint: P.text2, bg: P.subtle) {
                             if let s = UIPasteboard.general.string {
                                 vm.inputText = s

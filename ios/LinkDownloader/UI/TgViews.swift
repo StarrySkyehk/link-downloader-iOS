@@ -590,7 +590,11 @@ struct TgPickerSheet: View {
                                         .foregroundColor(P.text)
                                         .lineLimit(1)
                                     let user = (d["username"] as? String) ?? ""
-                                    let kindStr = (user.isEmpty ? "私有" : "") + (TG_PEER_KINDS[(d["kind"] as? String) ?? ""] ?? "频道")
+                                    let rawKind = (d["kind"] as? String) ?? ""
+                                    let isSaved = ((d["saved"] as? Bool) ?? false) || url == TG_SAVED_URL || rawKind == "saved"
+                                    let kindKey = isSaved ? "saved" : rawKind
+                                    let priv = (user.isEmpty && !TG_PRIVATE_KINDS.contains(kindKey)) ? "私有" : ""
+                                    let kindStr = priv + (TG_PEER_KINDS[kindKey] ?? "频道")
                                     let mem = (d["members"] as? NSNumber)?.intValue ?? 0
                                     let memStr = mem > 0 ? "\(tgFmtCount(mem)) 人" : ""
                                     let bits = [kindStr, memStr, user.isEmpty ? "" : "@\(user)"].filter { !$0.isEmpty }
@@ -627,7 +631,7 @@ struct TgPickerSheet: View {
                 .background(P.surface)
             }
             .background(P.bg.ignoresSafeArea())
-            .navigationTitle("我加入的频道和群组")
+            .navigationTitle("我加入的频道、群组和机器人")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

@@ -3,13 +3,17 @@ import UIKit
 
 let TG_PROVIDER = "telegram"
 let TG_BATCH = 60
+let TG_SAVED_URL = "tg://saved"
+let TG_PRIVATE_KINDS: Set<String> = ["bot", "saved"]
 
 let TG_PEER_KINDS: [String: String] = [
     "channel": "频道",
     "group": "群组",
+    "chat": "群组",
     "supergroup": "超级群组",
     "user": "对话",
     "bot": "机器人",
+    "saved": "Saved Messages",
 ]
 
 func tgDur(_ seconds: Int) -> String {
@@ -150,10 +154,14 @@ final class TgShare: ObservableObject, Identifiable {
 
     init(detected: [String: Any]) {
         self.detected = detected
-        self.url = (detected["url"] as? String) ?? (detected["raw"] as? String) ?? ""
+        let rawUrl = (detected["url"] as? String) ?? (detected["raw"] as? String) ?? ""
+        self.url = rawUrl
         self.username = (detected["username"] as? String) ?? ""
         self.channelId = (detected["channel"] as? NSNumber)?.int64Value ?? 0
-        self.title = (detected["title"] as? String) ?? (username.isEmpty ? url : "@\(username)")
+        let isSaved = ((detected["saved"] as? Bool) ?? false) || rawUrl == TG_SAVED_URL
+        self.peerKind = isSaved ? "saved" : ((detected["kind"] as? String) ?? "channel")
+        let t = (detected["title"] as? String) ?? ""
+        self.title = !t.isEmpty ? t : (isSaved ? "Saved Messages" : (username.isEmpty ? rawUrl : "@\(username)"))
     }
 
     func visible() -> [TgItem] {
@@ -307,13 +315,9 @@ final class TgModel: ObservableObject {
             guard let self, let s else { return }
             s.reqId = 0
             if !err.isEmpty {
-                if err.contains("登录") {
-                    s.state = "login"
-                    s.error = err
-                } else {
-                    s.state = "error"
-                    s.error = err
-                }
+                let needLogin = err.contains("请先登录") || err.contains("登录") || err.contains("API ID")
+                s.state = needLogin ? "login" : "error"
+                s.error = err
                 return
             }
             guard let o = res as? [String: Any] else {

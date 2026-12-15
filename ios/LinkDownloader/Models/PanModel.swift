@@ -6,16 +6,20 @@ let PAN_PROVIDERS: [String: String] = [
     "quark": "夸克网盘",
     "pan123": "123云盘",
     "mega": "Mega",
+    "pikpak": "PikPak",
     "torrent": "BT 种子",
 ]
 
-let PAN_LOGIN_PROVIDERS: [String] = ["baidu", "quark", "pan123"]
+let PAN_LOGIN_PROVIDERS: [String] = ["baidu", "quark", "pan123", "pikpak"]
+let PAN_BROWSER_LOGIN: Set<String> = ["pikpak"]
+let PAN_STAGE_PROVIDERS: Set<String> = ["baidu", "quark", "pikpak"]
 
 let PAN_LOGOS: [String: String] = [
     "baidu": "brand_baidupan",
     "quark": "brand_quark",
     "pan123": "brand_123pan",
     "mega": "brand_mega",
+    "pikpak": "brand_pikpak",
     "torrent": "magnet",
 ]
 
@@ -138,6 +142,8 @@ struct BatchStats {
     let verified: Int
     let phase: String
     let files: Int
+    let needLogin: Bool
+    let retrying: Bool
 
     var active: Int { running + queued }
     var progress: Double {
@@ -152,10 +158,28 @@ struct PanAccount: Identifiable {
     let provider: String
     let providerName: String
     let loggedIn: Bool
+    var checked: Bool = false
+    var expired: Bool = false
+    var offline: Bool = false
     let nickname: String
     let vip: String
     let note: String
     let expiresAt: Int64
+
+    static func from(_ o: [String: Any]) -> PanAccount {
+        PanAccount(
+            provider: (o["provider"] as? String) ?? "",
+            providerName: (o["providerName"] as? String) ?? "",
+            loggedIn: (o["loggedIn"] as? Bool) ?? false,
+            checked: (o["checked"] as? Bool) ?? false,
+            expired: (o["expired"] as? Bool) ?? false,
+            offline: (o["offline"] as? Bool) ?? false,
+            nickname: (o["nickname"] as? String) ?? "",
+            vip: (o["vip"] as? String) ?? "",
+            note: (o["note"] as? String) ?? "",
+            expiresAt: (o["expiresAt"] as? NSNumber)?.int64Value ?? 0
+        )
+    }
 }
 
 @MainActor
@@ -163,16 +187,21 @@ final class PanLogin: ObservableObject, Identifiable {
     let id: String = UUID().uuidString
     let provider: String
     var name: String { PAN_PROVIDERS[provider] ?? provider }
+    var web: Bool { PAN_BROWSER_LOGIN.contains(provider) }
+    var title: String { web ? "登录 \(name)" : "登录\(name)" }
 
     @Published var qrId: String = ""
     @Published var hint: String = ""
-    @Published var status: String = "正在获取二维码…"
+    @Published var link: String = ""
+    @Published var link2: String = ""
+    @Published var status: String = ""
     @Published var expired: Bool = false
     @Published var image: UIImage?
     @Published var png: Data?
 
     init(provider: String) {
         self.provider = provider
+        self.status = PAN_BROWSER_LOGIN.contains(provider) ? "正在连接 \(PAN_PROVIDERS[provider] ?? provider)…" : "正在获取二维码…"
     }
 }
 
@@ -190,6 +219,7 @@ final class PanModel: ObservableObject {
     @Published var accounts: [PanAccount] = []
     @Published var login: PanLogin?
     @Published var captcha: PanCaptcha?
+    @Published var captchaBusy: Bool = false
     @Published var settingsVersion: Int = 0
 
     weak var vm: AppViewModel?
@@ -429,10 +459,11 @@ final class PanModel: ObservableObject {
         return child
     }
 
-    func toggle(_ n: PanNode) {
+    func toggle(_ n: PanNode, in share: PanShare? = nil) {
         let next: TriState = (n.state == .on) ? .off : .on
         setDown(n, next)
         updateUp(n.parent)
+        if let share { updateStageNote(share) }
     }
 
     private func setDown(_ n: PanNode, _ st: TriState) {
@@ -494,6 +525,22 @@ final class PanModel: ObservableObject {
                 setDown($0, st)
                 updateUp($0.parent)
             }
+        }
+        updateStageNote(s)
+    }
+
+    func updateStageNote(_ s: PanShare) {
+        guard !s.session.isEmpty, PAN_STAGE_PROVIDERS.contains(s.provider) else { return }
+        let items = picked(s)
+        let sizes = items.filter { !$0.isDir }.map { max(0, $0.size) }
+        let folders = items.filter(\.isDir).count
+        _ = PanEngine.shared.call("stageNote", params: [
+            "sessionId": s.session,
+            "sizes": sizes,
+            "folders": folders,
+        ]) { [weak s] res, _ in
+            guard let s, let o = res as? [String: Any] else { return }
+            s.note = (o["text"] as? String) ?? ""
         }
     }
 
@@ -787,7 +834,9 @@ final class PanModel: ObservableObject {
             speed: speed,
             verified: ts.filter { !$0.verified.isEmpty }.count,
             phase: ts.first(where: { $0.status == "running" && !$0.phase.isEmpty })?.phase ?? "",
-            files: ts.reduce(0) { $0 + ($1.files > 0 ? $1.files : 1) }
+            files: ts.reduce(0) { $0 + ($1.files > 0 ? $1.files : 1) },
+            needLogin: ts.contains { $0.status == "failed" && $0.needLogin },
+            retrying: ts.contains { $0.status == "failed" && $0.retryAt > 0 }
         )
     }
 
@@ -873,21 +922,45 @@ final class PanModel: ObservableObject {
         PanEngine.shared.activeCount > 0
     }
 
-    // MARK: - Accounts & QR Login
+    // MARK: - Accounts, Browser OAuth & QR Login
 
-    func refreshAccounts() {
+    func refreshAccounts(check: Bool = false) {
         _ = PanEngine.shared.call("accounts") { [weak self] res, _ in
             guard let self, let arr = res as? [[String: Any]] else { return }
-            self.accounts = arr.map { o in
-                PanAccount(
-                    provider: (o["provider"] as? String) ?? "",
-                    providerName: (o["providerName"] as? String) ?? "",
-                    loggedIn: (o["loggedIn"] as? Bool) ?? false,
-                    nickname: (o["nickname"] as? String) ?? "",
-                    vip: (o["vip"] as? String) ?? "",
-                    note: (o["note"] as? String) ?? "",
-                    expiresAt: (o["expiresAt"] as? NSNumber)?.int64Value ?? 0
-                )
+            self.accounts = arr.map { PanAccount.from($0) }
+            if check {
+                self.accounts.filter(\.loggedIn).forEach { self.checkAccount($0.provider) }
+            }
+        }
+    }
+
+    private func checkAccount(_ provider: String) {
+        _ = PanEngine.shared.call("refreshAccount", params: ["provider": provider]) { [weak self] res, err in
+            guard let self else { return }
+            let got: PanAccount? = (err.isEmpty ? (res as? [String: Any]).map { PanAccount.from($0) } : nil)
+            let was = self.accounts.first(where: { $0.provider == provider && $0.loggedIn })
+            self.accounts = self.accounts.map { acc in
+                guard acc.provider == provider, acc.loggedIn else { return acc }
+                if let got { return got }
+                var copy = acc
+                copy.offline = true
+                return copy
+            }
+            if let got, let was, was.expired != got.expired {
+                self.recheckShares(provider: provider)
+            }
+        }
+    }
+
+    private func recheckShares(provider: String) {
+        shares.filter { $0.provider == provider && $0.state == "list" }.forEach { s in
+            _ = PanEngine.shared.call("downloadNote", params: ["sessionId": s.session]) { [weak self, weak s] res, err in
+                guard let self, let s else { return }
+                if !err.isEmpty { self.open(s) }
+                else {
+                    s.note = (res as? String) ?? ""
+                    self.updateStageNote(s)
+                }
             }
         }
     }
@@ -904,19 +977,27 @@ final class PanModel: ObservableObject {
     }
 
     func requestQr(_ l: PanLogin) {
-        l.status = "正在获取二维码…"
+        l.status = l.web ? "正在连接 \(l.name)…" : "正在获取二维码…"
         l.expired = false
         l.image = nil
         l.png = nil
+        l.link = ""
+        l.link2 = ""
         _ = PanEngine.shared.call("startQR", params: ["provider": l.provider]) { [weak l] res, err in
             guard let l else { return }
             guard err.isEmpty, let o = res as? [String: Any] else {
-                l.status = "获取二维码失败：\(err)"
+                l.status = (l.web ? "连不上：" : "获取二维码失败：") + err
                 l.expired = true
                 return
             }
             l.qrId = (o["id"] as? String) ?? ""
             l.hint = (o["hint"] as? String) ?? ""
+            if l.web {
+                l.link = (o["link"] as? String) ?? ""
+                l.link2 = (o["link2"] as? String) ?? ""
+                l.status = "等你在浏览器里授权…"
+                return
+            }
             let b64 = ((o["image"] as? String) ?? "").components(separatedBy: ",").last ?? ""
             if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
                let img = UIImage(data: data) {
@@ -924,6 +1005,21 @@ final class PanModel: ObservableObject {
                 l.image = img
             }
             l.status = "等待扫码…"
+        }
+    }
+
+    func openLogin(_ l: PanLogin, url urlStr: String) {
+        guard let url = URL(string: urlStr) else {
+            vm?.toast("无效的授权链接")
+            return
+        }
+        BackgroundKeeper.shared.updateActiveState(hasActiveWork: true, keepAwake: true)
+        UIApplication.shared.open(url, options: [:]) { [weak self] ok in
+            if !ok {
+                Task { @MainActor in
+                    self?.vm?.toast("无法打开浏览器")
+                }
+            }
         }
     }
 
@@ -936,11 +1032,17 @@ final class PanModel: ObservableObject {
                 return
             }
             switch (o["state"] as? String) ?? "" {
-            case "waiting": l.status = "等待扫码…"
+            case "waiting": l.status = l.web ? "等你在浏览器里授权…" : "等待扫码…"
             case "scanned": l.status = "已扫码，请在手机上确认登录"
-            case "expired": l.status = "二维码已过期"; l.expired = true
-            case "rejected": l.status = "已在手机上取消"; l.expired = true
-            case "confirmed": self.loggedIn(provider: l.provider, account: o["account"] as? [String: Any])
+            case "expired":
+                l.status = l.web ? "等得太久，这次登录已经失效" : "二维码已过期"
+                l.expired = true
+            case "rejected":
+                let msg = (o["message"] as? String) ?? ""
+                l.status = !msg.isEmpty ? msg : (l.web ? "没有登录成功" : "已在手机上取消")
+                l.expired = true
+            case "confirmed":
+                self.loggedIn(provider: l.provider, account: o["account"] as? [String: Any])
             default: break
             }
         }
@@ -965,13 +1067,13 @@ final class PanModel: ObservableObject {
         let vipPart = vip.isEmpty ? "" : "（\(vip)）"
         vm?.toast("✓ 已登录\(name)\(whoPart)\(vipPart)")
         refreshAccounts()
-        shares.filter { $0.provider == provider && $0.state == "list" }.forEach { s in
-            _ = PanEngine.shared.call("downloadNote", params: ["sessionId": s.session]) { [weak self, weak s] res, err in
-                guard let self, let s else { return }
-                if !err.isEmpty { self.open(s) }
-                else { s.note = (res as? String) ?? "" }
-            }
+        let again = PanEngine.shared.tasks.values
+            .filter { $0.provider == provider && $0.status == "failed" && $0.needLogin }
+            .map { $0.id }
+        if !again.isEmpty {
+            _ = PanEngine.shared.call("resumeMany", params: ["ids": again])
         }
+        recheckShares(provider: provider)
     }
 
     func logout(_ provider: String) {
@@ -997,13 +1099,30 @@ final class PanModel: ObservableObject {
         guard captcha == nil else { return }
         _ = PanEngine.shared.call("pendingCaptchas") { [weak self] res, _ in
             guard let self, let arr = res as? [[String: Any]], let first = arr.first, self.captcha == nil else { return }
+            self.captchaBusy = false
             self.captcha = self.makeCaptcha(first)
+        }
+    }
+
+    func refreshCaptcha() {
+        guard let c = captcha, !captchaBusy else { return }
+        captchaBusy = true
+        _ = PanEngine.shared.call("refreshCaptcha", params: ["id": c.id]) { [weak self] _, err in
+            guard let self else { return }
+            self.captchaBusy = false
+            if !err.isEmpty {
+                self.vm?.toast(err)
+                return
+            }
+            self.captcha = nil
+            self.fetchCaptcha()
         }
     }
 
     func answerCaptcha(_ code: String?) {
         guard let c = captcha else { return }
         captcha = nil
+        captchaBusy = false
         let trimmed = code?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
             _ = PanEngine.shared.call("cancelCaptcha", params: ["id": c.id])

@@ -325,6 +325,7 @@ struct AppUpdateModalView: View {
 
     @Environment(\.palette) private var P
     @Environment(\.typo) private var typo
+    @State private var shareURL: SharePresentation?
 
     var body: some View {
         NavigationStack {
@@ -336,7 +337,8 @@ struct AppUpdateModalView: View {
                             Text("发现新版本 \(info.version)")
                                 .font(typo.sans(18, weight: .semibold))
                                 .foregroundColor(P.text)
-                            Text("当前版本 \(vm.appVersion)")
+                            let sizeNote = info.size > 0 ? " · \(fmtSize(info.size))" : ""
+                            Text("当前版本 \(vm.appVersion)\(sizeNote)")
                                 .font(typo.sans(13))
                                 .foregroundColor(P.text3)
                         }
@@ -364,11 +366,75 @@ struct AppUpdateModalView: View {
                             .lineSpacing(3)
                     }
 
-                    PrimaryButton("打开下载页安装新 IPA", icon: "external", fillWidth: true) {
-                        if !info.url.isEmpty { openWebURL(info.url) }
-                        vm.appUpdateModal = nil
+                    if vm.appDlActive {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ProgressLine(progress: vm.appDlProgress, indeterminate: vm.appDlProgress <= 0)
+                            HStack {
+                                Text(vm.appDlStage.isEmpty ? "正在下载安装包…" : vm.appDlStage)
+                                    .font(typo.sans(12.5))
+                                    .foregroundColor(P.text2)
+                                Spacer()
+                                if !vm.appDlSpeed.isEmpty {
+                                    Text(vm.appDlSpeed)
+                                        .font(typo.mono(12))
+                                        .foregroundColor(P.text3)
+                                }
+                            }
+                            OutlineButton("取消下载", color: P.err) {
+                                vm.cancelAppDownload()
+                            }
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(P.surface)
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(P.border, lineWidth: 1))
+                        )
+                        .padding(.top, 6)
+                    } else if let path = vm.appDlPath {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("✓ 安装包已就绪（可在文件 App 的「安装包」目录找到，或直接通过旁加载工具安装）")
+                                .font(typo.sans(13))
+                                .foregroundColor(P.ok)
+                            PrimaryButton("导出 / 分享安装包 (.ipa)", icon: "external", fillWidth: true) {
+                                shareURL = SharePresentation(items: [path])
+                            }
+                        }
+                        .padding(.top, 8)
+                    } else {
+                        if !vm.appDlError.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(vm.appDlError)
+                                    .font(typo.sans(13))
+                                    .foregroundColor(P.err)
+                                if vm.appDlBad {
+                                    OutlineButton("换用 GitHub 原站重试下载") {
+                                        vm.startAppDownload(info: info, mirror: false)
+                                    }
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
+
+                        if !info.downloadUrl.isEmpty {
+                            PrimaryButton(
+                                vm.appDlError.isEmpty ? "应用内下载新 IPA" : "重新下载新 IPA",
+                                icon: "download",
+                                fillWidth: true
+                            ) {
+                                vm.startAppDownload(info: info, mirror: true)
+                            }
+                            .padding(.top, 8)
+                        }
+
+                        if !info.url.isEmpty {
+                            OutlineButton("在浏览器中打开发布页", icon: "external") {
+                                openWebURL(info.url)
+                                vm.appUpdateModal = nil
+                            }
+                            .padding(.top, 4)
+                        }
                     }
-                    .padding(.top, 8)
 
                     HStack {
                         Button("跳过此版本") {
@@ -394,6 +460,9 @@ struct AppUpdateModalView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { vm.appUpdateModal = nil }
                 }
+            }
+            .sheet(item: $shareURL) { pres in
+                ShareSheet(items: pres.items)
             }
         }
     }

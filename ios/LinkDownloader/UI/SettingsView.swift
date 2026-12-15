@@ -41,6 +41,10 @@ struct SettingsView: View {
             }
         }
         .background(P.bg.ignoresSafeArea())
+        .onAppear {
+            vm.pan.refreshAccounts(check: true)
+            vm.refreshCookies(check: true)
+        }
         .photosPicker(isPresented: $showAvatarPicker, selection: $pickedPhotoItem, matching: .images)
         .onChange(of: pickedPhotoItem) { newItem in
             guard let newItem else { return }
@@ -334,10 +338,33 @@ struct SettingsView: View {
             SettingsRow(icon: "cube", title: "编码偏好") {
                 Menu {
                     Button("兼容优先 (H.264，任何设备通用)") { vm.chooseCodecPref("compat") }
+                    Button("指定 H.264") { vm.chooseCodecPref("h264") }
+                    Button("指定 H.265 / HEVC") { vm.chooseCodecPref("h265") }
+                    Button("指定 AV1 (硬件支持机型)") { vm.chooseCodecPref("av1") }
                     Button("体积优先 (AV1 / H.265 更小)") { vm.chooseCodecPref("quality") }
                     Button("画质优先 (选码率最高)") { vm.chooseCodecPref("best") }
                 } label: {
-                    let lbl = vm.codecPref == "quality" ? "体积优先" : (vm.codecPref == "best" ? "画质优先" : "兼容优先")
+                    let lbl: String = {
+                        switch vm.codecPref {
+                        case "quality": return "体积优先"
+                        case "best": return "画质优先"
+                        case "h264": return "H.264"
+                        case "h265": return "H.265"
+                        case "av1": return "AV1"
+                        default: return "兼容优先"
+                        }
+                    }()
+                    Text(lbl).font(typo.sans(13.5)).foregroundColor(P.accent)
+                }
+            }
+
+            SettingsRow(icon: "signal", title: "移动数据下载限制", subtitle: "切换到蜂窝网络时的下载策略", subtitleIsTip: true) {
+                Menu {
+                    Button("每次询问") { vm.changeNetMode("ask") }
+                    Button("始终允许流量下载") { vm.changeNetMode("continue") }
+                    Button("仅在 Wi-Fi 下下载") { vm.changeNetMode("wifi") }
+                } label: {
+                    let lbl = vm.netMode == "continue" ? "允许流量" : (vm.netMode == "wifi" ? "仅 Wi-Fi" : "每次询问")
                     Text(lbl).font(typo.sans(13.5)).foregroundColor(P.accent)
                 }
             }
@@ -370,6 +397,25 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 130)
+            }
+
+            SettingsRow(icon: "monitor", title: "弹幕显示区域") {
+                Menu {
+                    ForEach([(10, "10% · 极简顶部"), (25, "1/4 · 顶部四分之一"), (50, "半屏 (50%)"), (75, "3/4 屏 (75%)"), (100, "全屏 (100%)")], id: \.0) { opt in
+                        Button(opt.1) { vm.chooseDanmakuArea(opt.0) }
+                    }
+                } label: {
+                    let lbl: String = {
+                        switch vm.danmakuArea {
+                        case 10: return "10%"
+                        case 25: return "1/4 屏"
+                        case 50: return "半屏"
+                        case 100: return "全屏"
+                        default: return "3/4 屏"
+                        }
+                    }()
+                    Text(lbl).font(typo.sans(13.5)).foregroundColor(P.accent)
+                }
             }
 
             SettingsRow(icon: "film", title: "高分辨率允许用 H.265 编码", subtitle: "iPhone 在 4K 高帧率下会自动开启硬编 H.265", subtitleIsTip: true) {
@@ -451,6 +497,15 @@ struct SettingsView: View {
                 title: "文件保存位置",
                 subtitle: "打开 iOS「文件」App → 浏览 → 我的 iPhone → 链接解析下载器"
             )
+
+            SettingsRow(
+                icon: "help",
+                title: "使用帮助与新手引导",
+                subtitle: "查看常见问题或重播引导步骤",
+                onClick: { vm.showHelp = true }
+            ) {
+                LIcon("chevron_right", tint: P.text3, size: 17)
+            }
 
             SettingsRow(
                 icon: "bell",

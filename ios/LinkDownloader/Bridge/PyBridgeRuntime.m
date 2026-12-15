@@ -7,7 +7,11 @@ static VDJsAvailableBlock sJsAvailableHandler = nil;
 static VDJsEvaluateBlock sJsEvaluateHandler = nil;
 static VDMediaContainerBlock sMediaContainerHandler = nil;
 static VDDownloadProgressBlock sDlProgressHandler = nil;
+static VDDownloadRetryBlock sDlRetryHandler = nil;
 static VDTokenCancelledBlock sDlCancelledHandler = nil;
+static VDParseNoteBlock sParseNoteHandler = nil;
+static VDPageFetchBlock sPageFetchHandler = nil;
+static VDPageWatchBlock sPageWatchHandler = nil;
 static VDCommentProgressBlock sCommentProgressHandler = nil;
 static VDTokenCancelledBlock sCommentCancelledHandler = nil;
 static VDCoreProgressBlock sCoreProgressHandler = nil;
@@ -157,6 +161,76 @@ static PyObject *ios_dl_is_cancelled(PyObject *self, PyObject *args) {
     Py_RETURN_FALSE;
 }
 
+static PyObject *ios_dl_retry(PyObject *self, PyObject *args) {
+    long long token = 0;
+    const char *text = "";
+    if (!PyArg_ParseTuple(args, "Ls", &token, &text)) return NULL;
+    VDDownloadRetryBlock block = sDlRetryHandler;
+    if (block) {
+        NSString *msg = text ? [NSString stringWithUTF8String:text] : @"";
+        Py_BEGIN_ALLOW_THREADS
+        @autoreleasepool {
+            block((int64_t)token, msg ?: @"");
+        }
+        Py_END_ALLOW_THREADS
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ios_parse_note(PyObject *self, PyObject *args) {
+    long long token = 0;
+    const char *text = "";
+    if (!PyArg_ParseTuple(args, "Ls", &token, &text)) return NULL;
+    VDParseNoteBlock block = sParseNoteHandler;
+    BOOL keep = YES;
+    if (block) {
+        NSString *msg = text ? [NSString stringWithUTF8String:text] : @"";
+        Py_BEGIN_ALLOW_THREADS
+        @autoreleasepool {
+            keep = block((int64_t)token, msg ?: @"");
+        }
+        Py_END_ALLOW_THREADS
+    }
+    if (keep) Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
+}
+
+static PyObject *ios_page_fetch(PyObject *self, PyObject *args) {
+    const char *url = "";
+    const char *marks = "";
+    if (!PyArg_ParseTuple(args, "ss", &url, &marks)) return NULL;
+    VDPageFetchBlock block = sPageFetchHandler;
+    if (!block || !url) return PyUnicode_FromString("");
+    NSString *u = [NSString stringWithUTF8String:url];
+    NSString *m = marks ? [NSString stringWithUTF8String:marks] : @"";
+    if (!u) return PyUnicode_FromString("");
+    __block NSString *res = nil;
+    Py_BEGIN_ALLOW_THREADS
+    @autoreleasepool {
+        res = block(u, m ?: @"");
+    }
+    Py_END_ALLOW_THREADS
+    return PyUnicode_FromString(res ? [res UTF8String] : "");
+}
+
+static PyObject *ios_page_watch(PyObject *self, PyObject *args) {
+    const char *url = "";
+    const char *playJs = "";
+    if (!PyArg_ParseTuple(args, "ss", &url, &playJs)) return NULL;
+    VDPageWatchBlock block = sPageWatchHandler;
+    if (!block || !url) return PyUnicode_FromString("{}");
+    NSString *u = [NSString stringWithUTF8String:url];
+    NSString *js = playJs ? [NSString stringWithUTF8String:playJs] : @"";
+    if (!u) return PyUnicode_FromString("{}");
+    __block NSString *res = nil;
+    Py_BEGIN_ALLOW_THREADS
+    @autoreleasepool {
+        res = block(u, js ?: @"");
+    }
+    Py_END_ALLOW_THREADS
+    return PyUnicode_FromString(res ? [res UTF8String] : "{}");
+}
+
 static PyObject *ios_comment_progress(PyObject *self, PyObject *args) {
     long long token = 0;
     const char *jsonStr = "";
@@ -247,7 +321,11 @@ static PyMethodDef ios_native_methods[] = {
     {"js_evaluate", ios_js_evaluate, METH_VARARGS, "Evaluate JS code"},
     {"media_container_for", ios_media_container_for, METH_VARARGS, "Check hardware media container"},
     {"dl_progress", ios_dl_progress, METH_VARARGS, "Report download progress"},
+    {"dl_retry", ios_dl_retry, METH_VARARGS, "Report download/clip retry message"},
     {"dl_is_cancelled", ios_dl_is_cancelled, METH_VARARGS, "Check download cancellation"},
+    {"parse_note", ios_parse_note, METH_VARARGS, "Report slow parse note and check card retention"},
+    {"page_fetch", ios_page_fetch, METH_VARARGS, "Fetch webpage HTML via background WKWebView"},
+    {"page_watch", ios_page_watch, METH_VARARGS, "Watch webpage network hits via background WKWebView"},
     {"comment_progress", ios_comment_progress, METH_VARARGS, "Report comment fetch progress"},
     {"comment_is_cancelled", ios_comment_is_cancelled, METH_VARARGS, "Check comment cancellation"},
     {"core_progress", ios_core_progress, METH_VARARGS, "Report core update progress"},
@@ -286,9 +364,21 @@ static PyObject *PyInit_ios_native(void) {
     sMediaContainerHandler = [handler copy];
 }
 
-+ (void)setDownloadProgressHandler:(VDDownloadProgressBlock)progress isCancelledHandler:(VDTokenCancelledBlock)cancelled {
++ (void)setDownloadProgressHandler:(VDDownloadProgressBlock)progress
+                isCancelledHandler:(VDTokenCancelledBlock)cancelled
+                      retryHandler:(nullable VDDownloadRetryBlock)retry {
     sDlProgressHandler = [progress copy];
     sDlCancelledHandler = [cancelled copy];
+    sDlRetryHandler = [retry copy];
+}
+
++ (void)setParseNoteHandler:(nullable VDParseNoteBlock)handler {
+    sParseNoteHandler = [handler copy];
+}
+
++ (void)setPageFetchHandler:(nullable VDPageFetchBlock)fetch watchHandler:(nullable VDPageWatchBlock)watch {
+    sPageFetchHandler = [fetch copy];
+    sPageWatchHandler = [watch copy];
 }
 
 + (void)setCommentProgressHandler:(VDCommentProgressBlock)progress isCancelledHandler:(VDTokenCancelledBlock)cancelled {

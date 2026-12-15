@@ -179,4 +179,67 @@ final class LinkDownloaderTests: XCTestCase {
         let layout = try DanmakuBurner.Layout.parse(data: Data(layoutJson.utf8))
         XCTAssertEqual(layout.items.count, 0)
     }
+
+    func testVersion281Features() async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try PyBridge.shared.startIfNeeded()
+        }.value
+
+        // Bundled coreInfo versions
+        let info = await Task.detached { PyBridge.shared.coreInfo() }.value
+        let ytVer = (info["version"] as? String) ?? (info["yt_dlp"] as? String) ?? ""
+        let ejsVer = (info["ejs"] as? String) ?? (info["yt_dlp_ejs"] as? String) ?? ""
+        XCTAssertFalse(ytVer.isEmpty, "yt-dlp version missing")
+        XCTAssertEqual(ejsVer, "0.9.0", "Expected yt-dlp-ejs 0.9.0")
+
+        // help_json onboarding + FAQ
+        let help = await Task.detached { PyBridge.shared.helpJSON() }.value
+        let steps = (help["steps"] as? [[String: Any]]) ?? []
+        let faq = (help["faq"] as? [[String: Any]]) ?? []
+        XCTAssertFalse(steps.isEmpty, "help_json steps should not be empty")
+        XCTAssertFalse(faq.isEmpty, "help_json faq should not be empty")
+
+        // Link unwrapping & descriptive no-link reason
+        let unwrapped = await Task.detached {
+            PyBridge.shared.unwrapLinks("https://example.com/?url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1xx411c7mD")
+        }.value
+        XCTAssertTrue(unwrapped.contains("bilibili.com"))
+
+        let reason = await Task.detached { PyBridge.shared.noLinkReason("hello world without link") }.value
+        XCTAssertFalse(reason.isEmpty)
+
+        // structuredClone polyfill for yt-dlp-ejs 0.9.0 in JavaScriptCore
+        let jsOut = await Task.detached { () -> String? in
+            let code = PyBridge.shared.v8Script("console.log(structuredClone({v: 281}).v);")
+            return JsEngine.shared.evaluate(code)
+        }.value
+        XCTAssertEqual(jsOut?.trimmingCharacters(in: .whitespacesAndNewlines), "281")
+
+        // ClipEngine & Gallery helpers
+        XCTAssertEqual(ClipEngine.clock(seconds: 75), "1:15")
+        XCTAssertFalse(ClipEngine.label(seconds: 75).isEmpty)
+
+        let dummyImages = (1...5).map {
+            GalleryImageItem(id: $0, thumbURL: "", live: $0 == 1, originalURL: "")
+        }
+        let parsedPick = GalleryPickerView.parsePick("1-3, 5", items: dummyImages)
+        XCTAssertEqual(parsedPick, Set([1, 2, 3, 5]))
+        XCTAssertEqual(GalleryPickerView.formatPick(parsedPick), "1-3,5")
+
+        // MediaMuxer.inspectMedia resilience on non-media file
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("empty_\(UUID().uuidString).mp4")
+        try Data().write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let inspected = await MediaMuxer.inspectMedia(url: tmp)
+        XCTAssertFalse(inspected.isEmpty)
+
+        // NetGuard mode updates on MainActor
+        await MainActor.run {
+            let ng = NetGuard.shared
+            let orig = ng.mode
+            ng.changeMode("wifi")
+            XCTAssertEqual(ng.mode, "wifi")
+            ng.changeMode(orig)
+        }
+    }
 }

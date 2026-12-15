@@ -4,7 +4,9 @@
 再交给 Swift 端用系统 AVFoundation 合并成 MP4。
 """
 import base64
+import errno
 import glob
+import itertools
 import json
 import os
 import re
@@ -25,6 +27,17 @@ _cols = {}           # key -> 所属合集/播放列表（见 app/collection.py�
 _lock = threading.Lock()
 _core = None
 _history = None
+_page_watch = None
+_plain_error = None
+
+
+def _wire_page_fetcher():
+    global _page_watch
+    if _ios_native is None or _core is None:
+        return
+    from app import sniffer
+    _core.page_fetch = lambda url, marks: _ios_native.page_fetch(url, '\n'.join(marks or ())) or None
+    _page_watch = lambda url: json.loads(_ios_native.page_watch(url, sniffer.AUTOPLAY_JS) or '{}')
 
 
 def init(files_dir, cache_dir):
@@ -71,6 +84,7 @@ def init(files_dir, cache_dir):
     core.COOKIE_DIR = os.path.join(files_dir, 'cookies')
     os.makedirs(core.COOKIE_DIR, exist_ok=True)
     _use_ios_error_hints()
+    _wire_page_fetcher()
     _history = History(os.path.join(files_dir, 'history.db'))
     if _ios_native is not None:
         _register_jsc_provider()
@@ -78,26 +92,51 @@ def init(files_dir, cache_dir):
     return json.dumps({'ok': True, 'override': bool(_core_override)}, ensure_ascii=False)
 
 
+def preload():
+    """App 启动、初始数据都显示出来以后，在后台先把 yt-dlp 和全部提取器加载好。"""
+    t = time.monotonic()
+    _core.yt()
+    _core.new_ydl(_core.base_options(_settings(), _core._Logger()))
+    return json.dumps({'elapsed': round(time.monotonic() - t, 2)})
+
+
+def help_json():
+    """新手帮助的文字（与电脑版、安卓版共用 app/help_guide.py）"""
+    from app import help_guide
+    return help_guide.as_json('phone')
+
+
 def _use_ios_error_hints():
     """把电脑版提示（「设置里」「cookies 文件夹」）换成 iOS 版的入口。"""
+    global _plain_error
+    from app import explain
+    explain.PHONE = True
     orig = _core.friendly_error
     if getattr(orig, '_ios', False):
         return
+    _plain_error = orig
 
-    def friendly(exc):
-        msg, raw = orig(exc)
-        if re.search(r"not a bot|confirm you.re not a bot", raw, re.I):
+    def friendly(exc, url=None):
+        msg, raw = orig(exc, url)
+        if msg == _core.NEED_PROXY:
+            msg = '网络连接失败：这个网站在国内要开 VPN 才能连上，请确认 VPN 已打开、节点能用后重试'
+        elif msg == _core.NETWORK_FAIL:
+            msg = '网络连接失败：请检查网络；开着 VPN 的话换个节点再试'
+        elif msg == _core.X_SENSITIVE:
+            msg = ('这条推文的视频要登录 X 才能看（多半是要点「显示敏感内容」的推文）：在「设置 → 后台与网站登录 → '
+                   '网站登录信息」里登录 X，并在 X 的「设置 → 隐私和安全 → 你看到的内容」里打开「显示可能含有敏感内容的媒体」，再重试')
+        elif re.search(_core.YT_BLOCK, raw, re.I):
             if _yt_cookie_count():
                 msg = ('YouTube 仍要求人机验证：导入的登录信息可能已失效，请重新导出后再导入'
-                       '（「设置 → 网站登录信息」），或换一个代理节点')
+                       '（「设置 → 后台与网站登录 → 网站登录信息」），或换一个 VPN 节点')
             else:
-                msg = ('YouTube 暂时拦截了当前网络（多半是代理节点被风控）：换一个节点后重试，'
+                msg = ('YouTube 暂时拦截了当前网络（多半是 VPN 节点被风控）：换一个节点后重试，'
                        '或在「设置 → 后台与网站登录 → 网站登录信息」里导入 YouTube 的登录信息')
         elif msg.startswith('该内容需要登录'):
             msg = '该内容需要登录：在「设置 → 后台与网站登录 → 网站登录信息」里登录这个网站（B站 在设置页顶部扫码登录）'
         elif msg == _core.NO_WRITE_ACCESS:
             msg = '没有权限写入文件：请检查可用存储空间后重试'
-        return msg, raw
+        return msg.replace('设置 → 网络与登录', '设置 → 后台与网站登录 → 网站登录信息'), raw
 
     friendly._ios = True
     _core.friendly_error = friendly
@@ -138,7 +177,7 @@ def set_connections(n):
 def set_codec_pref(pref):
     """设置里改了编码偏好（之后新解析的视频生效）。"""
     global _codec_pref
-    _codec_pref = pref if pref in ('quality', 'best') else 'compat'
+    _codec_pref = pref if pref in _core.CODEC_PREFS else 'compat'
 
 
 def _is_aac(a):
@@ -176,13 +215,20 @@ def _phone_formats(info):
 
 
 def _phone_options(info):
-    """iOS 版的清晰度列表：MP4 容器配 AAC 音轨，过滤掉需要 ffmpeg 转换的选项。"""
+    """iOS 版的清晰度列表：MP4 容器配 AAC 音轨，过滤掉需要 ffmpeg 转换的选项（GIF 由 Swift GifMaker 制作）。"""
     core = _core
     info = _phone_formats(info)
     formats = info.get('formats') or []
     main = [f for f in formats if f.get(_CONTAINER) != 'webm']
     aac_only = _is_aac if any(_is_aac(f) and f.get('vcodec') == 'none' for f in formats) else None
     options = core.build_options({**info, 'formats': main}, _codec_pref, merge_audio=aac_only, hdr=_show_hdr)
+    if options and options[0].format == 'gallery+live':
+        imgs = info['vd_gallery']
+        n = sum(1 for i in imgs if i.get('live'))
+        if n:
+            label = f'全部 {len(imgs)} 张图片 · 其中 {n} 张存成实况照片（相册里长按会动）' if len(imgs) > 1 else '存成实况照片（相册里长按会动）'
+            options.insert(1, core.QualityOption(label=label, tag=core.GALLERY_TAG, format='gallery+motion', kind='gallery',
+                                                 streams=[('gallery', 0)]))
     # 无损音轨：手机上没有 ffmpeg 转存 .flac，原样保存（MP4 容器里的 FLAC，存成 .m4a，系统能放）
     for o in options:
         if o.convert == 'flac':
@@ -191,10 +237,13 @@ def _phone_options(info):
     return info, [o for o in options if _usable(info, o)]
 
 
+_GALLERY_SAVE = {'gallery+live': '图片 + 视频', 'gallery+motion': '实况照片', 'gallery': '只要图片'}
+
+
 def _usable(info, opt):
-    """iOS 端能处理的选项：不需要 ffmpeg 转换，且两条流都能被系统合并。"""
+    """iOS 端能处理的选项：不需要 ffmpeg 转换（转 GIF 由 Swift GifMaker 做），且两条流都能被系统合并。"""
     if opt.convert:
-        return False
+        return opt.convert == 'gif'
     if len(opt.streams) == 1:
         return True
     fmts = {f.get('format_id'): f for f in info.get('formats') or []}
@@ -213,12 +262,23 @@ def _col_summary(col):
     if not col:
         return None
     entries = col.get('entries')
+    from app import collection
     return {'kind': col['kind'], 'title': col.get('title') or '', 'current': col.get('current', -1),
-            'count': len(entries) if entries is not None else -1}
+            'count': len(entries) if entries is not None else -1,
+            'pos': collection.position(col)}
 
 
-def parse(url, probe=True):
-    """解析链接，返回 JSON 字符串。"""
+def needs_queue(url):
+    return json.dumps({'queued': bool(_core.needs_queue(url))})
+
+
+def _print(_level, text):
+    print(text)
+
+
+def parse(url, probe=True, token=0):
+    """解析链接，返回 JSON 字符串。token != 0 时通过 _ios_native.parse_note 汇报慢速提醒并检查卡片是否仍在。"""
+    from app import explain
     core = _core
     bili = _bili_list_result(url)
     if bili is not None:
@@ -228,23 +288,45 @@ def parse(url, probe=True):
     opts = core.base_options(s, logger)
     opts['extract_flat'] = 'in_playlist'
     opts['writesubtitles'] = True
+    again = None
+    if int(token or 0) and _ios_native is not None:
+        t = int(token)
+        again = lambda text: bool(_ios_native.parse_note(t, str(text)))
+    plain_fn = _plain_error or core.friendly_error
     try:
-        with core.new_ydl(opts) as ydl:
-            raw_info = ydl.sanitize_info(ydl.extract_info(url, download=False))
+        try:
+            raw_info = core.extract(opts, url, log=_print, again=again)
+        except Exception as e:  # noqa: BLE001
+            if not core.worth_retry(*plain_fn(e, url)):
+                raise
+            print(f'解析时网络出错，再试一次：{str(e)[:160]}')
+            time.sleep(1.5)
+            raw_info = core.extract(opts, url, log=_print, again=again)
     except Exception as e:  # noqa: BLE001
-        msg, raw = core.friendly_error(e)
-        raw_info = _sniff_page(url, opts) if msg.startswith('暂不支持') and url.startswith(('http://', 'https://')) else None
+        msg, raw = plain_fn(e, url)
+        why, raw_info = explain.explain(url, core.parse_message(msg, raw), raw, s, _login_saved, _print), None
+        if why.act == explain.SNIFF:
+            raw_info, drm, title = _sniff_page(url, opts) if url.startswith(('http://', 'https://')) else (None, False, '')
+            if raw_info is None:
+                why = (explain.nothing_found(url, s, _login_saved, _print, drm=drm, title=title) if msg.startswith('暂不支持') or title else
+                       explain.explain(url, core.parse_message(msg, raw), raw, s, _login_saved, _print, looked=True))
         if raw_info is None:
-            if msg.startswith('暂不支持'):
-                msg = '暂不支持这个网站，网页里也没有找到视频地址（视频可能要登录才能看，或者在别的页面里）'
-            msg = core.parse_message(msg, raw)
-            return json.dumps({'error': msg, 'raw': raw[:500], 'outdated': core.looks_outdated(raw),
-                               'latest_error': core.OUTDATED_LATEST_TEXT if msg == core.OUTDATED_TEXT else '',
-                               'login': core.needs_login(raw)}, ensure_ascii=False)
+            return json.dumps(_failed(why, raw, logger), ensure_ascii=False)
     if raw_info.get('_type') == 'playlist':
-        return json.dumps(_playlist_result(raw_info, url, s, logger), ensure_ascii=False)
-    return json.dumps(_video_result(core.yt().YoutubeDL.sanitize_info(raw_info, True), url, s, logger, probe),
-                      ensure_ascii=False)
+        res = _playlist_result(raw_info, url, s, logger)
+    else:
+        res = _video_result(core.yt().YoutubeDL.sanitize_info(raw_info, True), url, s, logger, probe)
+    if 'error' in res and 'act' not in res:
+        res = _failed(explain.explain(url, res['error'], '', s, _login_saved, _print), '', logger)
+    return json.dumps(res, ensure_ascii=False)
+
+
+def _failed(why, raw, logger):
+    core = _core
+    return {'error': why.head, 'body': why.body, 'act': why.act, 'site': why.site, 'dead': why.dead, 'help': why.help,
+            'raw': raw[:500], 'outdated': core.looks_outdated(raw) and not why.dead,
+            'log': '\n'.join(w[:300] for w in logger.warnings),
+            'latest_error': core.OUTDATED_LATEST_TEXT if why.head == core.OUTDATED_TEXT else ''}
 
 
 def _bili_error(e):
@@ -350,9 +432,11 @@ def _playlist_result(raw_info, url, s, logger):
 
 def _video_result(info, url, s, logger, probe=True):
     core = _core
+    if info.get('is_live'):
+        return {'error': '正在直播的在手机上录不了：等直播结束、有了回放再下载，或者用电脑版录（边播边录，存成 MP4）'}
     info, options = _phone_options(info)
     if not _show_hdr and not any(o.kind == 'video' for o in options) and core.hdr_only(info):
-        return {'error': '这个视频只有 HDR / 杜比视界版本：在「下载选项」里打开「解析 HDR / 杜比视界版本」后可以下载'}
+        return {'error': '这个视频只有 HDR / 杜比视界版本：在「下载选项」里打开「列出 HDR / 杜比视界版本」后可以下载'}
     if not options:
         return {'error': '这个视频的格式 iOS 版暂时处理不了'}
     key = f'{info.get("extractor_key")}:{info.get("id")}'
@@ -373,14 +457,12 @@ def _video_result(info, url, s, logger, probe=True):
         pass
     try:
         from app.history import video_key
-        best = next((o.tag for o in options if o.kind == 'video'), '')
         dur = int(round(info.get('duration') or 0))
         length = (f'{dur // 3600}:{dur // 60 % 60:02d}:{dur % 60:02d}' if dur >= 3600 else f'{dur // 60:02d}:{dur % 60:02d}') \
             if dur else ''
-        summary = core.gallery_summary(info) if core.is_gallery(info) else \
-            ' · '.join(x for x in (length, f'最高 {best}' if best else '') if x)
         _history.add_parse('video', video_key(info), info.get('title') or url, core.platform_name(info),
-                           info.get('uploader') or info.get('channel') or '', info.get('webpage_url') or url, summary)
+                           info.get('uploader') or info.get('channel') or '', info.get('webpage_url') or url,
+                           core.short_summary(info, options, length))
     except Exception:  # noqa: BLE001
         pass
     return {
@@ -398,17 +480,32 @@ def _video_result(info, url, s, logger, probe=True):
         'history': hist,
         'collection': _col_summary(col),
         'gallery': core.gallery_summary(info) if core.is_gallery(info) else '',
+        'images': [[it['i'], it['thumb'], it['live'], it['url']] for it in core.gallery_items(info)]
+        if core.is_gallery(info) else [],
         'options': [{'label': o.label, 'tag': o.tag, 'kind': o.kind, 'size': o.size, 'res': o.res,
-                     'streams': len(o.streams)} for o in options],
+                     'streams': len(o.streams), 'save': _GALLERY_SAVE.get(o.format, '')} for o in options],
     }
 
 
 def _sniff_page(url, opts):
     from app import page_sniff
-    try:
-        title, found = page_sniff.sniff_static(url)
-    except Exception:  # noqa: BLE001
-        return None
+    title, locked = '', False
+    for look in (lambda: (*page_sniff.sniff_static(url, log=_print), False),
+                 lambda: page_sniff.from_browser(_page_watch(url), url, _print) if _page_watch else ('', [], False)):
+        try:
+            name, found, drm = look()
+        except Exception as e:  # noqa: BLE001
+            print(f'网页嗅探：{str(e)[:200]}')
+            continue
+        info = _first_video(found, name or title, opts)
+        if info is not None:
+            return info, False, name
+        title, locked = name or title, drm or bool(found) and all(r.protected for r in found)
+    return None, locked, title
+
+
+def _first_video(found, title, opts):
+    from app import page_sniff
     cands = [r for r in page_sniff.ordered(found) if not r.protected and not r.small]
     cands.sort(key=lambda r: r.codec == 'H.265')
     core = _core
@@ -417,7 +514,7 @@ def _sniff_page(url, opts):
         o.pop('extract_flat', None)
         try:
             with core.new_ydl(o) as ydl:
-                info = ydl.sanitize_info(ydl.extract_info(res.url, download=False))
+                info = core.tidy_live(core.name_hls_audio(ydl, ydl.sanitize_info(ydl.extract_info(res.url, download=False))), ydl)
         except Exception:  # noqa: BLE001
             continue
         if info.get('_type') == 'playlist':
@@ -447,6 +544,8 @@ def collection_entries(key):
 class _TokenDownloadCallback:
     def __init__(self, token):
         self._token = int(token)
+        self.top = 0
+        self._now = (0, 0)
 
     @staticmethod
     def _int(x):
@@ -456,10 +555,27 @@ class _TokenDownloadCallback:
             return 0
 
     def on_progress(self, done, total, speed, stage=''):
+        self._now = self._int(done), self._int(total)
+        self.top = max(self.top, self._now[0])
         if _ios_native is None:
             return
         try:
-            _ios_native.dl_progress(self._token, self._int(done), self._int(total), self._int(speed), str(stage or ''))
+            _ios_native.dl_progress(self._token, *self._now, self._int(speed), str(stage or ''))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def say(self, text):
+        self.on_progress(*self._now, 0, text)
+
+    def restart(self, text):
+        self.top = 0
+        self.on_progress(0, 0, 0, text)
+
+    def on_retry(self, text):
+        if _ios_native is None:
+            return
+        try:
+            _ios_native.dl_retry(self._token, str(text or ''))
         except Exception:  # noqa: BLE001
             pass
 
@@ -504,7 +620,10 @@ class _TokenCommentCallback:
             return False
 
 
-def download(key, index, out_dir, token, want_subs=True):
+_halfway = {}
+
+
+def download(key, index, out_dir, token, want_subs=True, pick=''):
     core = _core
     callback = _TokenDownloadCallback(token)
     with _lock:
@@ -515,49 +634,222 @@ def download(key, index, out_dir, token, want_subs=True):
     opt = options[index]
     os.makedirs(out_dir, exist_ok=True)
     if opt.kind == 'gallery':
+        chosen = tuple(int(x) for x in str(pick or '').split(',') if x.strip().isdigit()) or None
         try:
-            files = _download_gallery(info, opt, out_dir, callback)
+            files, motion_pairs = _download_gallery(info, opt, out_dir, callback, chosen)
         except _Cancelled:
             return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
             return json.dumps({'error': core.friendly_error(e)[0]}, ensure_ascii=False)
-        return json.dumps({'files': files, 'gallery': True, 'subs': [], 'title': info.get('title') or info.get('id'),
+        return json.dumps({'files': files, 'gallery': True, 'gallery_motion': opt.format == 'gallery+motion',
+                           'motion_pairs': motion_pairs, 'subs': [],
+                           'title': info.get('title') or info.get('id'),
                            'tag': opt.tag, 'index': index, 'fallback': '', 'nodes': [],
                            'ext': os.path.splitext(files[0])[1].lstrip('.') or 'jpg',
-                           'count': len(info.get('vd_gallery') or [])}, ensure_ascii=False)
+                           'count': len(info.get('vd_gallery') or []),
+                           'images': len(chosen) if chosen else len(info.get('vd_gallery') or [])},
+                          ensure_ascii=False)
+    cands = [opt] + _fallback_options(options, opt)
+    left = _halfway.pop(out_dir, None)
+    i, frag = left if left and _half_done(out_dir) else (0, core.fragfix.FragState())
     first_error = None
-    for cand in [opt] + _fallback_options(options, opt):
-        if callback.is_cancelled():
-            return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
-        if cand is not opt:
-            _clear_dir(out_dir)
-            callback.on_progress(0, 0, 0, f'换成 {cand.tag} 重试')
+    reparsed = 0
+    got = -1
+    idle = tries = stuck = 0
+    since = time.monotonic()
+    while i < len(cands):
+        cand = cands[i]
+        frag.next_round()
         try:
-            files, nodes = _download_option(info, cand, out_dir, callback)
+            if callback.is_cancelled():
+                raise _Cancelled()
+            files, nodes = _download_option(info, cand, out_dir, callback, frag, plain=stuck > 1)
         except _Cancelled:
+            _halfway[out_dir] = i, frag
             return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
-            first_error = first_error or e
+            now = time.monotonic()
+            if callback.top > got:
+                idle = 0 if callback.top else idle
+                got, tries, stuck, since = callback.top, 0, 0, now
+            why = None
+            if _EXPIRED_RE.search(str(e)) and not idle and reparsed < 20:
+                callback.say('下载地址过期，重新解析')
+                try:
+                    new = _refresh_info(key, cand, callback, True)
+                except _Cancelled:
+                    _halfway[out_dir] = i, frag
+                    return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
+                except Exception as x:  # noqa: BLE001
+                    why = x
+                else:
+                    idle, reparsed = 1, reparsed + 1
+                    with _lock:
+                        info = _infos.get(key, (info,))[0]
+                    if new is not None:
+                        continue
+            if frag.can_skip():
+                continue
+            half = _half_done(out_dir)
+            lost = why is not None and _try_later(why, half)
+            if lost or frag.offline or not frag.dead and _try_later(e, half):
+                e = why if lost else e
+                stuck = stuck + 1 if not (lost and half) and _answers(info, cands[min(i + 1, len(cands) - 1)], callback, not lost) else 0
+                if stuck < (5 if half else 3):
+                    if now - since > _NET_WAIT:
+                        _halfway[out_dir] = i, frag
+                        first_error = e
+                        break
+                    callback.say(f'{core.retry_reason(str(e))}，等一会儿接着下' if 'HTTP Error' in str(e) else '网络没有反应，正在重新连接')
+                    end = time.monotonic() + core._retry_sleep(tries)
+                    while time.monotonic() < end and not callback.is_cancelled():
+                        time.sleep(0.2)
+                    tries += 1
+                    continue
+            elif why is not None and half:
+                _halfway[out_dir] = i, frag
+                first_error = why
+                break
+            if half and i + 1 < len(cands) and not _answers(info, cands[i + 1], callback, False):
+                _halfway[out_dir] = i, frag
+                first_error = first_error or why or e
+                break
+            idle = 1 if why is not None else idle
+            first_error = first_error or why or e
+            if len(cands) == 1:
+                _halfway[out_dir] = i, frag
+            i += 1
+            if i < len(cands):
+                _clear_dir(out_dir)
+                callback.restart(f'换成 {cands[i].tag} 重试')
+                frag, got, tries, stuck = core.fragfix.FragState(), -1, 0, 0
             continue
-        subs = _download_subs(info, out_dir, callback) if want_subs and cand.kind == 'video' else []
+        if info.get('extractor_key') == 'Twitter':
+            from app import extractors
+            for f in files:
+                if f.lower().endswith('.mp4'):
+                    extractors.fix_mp4_ctts(f)
+        subs = _download_subs(info, cand, out_dir, callback, sum(os.path.getsize(f) for f in files)) if want_subs and cand.kind == 'video' else []
         ext = os.path.splitext(files[0])[1].lstrip('.') if len(files) == 1 else _merged_ext(info, cand)
         return json.dumps({'files': files, 'subs': subs, 'title': info.get('title') or info.get('id'),
                            'tag': cand.tag, 'index': options.index(cand),
-                           'fallback': opt.tag if cand is not opt else '',
-                           'ext': ext or 'mp4', 'nodes': nodes}, ensure_ascii=False)
-    return json.dumps({'error': core.friendly_error(first_error)[0]}, ensure_ascii=False)
+                           'fallback': opt.tag if cand is not opt else '', 'note': frag.note(info.get('duration')),
+                           'ext': ext or 'mp4', 'nodes': nodes,
+                           **({'gif': cand.limit} if cand.convert == 'gif' else {})}, ensure_ascii=False)
+    return json.dumps({'error': core.friendly_error(first_error, info.get('webpage_url'))[0]}, ensure_ascii=False)
 
 
 class _Cancelled(Exception):
     pass
 
 
-def _download_gallery(info, opt, out_dir, callback):
+_NET_WAIT = 180
+
+
+def _try_later(e, half=True):
+    from app import fastdl
+    from yt_dlp.networking.exceptions import CertificateVerifyError, HTTPError, TransportError
+    for _ in range(12):
+        if e is None or isinstance(e, fastdl.RangeUnsupported):
+            return False
+        code = e.status if isinstance(e, HTTPError) else int((re.search(r'HTTP Error (\d{3})', str(e)) or (0, 0))[1])
+        if code:
+            return code >= 500 or code == 429
+        if isinstance(e, CertificateVerifyError):
+            return half
+        if isinstance(e, (TransportError, fastdl.DownloadFailed, ConnectionError, TimeoutError)) or 'Giving up after' in str(e):
+            return True
+        inner = getattr(e, 'exc_info', None)
+        e = e.__cause__ or (inner[1] if isinstance(inner, tuple) and len(inner) > 1 else None) or e.__context__
+    return False
+
+
+def _answers(info, opt, callback, refused=True):
+    from app import fastdl
+    from yt_dlp.networking.exceptions import HTTPError
+    core = _core
+    f = next((f for f in info.get('formats') or [] if opt.streams and f.get('format_id') == opt.streams[0][0]), {})
+    url = f.get('url') or f.get('manifest_url')
+    if not url:
+        return False
+    try:
+        with core.new_ydl(dict(core.base_options(_settings(), core._Logger()), socket_timeout=10)) as ydl:
+            r = fastdl.connect(core.ydl_opener(ydl), url, _headers(info, f), callback.is_cancelled)
+            try:
+                return not fastdl.got_page(r)
+            finally:
+                r.close()
+    except HTTPError as e:
+        return refused and e.status < 500 and e.status != 429
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _half_done(out_dir):
+    from app import fastdl
+    names = os.listdir(out_dir) if os.path.isdir(out_dir) else []
+    for n in names:
+        p = os.path.join(out_dir, n)
+        if n + '.vdstate' in names:
+            if fastdl.saved_progress(p, p + '.vdstate')[0] > 0:
+                return True
+        elif not n.endswith(('.vdstate', '.tmp', '.ytdl')) and os.path.isfile(p) and os.path.getsize(p) > 0:
+            return True
+    return False
+
+
+def _on_disk(fid, out_dir):
+    from app import fastdl
+    names = os.listdir(out_dir) if os.path.isdir(out_dir) else []
+    size = 0
+    for n in names:
+        p = os.path.join(out_dir, n)
+        if any(f'.{x}.' in n for x in {str(fid), _safe_fid(fid)}) and not n.endswith(('.vdstate', '.tmp', '.ytdl')):
+            size += fastdl.saved_progress(p, p + '.vdstate')[0] if n + '.vdstate' in names else os.path.getsize(p)
+    return size
+
+
+_EXPIRED_RE = re.compile(r'HTTP Error 4(?:03|04|10)|(?<!certificate has )expired|收到的是一个网页|分片和上次的对不上', re.I)
+
+
+def _refresh_info(key, opt, callback, strict=False):
+    core = _core
+    from app import fastdl
+    with _lock:
+        old, options = _infos.get(key, (None, None))
+    url = old and (old.get('webpage_url') or old.get('original_url'))
+    if not url:
+        return None
+    try:
+        o = core.base_options(_settings(), core._Logger())
+        o['writesubtitles'] = True
+        new = core.yt().YoutubeDL.sanitize_info(fastdl.cancellable(
+            lambda: core.extract(o, url, again=lambda _text: not callback.is_cancelled()), callback.is_cancelled), True)
+        if new.get('_type') == 'playlist' or not new.get('formats'):
+            return None
+        new.update({k: old[k] for k in core._IDENTITY_KEYS if k in old})
+        new, _ = _phone_options(new)
+    except fastdl.Cancelled:
+        if strict:
+            raise _Cancelled() from None
+        return None
+    except Exception:  # noqa: BLE001
+        if strict:
+            raise
+        return None
+    have = {f.get('format_id') for f in new['formats']}
+    new['formats'] += [f for f in old.get('formats') or [] if f.get('format_id') not in have]
+    with _lock:
+        _infos[key] = (new, options)
+    return new if all(fid in have for fid, _ in opt.streams) else None
+
+
+def _download_gallery(info, opt, out_dir, callback, pick=None):
     from concurrent.futures import ThreadPoolExecutor
 
     from yt_dlp.utils import sanitize_filename
     core = _core
-    jobs = core.gallery_files(info, opt.format == 'gallery+live')
+    jobs = core.gallery_files(info, opt.format in ('gallery+live', 'gallery+motion'), pick=pick)
     if not jobs:
         raise RuntimeError('这个图文里没有找到图片')
     title = info.get('title') or info.get('id') or 'image'
@@ -606,7 +898,17 @@ def _download_gallery(info, opt, out_dir, callback):
         raise _Cancelled()
     if errors:
         raise errors[0]
-    return [p for p in results if p]
+    motion_pairs = []
+    if opt.format == 'gallery+motion':
+        photos = {}
+        for job, path in zip(jobs, results):
+            if not path:
+                continue
+            if not job[4]:
+                photos[job[0]] = path
+            elif job[0] in photos:
+                motion_pairs.append([photos[job[0]], path])
+    return [p for p in results if p], motion_pairs
 
 
 def _fallback_options(options, opt, limit=2):
@@ -631,16 +933,19 @@ def _clear_dir(path):
             pass
 
 
-def _download_option(info, opt, out_dir, callback):
+def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
     core = _core
     from app import fastdl
     s = _settings()
     files, nodes = [], []
     streams = opt.streams
     fmts = {f.get('format_id'): f for f in info.get('formats') or []}
-    totals = {fid: est or 0 for fid, est in streams}
-    done = {fid: 0 for fid, _ in streams}
+    totals = {fid: est or (int(16000 * (info.get('duration') or 0)) if (fmts.get(fid) or {}).get('vcodec') == 'none' else 0)
+              for fid, est in streams}
+    done = {fid: _on_disk(fid, out_dir) for fid, _ in streams}
     last = [0.0]
+    data_at = [0.0]
+    nodes_known = {}
 
     def stage_of(fid):
         ids = [f for f, _ in streams]
@@ -652,9 +957,11 @@ def _download_option(info, opt, out_dir, callback):
             raise core.yt().DownloadCancelled()
         fid = (d.get('info_dict') or {}).get('format_id')
         if d.get('status') == 'downloading':
+            now = time.monotonic()
+            if (d.get('downloaded_bytes') or 0) > done.get(fid, 0):
+                data_at[0] = now
             done[fid] = d.get('downloaded_bytes') or 0
             totals[fid] = d.get('total_bytes') or d.get('total_bytes_estimate') or totals.get(fid) or 0
-            now = time.monotonic()
             if now - last[0] < 0.3:
                 return
             last[0] = now
@@ -673,17 +980,38 @@ def _download_option(info, opt, out_dir, callback):
                     totals[fid] = t_
                 callback.on_progress(sum(done.values()), sum(totals.values()), sp, stage_of(fid))
             try:
-                path, node = _fast_download(info, f, fid, out_dir, callback, on_prog, stage_of(fid))
+                path, node = _fast_download(info, f, fid, out_dir, callback, on_prog, nodes_known,
+                                            lambda text: callback.on_progress(sum(done.values()), sum(totals.values()), 0, text))
                 files.append(path)
                 nodes.append(node)
                 continue
             except fastdl.Cancelled:
                 raise _Cancelled() from None
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                part = _fast_path(info, f, fid, out_dir) + '.part'
+                if (_EXPIRED_RE.search(str(e)) and os.path.exists(part + '.vdstate')
+                        or (_on_disk(fid, out_dir) or not plain) and _try_later(e, _half_done(out_dir))):
+                    raise
+                for p in (part, part + '.vdstate', part + '.vdstate.tmp'):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
                 done[fid] = 0
-        o = core.base_options(s, core._Logger())
+        if not any(done.values()):
+            callback.on_progress(0, 0, 0, '正在连接')
+        logger = core._Logger()
+
+        def on_retry(text, n, total):
+            if callback.is_cancelled():
+                raise core.yt().DownloadCancelled
+            if time.monotonic() - data_at[0] > 2:
+                callback.on_progress(sum(done.values()), sum(totals.values()), 0,
+                                     f'{core.retry_reason(text)}，正在重试（{n}/{total}）')
+        logger.on_retry = on_retry
+        o = core.base_options(s, logger)
         o.update({'format': fid, 'outtmpl': {'default': os.path.join(out_dir, f'%(id)s.{fid}.%(ext)s')},
-                  'progress_hooks': [hook], 'continuedl': True, 'concurrent_fragment_downloads': 4})
+                  'progress_hooks': [hook], 'continuedl': True, 'concurrent_fragment_downloads': min(_connections, 16), 'vd_frag': frag})
         try:
             with core.new_ydl(o) as ydl:
                 r = ydl.process_ie_result(dict(info), download=True)
@@ -692,6 +1020,12 @@ def _download_option(info, opt, out_dir, callback):
         path = (r.get('requested_downloads') or [{}])[0].get('filepath') or r.get('filepath')
         if not path or not os.path.exists(path):
             raise RuntimeError('下载结束但没有找到文件')
+        with open(path, 'rb') as fh:
+            page = fastdl.is_page(fh.read(512))
+        if page:
+            os.remove(path)
+            raise fastdl.DownloadFailed(fastdl.PAGE_TEXT)
+        core.fragfix.strip_id3(path)
         files.append(path)
     return files, nodes
 
@@ -705,25 +1039,178 @@ def _headers(info, f=None):
     return {k: v for k, v in h.items() if k.lower() not in ('cookie', 'range')}
 
 
-def _fast_download(info, f, fid, out_dir, callback, on_prog, stage):
+def _safe_fid(fid):
+    return re.sub(r'[^\w.-]+', '_', str(fid))
+
+
+def _fast_path(info, f, fid, out_dir):
+    return os.path.join(out_dir, f'{info.get("id") or "video"}.{_safe_fid(fid)}.{f.get("ext") or "mp4"}')
+
+
+def _fast_download(info, f, fid, out_dir, callback, on_prog, known, say):
     from urllib.parse import urlparse
 
     from app import fastdl
     core = _core
+    path = _fast_path(info, f, fid, out_dir)
+    if os.path.exists(path):
+        size = os.path.getsize(path)
+        on_prog(size, size, 0)
+        return path, ''
+    part = path + '.part'
+    had, total = fastdl.saved_progress(part, part + '.vdstate')
+    if had:
+        on_prog(had, total, 0)
     with core.new_ydl(core.base_options(_settings(), core._Logger())) as ydl:
         opener = core.ydl_opener(ydl)
         headers = dict(_headers(info, f), **{'Accept-Encoding': 'identity'})
         urls = f.get('url_candidates') or [f['url']]
-        if len(urls) > 1:
-            callback.on_progress(0, 0, 0, '挑选最快的下载节点')
-            urls = fastdl.rank_urls(urls, headers, opener, is_cancelled=callback.is_cancelled)
-        safe_fid = re.sub(r'[^\w.-]+', '_', str(fid))
-        path = os.path.join(out_dir, f'{info.get("id") or "video"}.{safe_fid}.{f.get("ext") or "mp4"}')
+        if len(urls) > 1 and not known:
+            say('挑选最快的下载节点')
+        urls = fastdl.rank_urls(urls, headers, opener, is_cancelled=callback.is_cancelled, known=known)
+        if not known:
+            say('正在连接')
         chunk = (f.get('downloader_options') or {}).get('http_chunk_size') or 0
-        fastdl.FastDownloader(urls, headers, path, opener, on_progress=on_prog, is_cancelled=callback.is_cancelled,
-                              connections=_connections, max_request=chunk,
+        fastdl.FastDownloader(urls, headers, part, opener, on_progress=on_prog, is_cancelled=callback.is_cancelled,
+                              connections=_connections, max_request=chunk, state_path=part + '.vdstate', adopt_partial=True,
+                              on_stall=lambda: say('网络没有反应，正在重新连接'),
                               total_hint=f.get('filesize') or f.get('filesize_approx') or 0).run()
+    os.replace(part, path)
     return path, urlparse(urls[0]).hostname or ''
+
+
+# ---------------------------------------------------------------- 只下载其中一段（ClipEngine）
+
+_clips = {}
+_clip_no = itertools.count(1)
+_clip_renew_lock = threading.Lock()
+
+
+class _NoClip(Exception):
+    pass
+
+
+def _clip_failed(e, info):
+    from app import fastdl
+    whole = isinstance(e, (fastdl.RangeUnsupported, _NoClip)) or fastdl._http_code(e) is not None
+    return json.dumps({'error': _core.friendly_error(e, info.get('webpage_url'))[0], 'whole': whole}, ensure_ascii=False)
+
+
+def _clip_reader(key, opt, info, f, callback):
+    from app import clip
+    core = _core
+    ydl = core.new_ydl(core.base_options(_settings(), core._Logger()))
+
+    def urls(x):
+        return (x.get('url_candidates') or [x['url']]) if x else []
+
+    def renew():
+        with _clip_renew_lock:
+            with _lock:
+                now = _infos[key][0]
+            if now is info:
+                now = _refresh_info(key, opt, callback)
+            return urls(next((x for x in (now or {}).get('formats') or [] if x.get('format_id') == f['format_id']), None))
+
+    def on_retry(e, n, total):
+        callback.on_retry(f'{core.retry_reason(str(e))}，正在重试（{n}/{total}）')
+
+    r = clip.RangeReader(urls(f), _headers(info, f), core.ydl_opener(ydl), renew, on_retry, callback.is_cancelled)
+    r.info = info
+    r.open()
+    return r
+
+
+def _clip_fragments(info, f, fid, start, end, out_dir, callback, frag):
+    from app import clip
+    from yt_dlp.networking import Request
+    core = _core
+    f = dict(f)
+    if f.get('fragments'):
+        cut = clip.trim_fragments(f['fragments'], start, end)
+        if cut:
+            f['fragments'] = cut[0]
+    elif (f.get('protocol') or '').startswith('m3u8'):
+        with core.new_ydl(core.base_options(_settings(), core._Logger())) as ydl:
+            resp = ydl.urlopen(Request(f['url'], headers=_headers(info, f)))
+            cut = clip.trim_m3u8(resp.read().decode('utf-8', 'ignore'), start, end)
+            if cut:
+                f.update(url=resp.url, hls_media_playlist_data=cut[0], protocol='m3u8_native')
+    else:
+        cut = None
+    if not cut:
+        raise _NoClip('这个视频没法只下载一段')
+    one = _core.QualityOption('', '', fid, 'video', streams=[(fid, 0)])
+    files, _ = _download_option({**info, 'formats': [f]}, one, out_dir, callback, frag)
+    exact = clip.mp4_start(files[0])
+    return files[0], exact if exact is not None and abs(exact - cut[1]) < 3 else cut[1]
+
+
+def clip_prepare(key, index, start, end, out_dir, token):
+    core = _core
+    from app import clip, fastdl
+    callback = _TokenDownloadCallback(token)
+    start, end = float(start), float(end)
+    with _lock:
+        pair = _infos.get(key)
+    if not pair:
+        return json.dumps({'error': '请重新解析这个视频', 'whole': False}, ensure_ascii=False)
+    info, options = pair
+    opt = options[index]
+    os.makedirs(out_dir, exist_ok=True)
+    kinds = ('video', 'audio') if len(opt.streams) == 2 else ('audio' if opt.kind == 'audio' else 'both',)
+    frag = core.fragfix.FragState()
+    for attempt in (0, 1):
+        frag.next_round()
+        fmts = {f.get('format_id'): f for f in info.get('formats') or []}
+        streams, ids = [], []
+        try:
+            for (fid, _est), kind in zip(opt.streams, kinds):
+                f = fmts.get(fid) or {}
+                if _is_direct(f):
+                    r = _clip_reader(key, opt, info, f, callback)
+                    n = next(_clip_no)
+                    _clips[n] = r
+                    ids.append(n)
+                    streams.append({'kind': kind, 'id': n, 'size': r.total})
+                else:
+                    path, offset = _clip_fragments(info, f, fid, start, end, out_dir, callback, frag)
+                    streams.append({'kind': kind, 'path': path, 'offset': offset})
+        except Exception as e:  # noqa: BLE001
+            for n in ids:
+                _clips.pop(n, None)
+            if isinstance(e, (_Cancelled, fastdl.Cancelled)) or callback.is_cancelled():
+                return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
+            new = _refresh_info(key, opt, callback) if attempt == 0 and _EXPIRED_RE.search(str(e)) else None
+            if callback.is_cancelled():
+                return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
+            if new is None:
+                return _clip_failed(e, info)
+            info = new
+            continue
+        f = fmts.get(opt.streams[0][0]) or {}
+        ext = _merged_ext(info, opt) if len(opt.streams) == 2 else \
+            f.get('ext') if f.get('ext') in ('webm', 'mp3') else 'm4a' if opt.kind == 'audio' else 'mp4'
+        return json.dumps({'title': info.get('title') or info.get('id'), 'index': index, 'ext': ext,
+                           'tag': f'{opt.tag}] [片段 {clip.label((start, end))}', 'note': frag.note(end - start),
+                           'streams': streams}, ensure_ascii=False)
+
+
+def clip_read(n, start, end):
+    data = _clips[int(n)].read(int(start), int(end))
+    return json.dumps({'b64': base64.b64encode(data).decode('ascii')})
+
+
+def clip_error(n):
+    r = _clips.get(int(n))
+    return _clip_failed(r.error, r.info) if r and r.error else '{}'
+
+
+def clip_close(n):
+    r = _clips.pop(int(n), None)
+    if r:
+        r.closed = True
+    return json.dumps({'ok': True})
 
 
 # ---------------------------------------------------------------- 封面
@@ -755,7 +1242,7 @@ def cover(key, out_dir):
 
 # ---------------------------------------------------------------- 弹幕版
 
-def danmaku_prepare(key, index, out_dir):
+def danmaku_prepare(key, index, out_dir, start=0.0, end=0.0, area=75):
     with _lock:
         info, options = _infos.get(key, (None, None))
     if not info:
@@ -777,22 +1264,26 @@ def danmaku_prepare(key, index, out_dir):
     xml = next(iter(glob.glob(glob.escape(base) + '.danmaku.*')), None)
     if not xml:
         return json.dumps({'error': '获取弹幕失败'}, ensure_ascii=False)
+    if float(end) > float(start):
+        part = base + '.part.xml'
+        danmaku.write_xml_section(xml, part, (float(start), float(end)))
+        xml = part
     fmts = {f.get('format_id'): f for f in info.get('formats') or []}
     v = fmts.get(options[index].streams[0][0]) or {}
     with open(xml, 'rb') as fp:
-        lay = danmaku.layout(fp.read(), v.get('width') or 1920, v.get('height') or 1080)
+        lay = danmaku.layout(fp.read(), v.get('width') or 1920, v.get('height') or 1080, int(area))
     path = os.path.join(out_dir, 'danmaku_layout.json')
     with open(path, 'w', encoding='utf-8') as fp:
         json.dump(lay, fp, ensure_ascii=False)
     return json.dumps({'xml': xml, 'layout': path, 'count': len(lay['items'])}, ensure_ascii=False)
 
 
-def _download_subs(info, out_dir, callback):
+def _download_subs(info, opt, out_dir, callback, size=0):
     core = _core
     human, autos = core.pick_subtitles(info, 'zh_orig')
     if not (human or autos):
         return []
-    callback.on_progress(0, 0, 0, '下载字幕')
+    callback.on_progress(size, size, 0, '下载字幕')
     base = os.path.join(out_dir, 'subs')
     o = core.base_options(_settings(), core._Logger())
     o.update({'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': bool(autos),
@@ -800,7 +1291,7 @@ def _download_subs(info, out_dir, callback):
               'outtmpl': {'default': base + '.%(ext)s'}})
     try:
         with core.new_ydl(o) as ydl:
-            ydl.process_ie_result(dict(info), download=True)
+            ydl.process_ie_result(dict(core.fix_hls_subs(ydl, info, human, opt)), download=True)
     except Exception:  # noqa: BLE001
         pass
     out = []
@@ -819,11 +1310,22 @@ def history_add(key, index, uri, size, suffix=''):
     if not info:
         return json.dumps({'ok': False})
     v_title = info.get('title') or info.get('id')
+    from app import details
     from app.history import video_key
     count = len(info.get('vd_gallery') or []) if options[index].kind == 'gallery' else 0
     _history.add_record(video_key(info), v_title, _core.platform_name(info), info.get('uploader') or '',
-                        info.get('webpage_url') or '', options[index].tag + suffix, uri, int(size or 0), count=count)
+                        info.get('webpage_url') or '', options[index].tag + suffix, uri, int(size or 0), count=count,
+                        meta=details.collect(info, options[index]))
     return json.dumps({'ok': True})
+
+
+def history_details(row_id, media_json='{}', where=''):
+    from app import details
+    rec = _history.record(int(row_id))
+    if not rec:
+        return '[]'
+    return json.dumps(details.rows({**rec, 'filepath': ''}, _history.details([int(row_id)]).get(int(row_id)),
+                                   json.loads(media_json or '{}'), where), ensure_ascii=False)
 
 
 def history_list(search='', section=-1):
@@ -929,6 +1431,14 @@ def extract_urls(text):
     return json.dumps(_core.extract_urls(_MAGNET_RE.sub(' ', text or '')))
 
 
+def unwrap_links(text):
+    return json.dumps({'text': _core.unwrap_links(text)}, ensure_ascii=False)
+
+
+def no_link_reason(text):
+    return json.dumps({'reason': _core.no_link_reason(text)}, ensure_ascii=False)
+
+
 # ---------------------------------------------------------------- B站登录
 
 def save_bilibili_cookies(cookie_header):
@@ -998,7 +1508,8 @@ _AUX_DOMAINS = {'google.com', 'gstatic.com', 'googleusercontent.com'}
 _SITE_NAMES = {'youtube.com': 'YouTube', 'tiktok.com': 'TikTok', 'x.com': 'X', 'twitter.com': 'X',
                'instagram.com': 'Instagram', 'facebook.com': 'Facebook', 'vimeo.com': 'Vimeo',
                'bilibili.com': 'B站', 'douyin.com': '抖音', 'kuaishou.com': '快手', 'twitch.tv': 'Twitch',
-               'reddit.com': 'Reddit', 'nicovideo.jp': 'niconico', 'weibo.com': '微博', 'xiaohongshu.com': '小红书'}
+               'reddit.com': 'Reddit', 'nicovideo.jp': 'niconico', 'weibo.com': '微博', 'xiaohongshu.com': '小红书',
+               'tencent.com': '腾讯元宝'}
 
 
 def _site_of(domain):
@@ -1024,6 +1535,25 @@ def _yt_cookie_count():
     return 1 if 'youtube.com' in names or 'youtube' in names else 0
 
 
+def _login_saved(key):
+    return _core.login_saved(key) or key == 'youtube.com' and bool(_yt_cookie_count())
+
+
+def logins_check(force=False):
+    from app import login_check
+    key_of = {n: login_check.key_of(f'https://{"youtube.com" if n == "youtube" else n}/') for n in _cookie_files()}
+    if not key_of:
+        return '{}'
+    res = {r.key: r for r in login_check.check_all(list(dict.fromkeys(key_of.values())), _settings(), _login_saved, bool(force), _print)}
+    return json.dumps({n: {'state': res[k].state, 'text': res[k].text} for n, k in key_of.items() if k in res}, ensure_ascii=False)
+
+
+def login_test(site):
+    from app import login_check
+    r = login_check.check(login_check.key_of(f'https://{site}/'), _settings(), True, True, _print)
+    return json.dumps({'state': r.state, 'text': r.text, 'offline': r.offline}, ensure_ascii=False)
+
+
 def cookies_import(path):
     import collections
     from app import secure_store
@@ -1041,11 +1571,16 @@ def cookies_import(path):
     aux = [c for site in list(by_site) if site in _AUX_DOMAINS for c in by_site.pop(site)]
     if aux:
         by_site['youtube.com'].extend(aux)
-    if 'youtube.com' in by_site and not {c.name for c in by_site['youtube.com']} & _YT_LOGIN_NAMES:
-        if len(by_site) == 1:
-            return json.dumps({'error': '文件里的 YouTube cookies 不含登录状态：请先在浏览器里登录 YouTube 再导出'},
-                              ensure_ascii=False)
-        by_site.pop('youtube.com')
+    from app import login_check
+    logins = [k for k, _ in login_check.sites_in(cookies)]
+    key_of = {site: login_check.key_of(f'https://{site}/') for site in by_site}
+    empty = [site for site in by_site if key_of[site] in login_check.SITES and key_of[site] not in logins]
+    for site in empty:
+        by_site.pop(site)
+    if not by_site:
+        name = '、'.join(dict.fromkeys(login_check.name_of(key_of[s]) for s in empty))
+        return json.dumps({'error': f'没有导入：文件里没有 {name} 的登录信息，多半是没登录就导出了。先在电脑浏览器里登录 {name}，再导出一次'},
+                          ensure_ascii=False)
     for site, items in by_site.items():
         secure_store.save_cookies(_cookie_path(site), items)
     if 'youtube.com' in by_site:
@@ -1077,6 +1612,15 @@ def site_cookies_save(site, cookies_json):
     return cookies_status()
 
 
+def _login_expires(site, jar):
+    from app import login_check
+    key = login_check.key_of(f'https://{site}/')
+    names = _YT_LOGIN_NAMES if key == 'youtube.com' else login_check.SITES[key][2] if key in login_check.SITES else None
+    pick = min if key == 'youtube.com' else max
+    end = pick((c.expires for c in jar if (c.expires or 0) > 0 and (names is None or c.name in names)), default=0)
+    return end + 30 * 86400 if end and names is None else end
+
+
 def cookies_status():
     from app import secure_store
     sites = []
@@ -1086,13 +1630,12 @@ def cookies_status():
         jar = secure_store.load_cookies(path)
         if not jar:
             continue
-        login = [c for c in jar if c.expires and (site != 'youtube.com' or c.name in _YT_LOGIN_NAMES)]
         try:
             age = int((time.time() - os.path.getmtime(path)) // 86400)
         except OSError:
             age = 0
         sites.append({'site': name, 'name': _site_label(site), 'count': len(jar), 'age_days': age,
-                      'expires': min((c.expires for c in login), default=0)})
+                      'expires': _login_expires(site, jar)})
     return json.dumps({'sites': sites}, ensure_ascii=False)
 
 
@@ -1109,6 +1652,37 @@ def cookies_clear(site=''):
 # ---------------------------------------------------------------- YouTube JS 验证（iOS JavaScriptCore）
 
 _JSC_REGISTERED = False
+
+# yt-dlp-ejs 0.9.0 使用 structuredClone：iOS JavaScriptCore 内置环境无 DOM/Node globals，在此补全。
+_V8_HEAD = '''var __vd_out = null;
+globalThis.console = {log: function (s) { __vd_out = String(s); }, error: function () {}, warn: function () {},
+  info: function () {}, debug: function () {}};
+if (typeof structuredClone === "undefined") globalThis.structuredClone = function (value) {
+  const seen = new Map();
+  const copy = function (x) {
+    if (typeof x === "function" || typeof x === "symbol") throw new Error("DataCloneError");
+    if (x === null || typeof x !== "object") return x;
+    if (seen.has(x)) return seen.get(x);
+    let out;
+    const keep = function (o) { seen.set(x, o); return o; };
+    if (Array.isArray(x)) { out = keep(new Array(x.length)); for (const k of Object.keys(x)) out[k] = copy(x[k]); return out; }
+    if (x instanceof Date) return keep(new Date(x.getTime()));
+    if (x instanceof RegExp) return keep(new RegExp(x.source, x.flags));
+    if (x instanceof Map) { out = keep(new Map()); x.forEach(function (v, k) { out.set(copy(k), copy(v)); }); return out; }
+    if (x instanceof Set) { out = keep(new Set()); x.forEach(function (v) { out.add(copy(v)); }); return out; }
+    if (x instanceof ArrayBuffer) return keep(x.slice(0));
+    if (ArrayBuffer.isView(x)) return keep(new x.constructor(x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength)));
+    out = keep({});
+    for (const k of Object.keys(x)) out[k] = copy(x[k]);
+    return out;
+  };
+  return copy(value);
+};
+'''
+
+
+def v8_script(stdin):
+    return _V8_HEAD + stdin + '\n;__vd_out;'
 
 
 def _register_jsc_provider():
@@ -1143,10 +1717,7 @@ def _register_jsc_provider():
                 return False
 
         def _run_js_runtime(self, stdin, /):
-            code = ('var __vd_out = null;\n'
-                    'globalThis.console = {log: function (s) { __vd_out = String(s); },'
-                    ' error: function () {}, warn: function () {}, info: function () {}, debug: function () {}};\n'
-                    + stdin + '\n;__vd_out;')
+            code = v8_script(stdin)
             try:
                 out = _ios_native.js_evaluate(code)
             except Exception as e:  # noqa: BLE001
@@ -1212,6 +1783,40 @@ def app_check(current):
     except Exception as e:  # noqa: BLE001
         return json.dumps({'ok': False, 'error': _net_error(e)})
     return json.dumps({'ok': True, **(rel or {'version': ''})}, ensure_ascii=False)
+
+
+def app_download(rel, folder, token, mirror=True):
+    from app import app_update, fastdl
+    cb = _TokenDownloadCallback(token)
+    last = ['']
+
+    def progress(done, total, speed):
+        if speed:
+            last[0] = ''
+        cb.on_progress(done, total, speed, last[0])
+
+    def note(text):
+        last[0] = text
+        cb.say(text)
+
+    try:
+        return json.dumps({'path': app_update.download_package(
+            json.loads(rel) if isinstance(rel, str) else rel, folder, progress, cb.is_cancelled, note, mirror)},
+            ensure_ascii=False)
+    except InterruptedError:
+        return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
+    except app_update.BadPackage as e:
+        return json.dumps({'error': str(e), 'bad': True}, ensure_ascii=False)
+    except fastdl.DownloadFailed as e:
+        page = str(e) == fastdl.PAGE_TEXT
+        return json.dumps({'error': '收到的是一个网页，不是安装包。公共 Wi-Fi 要先在浏览器里登录，登录好再点「重试」' if page else str(e)},
+                          ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        if getattr(e, 'errno', None) == errno.ENOSPC:
+            return json.dumps({'error': '手机的存储空间不够，安装包存不下。清理一些空间再试'}, ensure_ascii=False)
+        if getattr(e, 'code', None):
+            return json.dumps({'error': f'下载地址打不开（HTTP {e.code}）。过一会儿再试，或者用浏览器下载'}, ensure_ascii=False)
+        return json.dumps({'error': _net_error(e)}, ensure_ascii=False)
 
 
 def comments_fetch(url, opts, out_root, token, yt_key=''):
@@ -1295,16 +1900,24 @@ def _net_error(e):
 
 _FUNCS = {
     'init': init,
+    'preload': preload,
+    'help_json': help_json,
     'health_check': health_check,
+    'needs_queue': needs_queue,
     'parse': parse,
     'collection_entries': collection_entries,
     'collection_switch': collection_switch,
     'bili_favorites': bili_favorites,
     'download': download,
+    'clip_prepare': clip_prepare,
+    'clip_read': clip_read,
+    'clip_error': clip_error,
+    'clip_close': clip_close,
     'comments_fetch': comments_fetch,
     'cover': cover,
     'danmaku_prepare': danmaku_prepare,
     'history_add': history_add,
+    'history_details': history_details,
     'history_list': history_list,
     'history_sections': history_sections,
     'section_create': section_create,
@@ -1325,6 +1938,8 @@ _FUNCS = {
     'cookies_import': cookies_import,
     'cookies_status': cookies_status,
     'cookies_clear': cookies_clear,
+    'logins_check': logins_check,
+    'login_test': login_test,
     'site_cookies_save': site_cookies_save,
     'save_bilibili_cookies': save_bilibili_cookies,
     'qr_start': qr_start,
@@ -1336,10 +1951,14 @@ _FUNCS = {
     'core_update': core_update,
     'core_reset': core_reset,
     'app_check': app_check,
+    'app_download': app_download,
+    'v8_script': v8_script,
     'set_codec_pref': set_codec_pref,
     'set_show_hdr': set_show_hdr,
     'set_connections': set_connections,
     'extract_urls': extract_urls,
+    'unwrap_links': unwrap_links,
+    'no_link_reason': no_link_reason,
 }
 
 

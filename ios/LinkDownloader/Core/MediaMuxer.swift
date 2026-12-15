@@ -597,4 +597,115 @@ enum MediaMuxer {
         }
         return sample
     }
+
+    // MARK: - 片段无损裁剪 & 媒体元数据读取
+
+    static func trimMedia(asset: AVAsset, output: URL, timeRange: CMTimeRange, isCancelled: @escaping () -> Bool) async throws {
+        try? FileManager.default.removeItem(at: output)
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            throw MuxError.exportFailed("无法初始化无损裁剪导出器")
+        }
+        session.outputURL = output
+        let ext = output.pathExtension.lowercased()
+        session.outputFileType = ext == "m4a" ? .m4a : (ext == "mov" ? .mov : .mp4)
+        session.timeRange = timeRange
+        session.shouldOptimizeForNetworkUse = true
+
+        let monitor = Task {
+            while !Task.isCancelled {
+                if isCancelled() {
+                    session.cancelExport()
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        await session.export()
+        monitor.cancel()
+
+        if isCancelled() || session.status == .cancelled {
+            try? FileManager.default.removeItem(at: output)
+            throw MuxError.cancelled
+        }
+        if session.status != .completed {
+            throw MuxError.exportFailed(session.error?.localizedDescription ?? "裁剪导出失败")
+        }
+    }
+
+    static func inspectMedia(url: URL) async -> String {
+        guard FileManager.default.fileExists(atPath: url.path) else { return "{}" }
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        var info: [String: Any] = [:]
+
+        if let dur = try? await asset.load(.duration), dur.seconds.isFinite, dur.seconds > 0 {
+            info["dur"] = (dur.seconds * 10).rounded() / 10.0
+        }
+
+        if let vTracks = try? await asset.loadTracks(withMediaType: .video), let vt = vTracks.first {
+            if let size = try? await vt.load(.naturalSize),
+               let tx = try? await vt.load(.preferredTransform) {
+                let transformed = size.applying(tx)
+                let w = Int(abs(transformed.width).rounded())
+                let h = Int(abs(transformed.height).rounded())
+                if w > 0 && h > 0 {
+                    info["w"] = w
+                    info["h"] = h
+                }
+            }
+            if let fps = try? await vt.load(.nominalFrameRate), fps > 0 {
+                info["fps"] = (Double(fps) * 100).rounded() / 100.0
+            }
+            if let vrate = try? await vt.load(.estimatedDataRate), vrate > 0 {
+                info["rate"] = Int((vrate / 1000).rounded())
+            }
+            if let descs = try? await vt.load(.formatDescriptions), let desc = descs.first {
+                let subType = CMFormatDescriptionGetMediaSubType(desc)
+                switch subType {
+                case kCMVideoCodecType_H264: info["vc"] = "avc1"
+                case kCMVideoCodecType_HEVC: info["vc"] = "hev1"
+                case kCMVideoCodecType_AV1: info["vc"] = "av01"
+                case kCMVideoCodecType_MPEG4Video: info["vc"] = "mp4v"
+                default:
+                    if subType == 0x64766831 || subType == 0x64766865 { // dvh1 / dvhe
+                        info["vc"] = "dvhe"
+                        info["hdr"] = "Dolby Vision"
+                    }
+                }
+                if let exts = CMFormatDescriptionGetExtensions(desc) as? [String: Any] {
+                    if let transfer = exts[kCMFormatDescriptionExtension_TransferFunction as String] as? String {
+                        if transfer.contains("2084") || transfer.contains("PQ") {
+                            info["hdr"] = info["hdr"] ?? "HDR10"
+                        } else if transfer.contains("HLG") {
+                            info["hdr"] = info["hdr"] ?? "HLG"
+                        }
+                    }
+                }
+            }
+        }
+
+        if let aTracks = try? await asset.loadTracks(withMediaType: .audio), let at = aTracks.first {
+            if let descs = try? await at.load(.formatDescriptions), let desc = descs.first {
+                if let basic = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                    switch basic.pointee.mFormatID {
+                    case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2:
+                        info["ac"] = "mp4a"
+                    case kAudioFormatFLAC: info["ac"] = "flac"
+                    case kAudioFormatAppleLossless: info["ac"] = "alac"
+                    case kAudioFormatOpus: info["ac"] = "opus"
+                    case kAudioFormatMPEGLayer3: info["ac"] = "mp3"
+                    case kAudioFormatAC3: info["ac"] = "ac-3"
+                    case kAudioFormatEnhancedAC3: info["ac"] = "ec-3"
+                    default: break
+                    }
+                }
+            }
+            if info["rate"] == nil, let arate = try? await at.load(.estimatedDataRate), arate > 0 {
+                info["rate"] = Int((arate / 1000).rounded())
+            }
+        }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: info),
+              let json = String(data: data, encoding: .utf8) else { return "{}" }
+        return json
+    }
 }

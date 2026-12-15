@@ -1,6 +1,9 @@
+import AVFoundation
 import Foundation
+import ImageIO
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 
 /// 管理 iOS 沙盒路径（「文件」App 可见的 Documents/链接解析下载器、私有数据目录、缓存目录）与系统相册写入。
 enum StorageManager {
@@ -235,6 +238,94 @@ enum StorageManager {
         guard assets.count > 0 else { return }
         try? await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest.deleteAssets(assets)
+        }
+    }
+
+    static func saveGifToPhotos(fileURL: URL) async throws -> String {
+        let ok = await ensurePhotoWritePermission()
+        guard ok else {
+            throw NSError(domain: "StorageManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有系统相册写入权限，请在系统设置中开启"])
+        }
+        var localId = ""
+        try await PHPhotoLibrary.shared().performChanges {
+            let req = PHAssetCreationRequest.forAsset()
+            req.addResource(with: .photo, fileURL: fileURL, options: nil)
+            localId = req.placeholderForCreatedAsset?.localIdentifier ?? ""
+        }
+        return localId
+    }
+
+    /// 将实况图的照片和视频合成为原生 Apple Live Photo 存入系统相册（失败时回退为分别保存）
+    static func saveLivePhotoToPhotos(imageURL: URL, videoURL: URL) async throws -> String {
+        let ok = await ensurePhotoWritePermission()
+        guard ok else {
+            throw NSError(domain: "StorageManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有系统相册写入权限，请在系统设置中开启"])
+        }
+        let assetId = UUID().uuidString
+        let tmpDir = cachesURL.appendingPathComponent("live_\(assetId)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let taggedImg = tmpDir.appendingPathComponent("photo.jpg")
+        let taggedMov = tmpDir.appendingPathComponent("video.mov")
+
+        do {
+            try tagLivePhotoImage(src: imageURL, dest: taggedImg, assetId: assetId)
+            try await tagLivePhotoVideo(src: videoURL, dest: taggedMov, assetId: assetId)
+            var localId = ""
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, fileURL: taggedImg, options: nil)
+                let movOpts = PHAssetResourceCreationOptions()
+                movOpts.shouldMoveFile = false
+                req.addResource(with: .pairedVideo, fileURL: taggedMov, options: movOpts)
+                localId = req.placeholderForCreatedAsset?.localIdentifier ?? ""
+            }
+            return localId
+        } catch {
+            // 回退：分别保存到相册，至少不丢失图片和视频
+            let id1 = (try? await saveMediaToPhotos(fileURL: imageURL, isVideo: false)) ?? ""
+            _ = try? await saveMediaToPhotos(fileURL: videoURL, isVideo: true)
+            return id1
+        }
+    }
+
+    private static func tagLivePhotoImage(src: URL, dest: URL, assetId: String) throws {
+        guard let source = CGImageSourceCreateWithURL(src as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw NSError(domain: "StorageManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法读取实况照片图像"])
+        }
+        var props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]) ?? [:]
+        var makerApple = (props[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any]) ?? [:]
+        makerApple["17"] = assetId
+        props[kCGImagePropertyMakerAppleDictionary as String] = makerApple
+
+        guard let destRef = CGImageDestinationCreateWithURL(dest as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "StorageManager", code: 3, userInfo: [NSLocalizedDescriptionKey: "无法创建实况 JPEG"])
+        }
+        CGImageDestinationAddImage(destRef, cgImage, props as CFDictionary)
+        guard CGImageDestinationFinalize(destRef) else {
+            throw NSError(domain: "StorageManager", code: 4, userInfo: [NSLocalizedDescriptionKey: "写入实况照片失败"])
+        }
+    }
+
+    private static func tagLivePhotoVideo(src: URL, dest: URL, assetId: String) async throws {
+        let asset = AVURLAsset(url: src, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            throw NSError(domain: "StorageManager", code: 5, userInfo: [NSLocalizedDescriptionKey: "无法处理实况视频"])
+        }
+        let item = AVMutableMetadataItem()
+        item.key = AVMetadataKey.quickTimeMetadataKeyContentIdentifier as NSString
+        item.keySpace = .quickTimeMetadata
+        item.value = assetId as NSString
+        item.dataType = kCMMetadataBaseDataType_UTF8 as String
+        session.metadata = [item]
+        session.outputURL = dest
+        session.outputFileType = .mov
+        session.shouldOptimizeForNetworkUse = true
+        await session.export()
+        if session.status != .completed {
+            throw session.error ?? NSError(domain: "StorageManager", code: 6, userInfo: [NSLocalizedDescriptionKey: "封装实况视频失败"])
         }
     }
 }

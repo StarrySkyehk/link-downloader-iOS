@@ -4,6 +4,7 @@ import SwiftUI
 struct RootView: View {
     @ObservedObject var vm: AppViewModel
     @ObservedObject private var mediaOverlay = MediaOverlay.shared
+    @ObservedObject private var netGuard = NetGuard.shared
     @Environment(\.colorScheme) private var systemScheme
 
     @State private var showAvatarReplacementPicker: Bool = false
@@ -196,6 +197,30 @@ struct RootView: View {
             SectionEditorDialog(edit: edit, vm: vm)
                 .environment(\.palette, P).environment(\.typo, typo)
         }
+        .sheet(item: $vm.galleryItem) { item in
+            GalleryPickerView(item: item, vm: vm)
+                .environment(\.palette, P).environment(\.typo, typo)
+        }
+        .sheet(item: $vm.clipItem) { item in
+            ClipSheetView(item: item, vm: vm)
+                .environment(\.palette, P).environment(\.typo, typo)
+        }
+        .sheet(item: $vm.detailsSheet) { details in
+            DetailsSheetView(data: details, vm: vm)
+                .environment(\.palette, P).environment(\.typo, typo)
+        }
+        .sheet(isPresented: $vm.showHelp) {
+            HelpView(vm: vm)
+                .environment(\.palette, P).environment(\.typo, typo)
+        }
+        .sheet(isPresented: $vm.showTour) {
+            TourModalView(vm: vm)
+                .environment(\.palette, P).environment(\.typo, typo)
+        }
+        .sheet(isPresented: $vm.showQrScanner) {
+            QrScannerView(vm: vm)
+                .environment(\.palette, P).environment(\.typo, typo)
+        }
         // Native playback, quick look & sharing
         .fullScreenCover(item: $mediaOverlay.playerItem) { item in
             MediaPlayerSheet(url: item.url).ignoresSafeArea()
@@ -205,6 +230,23 @@ struct RootView: View {
         }
         .sheet(item: $mediaOverlay.shareItem) { item in
             ShareSheet(items: item.items)
+        }
+        // Cellular network confirmation
+        .alert(
+            "当前正在使用移动数据",
+            isPresented: Binding(
+                get: { netGuard.asking },
+                set: { if !$0 && netGuard.asking { netGuard.chooseWifi() } }
+            )
+        ) {
+            Button("继续用流量下载") {
+                netGuard.chooseContinue()
+            }
+            Button("等连上 Wi-Fi", role: .cancel) {
+                netGuard.chooseWifi()
+            }
+        } message: {
+            Text("系统检测到正在使用蜂窝网络，是否继续下载？可在「设置」中调整下载网络策略。")
         }
         // Duplicate download confirmation
         .alert(

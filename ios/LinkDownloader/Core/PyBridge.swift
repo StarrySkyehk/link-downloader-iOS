@@ -5,10 +5,18 @@ import UIKit
 final class DownloadCallback {
     private let lock = NSLock()
     private var _cancelled = false
+    var prefix: String = ""
     let onProgress: (Int64, Int64, Int64, String) -> Void
+    var onRetry: ((String) -> Void)?
 
-    init(onProgress: @escaping (Int64, Int64, Int64, String) -> Void) {
+    init(
+        prefix: String = "",
+        onProgress: @escaping (Int64, Int64, Int64, String) -> Void,
+        onRetry: ((String) -> Void)? = nil
+    ) {
+        self.prefix = prefix
         self.onProgress = onProgress
+        self.onRetry = onRetry
     }
 
     var cancelled: Bool {
@@ -43,6 +51,7 @@ final class PyBridge {
     private let tokenLock = NSLock()
     private var nextToken: Int64 = 1
     private var dlCallbacks: [Int64: DownloadCallback] = [:]
+    private var parseNoteCallbacks: [Int64: (String) -> Bool] = [:]
     private var commentCallbacks: [Int64: CommentCallback] = [:]
     private var coreCallbacks: [Int64: (Float) -> Void] = [:]
 
@@ -69,9 +78,23 @@ final class PyBridge {
 
         PyBridgeRuntime.setDownloadProgressHandler({ [weak self] token, done, total, speed, stage in
             guard let cb = self?.dlCallback(for: token) else { return }
-            cb.onProgress(done, total, speed, stage)
+            let msg = cb.prefix.isEmpty ? stage : (stage.isEmpty ? cb.prefix : "\(cb.prefix) · \(stage)")
+            cb.onProgress(done, total, speed, msg)
         }, isCancelledHandler: { [weak self] token in
             self?.dlCallback(for: token)?.cancelled ?? false
+        }, retryHandler: { [weak self] token, text in
+            self?.dlCallback(for: token)?.onRetry?(text)
+        })
+
+        PyBridgeRuntime.setParseNoteHandler { [weak self] token, text in
+            guard let cb = self?.parseNoteCallback(for: token) else { return true }
+            return cb(text)
+        }
+
+        PyBridgeRuntime.setPageFetchHandler({ url, marks in
+            PageFetcher.shared.fetch(url: url, marks: marks)
+        }, watchHandler: { url, playJs in
+            PageFetcher.shared.watch(url: url, playJs: playJs)
         })
 
         PyBridgeRuntime.setCommentProgressHandler({ [weak self] token, jsonStr in
@@ -110,6 +133,12 @@ final class PyBridge {
         tokenLock.lock()
         defer { tokenLock.unlock() }
         return dlCallbacks[token]
+    }
+
+    private func parseNoteCallback(for token: Int64) -> ((String) -> Bool)? {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return parseNoteCallbacks[token]
     }
 
     private func commentCallback(for token: Int64) -> CommentCallback? {
@@ -178,8 +207,26 @@ final class PyBridge {
 
     func healthCheck() -> [String: Any] { callDict("health_check") }
 
-    func parse(url: String, probe: Bool = true) -> [String: Any] {
-        callDict("parse", args: ["url": url, "probe": probe])
+    func preload() -> [String: Any] { callDict("preload") }
+
+    func helpJSON() -> [String: Any] { callDict("help_json") }
+
+    func needsQueue(_ url: String) -> Bool {
+        (callDict("needs_queue", args: ["url": url])["queued"] as? Bool) ?? false
+    }
+
+    func parse(url: String, probe: Bool = true, onNote: ((String) -> Bool)? = nil) -> [String: Any] {
+        var token: Int64 = 0
+        if let onNote {
+            token = allocToken()
+            tokenLock.lock(); parseNoteCallbacks[token] = onNote; tokenLock.unlock()
+        }
+        defer {
+            if token != 0 {
+                tokenLock.lock(); parseNoteCallbacks.removeValue(forKey: token); tokenLock.unlock()
+            }
+        }
+        return callDict("parse", args: ["url": url, "probe": probe, "token": token])
     }
 
     func collectionEntries(key: String) -> [String: Any] {
@@ -194,11 +241,39 @@ final class PyBridge {
         callDict("bili_favorites")
     }
 
-    func download(key: String, index: Int, outDir: String, callback: DownloadCallback, wantSubs: Bool) -> [String: Any] {
+    func download(key: String, index: Int, outDir: String, callback: DownloadCallback, wantSubs: Bool, pick: String = "") -> [String: Any] {
         let token = allocToken()
         tokenLock.lock(); dlCallbacks[token] = callback; tokenLock.unlock()
         defer { tokenLock.lock(); dlCallbacks.removeValue(forKey: token); tokenLock.unlock() }
-        return callDict("download", args: ["key": key, "index": index, "out_dir": outDir, "token": token, "want_subs": wantSubs])
+        return callDict("download", args: ["key": key, "index": index, "out_dir": outDir, "token": token, "want_subs": wantSubs, "pick": pick])
+    }
+
+    func clipPrepare(key: String, index: Int, start: Double, end: Double, outDir: String, callback: DownloadCallback) -> [String: Any] {
+        let token = allocToken()
+        tokenLock.lock(); dlCallbacks[token] = callback; tokenLock.unlock()
+        defer { tokenLock.lock(); dlCallbacks.removeValue(forKey: token); tokenLock.unlock() }
+        return callDict("clip_prepare", args: [
+            "key": key, "index": index, "start": start, "end": end, "out_dir": outDir, "token": token,
+        ])
+    }
+
+    func clipRead(id: Int, start: Int64, end: Int64) throws -> Data {
+        let res = callDict("clip_read", args: ["n": id, "start": start, "end": end])
+        if let err = res["error"] as? String, !err.isEmpty {
+            throw NSError(domain: "PyBridge.Clip", code: 1, userInfo: [NSLocalizedDescriptionKey: err])
+        }
+        guard let b64 = res["b64"] as? String, let data = Data(base64Encoded: b64) else {
+            throw NSError(domain: "PyBridge.Clip", code: 2, userInfo: [NSLocalizedDescriptionKey: "片段数据解码失败"])
+        }
+        return data
+    }
+
+    func clipError(id: Int) -> [String: Any] {
+        callDict("clip_error", args: ["n": id])
+    }
+
+    func clipClose(id: Int) {
+        _ = callDict("clip_close", args: ["n": id])
     }
 
     func commentsFetch(url: String, opts: String, outRoot: String, callback: CommentCallback, ytKey: String = "") -> [String: Any] {
@@ -212,14 +287,23 @@ final class PyBridge {
         callDict("cover", args: ["key": key, "out_dir": outDir])
     }
 
-    func danmakuPrepare(key: String, index: Int, outDir: String) -> [String: Any] {
-        callDict("danmaku_prepare", args: ["key": key, "index": index, "out_dir": outDir])
+    func danmakuPrepare(key: String, index: Int, outDir: String, start: Double = 0, end: Double = 0, area: Int = 75) -> [String: Any] {
+        callDict("danmaku_prepare", args: [
+            "key": key, "index": index, "out_dir": outDir, "start": start, "end": end, "area": area,
+        ])
     }
 
     // MARK: - 历史记录与分区
 
     func historyAdd(key: String, index: Int, uri: String, size: Int64, suffix: String = "") {
         _ = callDict("history_add", args: ["key": key, "index": index, "uri": uri, "size": size, "suffix": suffix])
+    }
+
+    func historyDetails(rowId: Int64, mediaJSON: String, whereText: String) -> [[String]] {
+        let raw = callRaw("history_details", args: ["row_id": rowId, "media_json": mediaJSON, "where": whereText])
+        guard let data = raw.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String]] else { return [] }
+        return arr
     }
 
     func historyList(search: String = "", section: Int64 = -1) -> [[String: Any]] {
@@ -297,6 +381,8 @@ final class PyBridge {
     func cookiesImport(path: String) -> [String: Any] { callDict("cookies_import", args: ["path": path]) }
     func cookiesStatus() -> [String: Any] { callDict("cookies_status") }
     func cookiesClear(site: String = "") -> [String: Any] { callDict("cookies_clear", args: ["site": site]) }
+    func loginsCheck(force: Bool = false) -> [String: Any] { callDict("logins_check", args: ["force": force]) }
+    func loginTest(site: String) -> [String: Any] { callDict("login_test", args: ["site": site]) }
 
     func saveSiteCookies(site: String, cookiesJSON: String) -> [String: Any] {
         callDict("site_cookies_save", args: ["site": site, "cookies_json": cookiesJSON])
@@ -325,6 +411,21 @@ final class PyBridge {
 
     func coreReset() -> [String: Any] { callDict("core_reset") }
     func appCheck(current: String) -> [String: Any] { callDict("app_check", args: ["current": current]) }
+
+    func appDownload(rel: [String: Any], folder: String, mirror: Bool = true, callback: DownloadCallback) -> [String: Any] {
+        let token = allocToken()
+        tokenLock.lock(); dlCallbacks[token] = callback; tokenLock.unlock()
+        defer { tokenLock.lock(); dlCallbacks.removeValue(forKey: token); tokenLock.unlock() }
+        let relJSON: String = {
+            guard let d = try? JSONSerialization.data(withJSONObject: rel),
+                  let s = String(data: d, encoding: .utf8) else { return "{}" }
+            return s
+        }()
+        return callDict("app_download", args: ["rel": relJSON, "folder": folder, "token": token, "mirror": mirror])
+    }
+
+    func v8Script(_ stdin: String) -> String { callRaw("v8_script", args: ["stdin": stdin]) }
+
     func setCodecPref(_ pref: String) { _ = callDict("set_codec_pref", args: ["pref": pref]) }
     func setShowHdr(_ on: Bool) { _ = callDict("set_show_hdr", args: ["on": on]) }
     func setConnections(_ n: Int) { _ = callDict("set_connections", args: ["n": n]) }
@@ -334,6 +435,14 @@ final class PyBridge {
         guard let data = raw.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return [] }
         return arr
+    }
+
+    func unwrapLinks(_ text: String) -> String {
+        (callDict("unwrap_links", args: ["text": text])["text"] as? String) ?? text
+    }
+
+    func noLinkReason(_ text: String) -> String {
+        (callDict("no_link_reason", args: ["text": text])["reason"] as? String) ?? ""
     }
 
     // MARK: - 谷歌云盘桥接（ios_cloud_bridge）

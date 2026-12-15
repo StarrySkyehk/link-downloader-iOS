@@ -141,9 +141,45 @@ struct AppUpdateInfo: Identifiable {
     var id: String { version }
     let version: String
     let url: String
+    let downloadUrl: String
+    let assetName: String
+    let size: Int64
     let body: String
     let groups: [UpdateNoteSection]
     let publishedAt: String
+    let rawDict: [String: Any]
+}
+
+struct CookieValidity: Hashable {
+    let state: String // "ok", "expired", "offline", "unknown"
+    let text: String
+}
+
+struct HelpGuideStep: Identifiable, Hashable {
+    var id: String { title }
+    let icon: String
+    let title: String
+    let body: String
+}
+
+struct HelpGuideQA: Identifiable, Hashable {
+    var id: String { q }
+    let q: String
+    let a: String
+    let group: String
+}
+
+struct HelpGuideData {
+    let steps: [HelpGuideStep]
+    let faq: [HelpGuideQA]
+}
+
+struct DetailsSheetData: Identifiable {
+    var id: Int64 { recordId }
+    let recordId: Int64
+    let title: String
+    let thumb: String
+    let rows: [[String]]
 }
 
 struct SiteLoginTarget: Identifiable {
@@ -326,6 +362,13 @@ final class AppViewModel: ObservableObject {
     @Published var sectionEditor: SectionEdit?
     @Published var appUpdateModal: AppUpdateInfo?
     @Published var commentJob: CommentJob?
+    @Published var galleryItem: VideoItem?
+    @Published var clipItem: VideoItem?
+    @Published var detailsSheet: DetailsSheetData?
+    @Published var showHelp: Bool = false
+    @Published var showTour: Bool = false
+    @Published var showQrScanner: Bool = false
+    @Published var helpData: HelpGuideData?
 
     // Greeting & Persona
     @Published var greeting: String = Greetings.pick(name: "")
@@ -347,8 +390,9 @@ final class AppViewModel: ObservableObject {
     @Published var defaultRes: Int = 1080
     @Published var wantSubs: Bool = true
     @Published var wantCover: Bool = false
-    @Published var wantDanmaku: Bool = true
+    @Published var wantDanmaku: Bool = false
     @Published var danmakuFps: Int = 60
+    @Published var danmakuArea: Int = 75
     @Published var danmakuHevc: Bool = true
     @Published var danmakuPreferFps: Bool = false
     @Published var saveToPhotos: Bool = true
@@ -356,16 +400,28 @@ final class AppViewModel: ObservableObject {
     @Published var showHdr: Bool = false
     @Published var codecPref: String = "compat"
     @Published var connections: Int = 8
+    @Published var netMode: String = "ask" // ask, continue, wifi
+    @Published var libraryView: String = "list" // list, grid
+    @Published var tourShown: Bool = false
 
     // Accounts & Updates
     @Published var bili: BiliAccount?
     @Published var cookieSites: [CookieSite] = []
+    @Published var cookieValidity: [String: CookieValidity] = [:]
     @Published var core: CoreStatus = CoreStatus()
     @Published var autoCoreUpdate: Bool = true
     @Published var coreChannel: String = "stable"
     @Published var appUpdate: AppUpdateInfo?
     @Published var appBannerHidden: Bool = false
     @Published var checkAppUpdate: Bool = true
+    @Published var appDlActive: Bool = false
+    @Published var appDlProgress: Double = 0
+    @Published var appDlSpeed: String = ""
+    @Published var appDlStage: String = ""
+    @Published var appDlPath: URL?
+    @Published var appDlError: String = ""
+    @Published var appDlBad: Bool = false
+    private var appDlCb: DownloadCallback?
 
     // History, Parses, Sections, Search
     @Published var historySearch: String = ""
@@ -390,6 +446,7 @@ final class AppViewModel: ObservableObject {
     let tg = TgModel()
     let cloud = CloudModel()
     let repo = DownloadRepo.shared
+    let netGuard = NetGuard.shared
 
     private let parseLimiter = ParseLimiter(permits: 3)
     private var cancellables: Set<AnyCancellable> = []
@@ -397,11 +454,11 @@ final class AppViewModel: ObservableObject {
     private let ud = UserDefaults.standard
 
     var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.7.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.8.1"
     }
 
     var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "18"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "21"
     }
 
     var showUpdateBanner: AppUpdateInfo? {
@@ -429,8 +486,10 @@ final class AppViewModel: ObservableObject {
         defaultRes = ud.object(forKey: "default_res") as? Int ?? 1080
         wantSubs = ud.object(forKey: "want_subs") as? Bool ?? true
         wantCover = ud.object(forKey: "want_cover") as? Bool ?? false
-        wantDanmaku = ud.object(forKey: "want_danmaku") as? Bool ?? true
+        wantDanmaku = ud.object(forKey: "want_danmaku") as? Bool ?? false
         danmakuFps = ud.object(forKey: "danmaku_fps") as? Int ?? 60
+        let rawArea = ud.object(forKey: "danmaku_area") as? Int ?? 75
+        danmakuArea = [10, 25, 50, 75, 100].contains(rawArea) ? rawArea : 75
         danmakuHevc = ud.object(forKey: "danmaku_hevc") as? Bool ?? true
         danmakuPreferFps = ud.object(forKey: "danmaku_prefer_fps") as? Bool ?? false
         saveToPhotos = ud.object(forKey: "save_to_photos") as? Bool ?? true
@@ -438,6 +497,9 @@ final class AppViewModel: ObservableObject {
         showHdr = ud.bool(forKey: "show_hdr")
         codecPref = ud.string(forKey: "codec_pref") ?? "compat"
         connections = ud.object(forKey: "connections") as? Int ?? 8
+        netMode = ud.string(forKey: "net_mode") ?? "ask"
+        libraryView = ud.string(forKey: "library_view") ?? "list"
+        tourShown = ud.bool(forKey: "tour_shown")
         autoCoreUpdate = ud.object(forKey: "auto_core_update") as? Bool ?? true
         coreChannel = ud.string(forKey: "core_channel") ?? "stable"
         checkAppUpdate = ud.object(forKey: "check_app_update") as? Bool ?? true
@@ -452,6 +514,7 @@ final class AppViewModel: ObservableObject {
         repo.wantCover = wantCover
         repo.wantDanmaku = wantDanmaku
         repo.danmakuFps = danmakuFps
+        repo.danmakuArea = danmakuArea
         repo.danmakuHevc = danmakuHevc
         repo.danmakuPreferFps = danmakuPreferFps
         repo.saveToPhotos = saveToPhotos
@@ -464,6 +527,19 @@ final class AppViewModel: ObservableObject {
             Task { @MainActor in self?.onDownloaded(task) }
         }
 
+        netGuard.mode = netMode
+        netGuard.onMessage = { [weak self] msg in
+            Task { @MainActor in self?.toast(msg) }
+        }
+        netGuard.onResumeAppUpdate = { [weak self] in
+            Task { @MainActor in
+                if let up = self?.appUpdateModal ?? self?.appUpdate {
+                    self?.startAppDownload(info: up, mirror: true)
+                }
+            }
+        }
+        netGuard.start()
+
         pan.attach(to: self)
         tg.attach(to: self)
         cloud.attach(to: self)
@@ -473,6 +549,7 @@ final class AppViewModel: ObservableObject {
         tg.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         cloud.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         repo.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        netGuard.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         PanEngine.shared.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
 
         bootEngines()
@@ -507,7 +584,14 @@ final class AppViewModel: ObservableObject {
         refreshCookies()
         loadHistory()
         loadCoreInfo()
+        loadHelpGuide()
         cloud.initSetup()
+        Task.detached(priority: .background) {
+            _ = PyBridge.shared.preload()
+        }
+        if !tourShown {
+            showTour = true
+        }
         if autoCoreUpdate {
             checkCoreLatest(silent: true, autoApply: true)
         }
@@ -686,6 +770,14 @@ final class AppViewModel: ObservableObject {
         toast(fps == 120 ? "弹幕 120 帧：高刷屏上更顺滑，文件更大、生成更久" : "弹幕 60 帧")
     }
 
+    func chooseDanmakuArea(_ area: Int) {
+        let valid = [10, 25, 50, 75, 100].contains(area) ? area : 75
+        danmakuArea = valid
+        repo.danmakuArea = valid
+        ud.set(valid, forKey: "danmaku_area")
+        toast("弹幕显示区域：画面顶部 \(valid)%")
+    }
+
     func chooseDanmakuHevc(_ on: Bool) {
         danmakuHevc = on
         repo.danmakuHevc = on
@@ -733,7 +825,55 @@ final class AppViewModel: ObservableObject {
         switch pref {
         case "quality": toast("体积优先：之后解析的视频优先选 AV1 / H.265，同画质文件更小")
         case "best": toast("画质优先：之后解析的视频同一清晰度选码率最高的")
+        case "h264": toast("指定 H.264：所有设备通用，兼容性最好")
+        case "h265": toast("指定 H.265：画质更高、文件更小")
+        case "av1": toast("指定 AV1：更高压缩比，需较新芯片硬件解码")
         default: toast("兼容优先：之后解析的视频优先选 H.264，任何播放器都能放")
+        }
+    }
+
+    func changeNetMode(_ mode: String) {
+        netMode = mode
+        ud.set(mode, forKey: "net_mode")
+        netGuard.changeMode(mode)
+    }
+
+    func changeLibraryView(_ mode: String) {
+        libraryView = mode == "grid" ? "grid" : "list"
+        ud.set(libraryView, forKey: "library_view")
+    }
+
+    func markTourShown() {
+        tourShown = true
+        ud.set(true, forKey: "tour_shown")
+        showTour = false
+    }
+
+    func loadHelpGuide() {
+        Task.detached(priority: .utility) {
+            await self.awaitReady()
+            let r = PyBridge.shared.helpJSON()
+            let rawSteps = (r["steps"] as? [[String: Any]]) ?? []
+            let steps = rawSteps.map {
+                HelpGuideStep(
+                    icon: ($0["icon"] as? String) ?? "sparkle",
+                    title: ($0["title"] as? String) ?? "",
+                    body: ($0["body"] as? String) ?? ""
+                )
+            }
+            let rawFaq = (r["faq"] as? [[String: Any]]) ?? []
+            let faq = rawFaq.map {
+                HelpGuideQA(
+                    q: ($0["q"] as? String) ?? "",
+                    a: ($0["a"] as? String) ?? "",
+                    group: ($0["group"] as? String) ?? "常见问题"
+                )
+            }
+            if !steps.isEmpty || !faq.isEmpty {
+                await MainActor.run {
+                    self.helpData = HelpGuideData(steps: steps, faq: faq)
+                }
+            }
         }
     }
 
@@ -760,12 +900,42 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Site Cookies & Bili Login
 
-    func refreshCookies() {
+    func refreshCookies(check: Bool = false) {
         Task.detached(priority: .utility) {
             await self.awaitReady()
             let st = PyBridge.shared.cookiesStatus()
             let parsed = Self.parseCookieSites(st)
             await MainActor.run { self.cookieSites = parsed }
+            if check && !parsed.isEmpty {
+                let checked = PyBridge.shared.loginsCheck(force: false)
+                var map: [String: CookieValidity] = [:]
+                for (siteKey, rawVal) in checked {
+                    if let d = rawVal as? [String: Any] {
+                        map[siteKey] = CookieValidity(
+                            state: (d["state"] as? String) ?? "unknown",
+                            text: (d["text"] as? String) ?? ""
+                        )
+                    }
+                }
+                await MainActor.run { self.cookieValidity = map }
+            }
+        }
+    }
+
+    func testCookieSite(_ site: CookieSite) {
+        Task.detached(priority: .userInitiated) {
+            await self.awaitReady()
+            let r = PyBridge.shared.loginTest(site: site.site)
+            let val = CookieValidity(
+                state: (r["state"] as? String) ?? "unknown",
+                text: (r["text"] as? String) ?? ""
+            )
+            await MainActor.run {
+                self.cookieValidity[site.site] = val
+                if !val.text.isEmpty {
+                    self.toast("\(site.name)：\(val.text)")
+                }
+            }
         }
     }
 
@@ -804,6 +974,7 @@ final class AppViewModel: ObservableObject {
                     return
                 }
                 self.cookieSites = Self.parseCookieSites(result)
+                self.refreshCookies(check: true)
                 let names = (result["imported"] as? [String]) ?? []
                 let failed = self.items.filter { $0.state == "error" }
                 failed.forEach { self.reparseVideoItem($0) }
@@ -820,13 +991,14 @@ final class AppViewModel: ObservableObject {
             let parsed = Self.parseCookieSites(r)
             await MainActor.run {
                 self.cookieSites = parsed
+                self.cookieValidity.removeValue(forKey: site.site)
                 self.toast("已清除 \(site.name) 的登录信息")
             }
         }
     }
 
     func onSiteLoggedIn(name: String) {
-        refreshCookies()
+        refreshCookies(check: true)
         let failed = items.filter { $0.state == "error" }
         failed.forEach { reparseVideoItem($0) }
         let suffix = failed.isEmpty ? "" : "，正在重新解析 \(failed.count) 个失败的链接"
@@ -962,15 +1134,27 @@ final class AppViewModel: ObservableObject {
                 return
             }
 
+            let isLocalFile = FileManager.default.fileExists(atPath: text)
+            let scanText: String
+            if isLocalFile {
+                scanText = text
+            } else {
+                scanText = await Task.detached(priority: .userInitiated) {
+                    PyBridge.shared.unwrapLinks(text)
+                }.value
+            }
+
             // Detect netdisk / magnet / torrent / Telegram via Go pan-engine
             var detectedPan: [[String: Any]] = []
             var detectedTg: [[String: Any]] = []
             var claimedRaw: Set<String> = []
 
             // Wait briefly for pan-engine if user pasted a pan / magnet / t.me link on cold launch
-            let looksPanOrTg = text.contains("t.me/") || text.contains("pan.baidu") || text.contains("quark.cn")
-                || text.contains("123pan") || text.contains("123865") || text.contains("123912")
-                || text.contains("mega.nz") || text.contains("magnet:?") || text.hasSuffix(".torrent")
+            let looksPanOrTg = scanText.contains("t.me/") || scanText.contains("tg://saved")
+                || scanText.contains("pan.baidu") || scanText.contains("quark.cn")
+                || scanText.contains("123pan") || scanText.contains("123865") || scanText.contains("123912")
+                || scanText.contains("mypikpak.com") || scanText.contains("pikpak.me")
+                || scanText.contains("mega.nz") || scanText.contains("magnet:?") || scanText.hasSuffix(".torrent")
             if looksPanOrTg && !PanEngine.shared.alive {
                 for _ in 0..<20 {
                     if PanEngine.shared.alive { break }
@@ -980,7 +1164,7 @@ final class AppViewModel: ObservableObject {
 
             if PanEngine.shared.alive {
                 let (panList, tgList) = await Task.detached(priority: .userInitiated) {
-                    (PanEngine.shared.detect(text: text), PanEngine.shared.tgDetect(text: text))
+                    (PanEngine.shared.detect(text: scanText), PanEngine.shared.tgDetect(text: scanText))
                 }.value
                 for d in panList {
                     let prov = (d["provider"] as? String) ?? ""
@@ -1001,9 +1185,9 @@ final class AppViewModel: ObservableObject {
 
             // Extract regular video URLs
             var videoUrls: [String] = []
-            if !FileManager.default.fileExists(atPath: text) {
+            if !isLocalFile {
                 let extracted = await Task.detached(priority: .userInitiated) {
-                    PyBridge.shared.extractUrls(text)
+                    PyBridge.shared.extractUrls(scanText)
                 }.value
                 videoUrls = extracted.filter { u in
                     !claimedRaw.contains(u) && !claimedRaw.contains { raw in u.contains(raw) || raw.contains(u) }
@@ -1011,7 +1195,10 @@ final class AppViewModel: ObservableObject {
             }
 
             if detectedPan.isEmpty && detectedTg.isEmpty && videoUrls.isEmpty {
-                toast("没有识别出链接，请检查复制的内容")
+                let reason = await Task.detached(priority: .userInitiated) {
+                    PyBridge.shared.noLinkReason(scanText)
+                }.value
+                toast(reason.isEmpty ? "没有识别出链接，请检查复制的内容" : reason)
                 return
             }
 
@@ -1078,8 +1265,15 @@ final class AppViewModel: ObservableObject {
 
             await awaitReady()
             let url = item.url
+            let itemId = item.id
             let res: [String: Any] = await Task.detached(priority: .userInitiated) {
-                PyBridge.shared.parse(url: url, probe: true)
+                PyBridge.shared.parse(url: url, probe: true) { note in
+                    Task { @MainActor [weak self] in
+                        guard let self, let target = self.items.first(where: { $0.id == itemId }) else { return }
+                        target.parseNote = note
+                    }
+                    return true
+                }
             }.value
 
             applyParseResult(res, to: item)
@@ -1108,6 +1302,7 @@ final class AppViewModel: ObservableObject {
 
         // Direct playlist/collection link
         if let playlist = res["playlist"] as? [String: Any] {
+            item.parseNote = ""
             item.sheetData = playlist
             item.key = (playlist["key"] as? String) ?? (res["key"] as? String) ?? ""
             item.title = (playlist["title"] as? String) ?? (res["title"] as? String) ?? item.url
@@ -1129,13 +1324,20 @@ final class AppViewModel: ObservableObject {
     }
 
     private func applySingleVideoDict(_ res: [String: Any], to item: VideoItem) {
+        item.parseNote = ""
         if let err = res["error"] as? String, !err.isEmpty {
             item.state = "error"
             item.error = err
+            item.explainBody = (res["body"] as? String) ?? ""
+            item.explainAct = (res["act"] as? String) ?? ""
+            item.explainDead = (res["dead"] as? Bool) ?? false
+            item.explainHelp = (res["help"] as? String) ?? ""
+            item.latestError = (res["latest_error"] as? String) ?? ""
+            item.logText = (res["log"] as? String) ?? ""
             item.detail = (res["raw"] as? String) ?? (res["detail"] as? String) ?? ""
             item.outdated = (res["outdated"] as? Bool) ?? false
-            item.needLogin = (res["login"] as? Bool) ?? (res["need_login"] as? Bool) ?? false
-            item.loginSite = (res["login_site"] as? String) ?? ""
+            item.needLogin = (res["login"] as? Bool) ?? (res["need_login"] as? Bool) ?? (item.explainAct == "login")
+            item.loginSite = (res["site"] as? String) ?? (res["login_site"] as? String) ?? ""
             item.loginHint = (res["login_hint"] as? String) ?? ""
             if item.outdated && autoCoreUpdate && !core.updating {
                 checkCoreLatest(silent: true, autoApply: false)
@@ -1149,6 +1351,17 @@ final class AppViewModel: ObservableObject {
         item.uploader = (res["uploader"] as? String) ?? ""
         item.duration = (res["duration"] as? NSNumber)?.doubleValue ?? 0
         item.thumbURL = (res["thumbnail"] as? String) ?? (res["thumb"] as? String) ?? (res["cover"] as? String) ?? ""
+        item.galleryText = (res["gallery"] as? String) ?? ""
+        let rawImages = (res["images"] as? [[Any]]) ?? []
+        item.images = rawImages.compactMap { row in
+            guard row.count >= 4 else { return nil }
+            let idx = (row[0] as? NSNumber)?.intValue ?? 0
+            let thumb = (row[1] as? String) ?? ""
+            let live = (row[2] as? Bool) ?? false
+            let orig = (row[3] as? String) ?? ""
+            return GalleryImageItem(id: idx, thumbURL: thumb, live: live, originalURL: orig)
+        }
+        item.pick = ""
         item.danmaku = (res["danmaku"] as? Bool) ?? false
         if let subsArr = res["subs"] as? [String], !subsArr.isEmpty {
             item.subtitleText = subsArr.joined(separator: "/")
@@ -1184,7 +1397,8 @@ final class AppViewModel: ObservableObject {
                 locked: (o["locked"] as? Bool) ?? false,
                 hdr: (o["hdr"] as? Bool) ?? false,
                 vcodec: (o["vcodec"] as? String) ?? "",
-                fps: (o["fps"] as? NSNumber)?.doubleValue ?? 0
+                fps: (o["fps"] as? NSNumber)?.doubleValue ?? 0,
+                save: (o["save"] as? String) ?? ""
             )
         }
 
@@ -1202,7 +1416,8 @@ final class AppViewModel: ObservableObject {
                 locked: true,
                 hdr: false,
                 vcodec: "",
-                fps: 0
+                fps: 0,
+                save: ""
             ))
         }
         item.options = opts
@@ -1424,8 +1639,8 @@ final class AppViewModel: ObservableObject {
         return item.options[item.selected].tag + (repo.willBurn(item, item.selected) ? DownloadTask.danmakuSuffix : "")
     }
 
-    func startDownload(_ item: VideoItem) {
-        repo.enqueue(item, item.selected)
+    func startDownload(_ item: VideoItem, section: (Double, Double)? = nil) {
+        repo.enqueue(item, item.selected, section: section, pick: item.pick)
     }
 
     func saveCoverNow(_ item: VideoItem) {
@@ -1531,6 +1746,42 @@ final class AppViewModel: ObservableObject {
                 self.parseCounts = counts
                 if self.historySection >= 0 && !secs.contains(where: { $0.id == self.historySection }) {
                     self.historySection = -1
+                }
+            }
+        }
+    }
+
+    func openDetails(for rec: HistoryRecord) {
+        let localURL = StorageManager.resolveURL(rec.filepath)
+        let whereText: String = {
+            if rec.filepath.hasPrefix("ph://") {
+                return "系统相册「\(StorageManager.folderName)」"
+            }
+            if let u = localURL {
+                let rel = u.path.replacingOccurrences(of: StorageManager.documentsURL.path + "/", with: "")
+                return "文件 App · \(rel)"
+            }
+            return rec.filepath
+        }()
+        Task.detached(priority: .userInitiated) {
+            await self.awaitReady()
+            let mediaJSON: String
+            if let localURL, StorageManager.refExists(rec.filepath) {
+                mediaJSON = await MediaMuxer.inspectMedia(url: localURL)
+            } else {
+                mediaJSON = "{}"
+            }
+            let rows = PyBridge.shared.historyDetails(rowId: rec.id, mediaJSON: mediaJSON, whereText: whereText)
+            await MainActor.run {
+                if rows.isEmpty {
+                    self.toast("没有找到详细参数")
+                } else {
+                    self.detailsSheet = DetailsSheetData(
+                        recordId: rec.id,
+                        title: rec.title,
+                        thumb: "",
+                        rows: rows
+                    )
                 }
             }
         }
@@ -1832,6 +2083,9 @@ final class AppViewModel: ObservableObject {
                     return
                 }
                 let url = (r["page"] as? String) ?? (r["download"] as? String) ?? (r["url"] as? String) ?? ""
+                let dlUrl = (r["download"] as? String) ?? ""
+                let assetName = (r["asset"] as? String) ?? ""
+                let size = (r["size"] as? NSNumber)?.int64Value ?? 0
                 let body = (r["notes"] as? String) ?? (r["body"] as? String) ?? ""
                 let pub = (r["published"] as? String) ?? (r["published_at"] as? String) ?? ""
                 let rawGroups = (r["sections"] as? [[String: Any]]) ?? (r["groups"] as? [[String: Any]]) ?? []
@@ -1840,11 +2094,93 @@ final class AppViewModel: ObservableObject {
                     let items = (g["items"] as? [String]) ?? []
                     return items.isEmpty ? nil : UpdateNoteSection(title: title, items: items)
                 }
-                let info = AppUpdateInfo(version: ver, url: url, body: body, groups: groups, publishedAt: pub)
+                let info = AppUpdateInfo(
+                    version: ver,
+                    url: url,
+                    downloadUrl: dlUrl,
+                    assetName: assetName,
+                    size: size,
+                    body: body,
+                    groups: groups,
+                    publishedAt: pub,
+                    rawDict: r
+                )
                 self.appUpdate = info
                 if !silent { self.appUpdateModal = info }
             }
         }
+    }
+
+    func startAppDownload(info: AppUpdateInfo, mirror: Bool = true) {
+        guard !appDlActive else { return }
+        if info.downloadUrl.isEmpty {
+            if let u = URL(string: info.url) {
+                UIApplication.shared.open(u)
+            }
+            return
+        }
+        appDlActive = true
+        appDlProgress = 0
+        appDlSpeed = ""
+        appDlStage = "正在连接服务器…"
+        appDlPath = nil
+        appDlError = ""
+        appDlBad = false
+
+        let rel = info.rawDict
+        let folder = StorageManager.subfolderURL("安装包").path
+        let cb = DownloadCallback { [weak self] done, total, speed, stage in
+            Task { @MainActor in
+                guard let self else { return }
+                if total > 0 {
+                    self.appDlProgress = min(1.0, Double(done) / Double(total))
+                }
+                self.appDlSpeed = speed > 0 ? "\(fmtSize(speed))/s" : ""
+                if !stage.isEmpty {
+                    self.appDlStage = stage
+                } else if total > 0 {
+                    self.appDlStage = "\(fmtSize(done)) / \(fmtSize(total))"
+                }
+            }
+        }
+        appDlCb = cb
+
+        Task.detached(priority: .userInitiated) {
+            await self.awaitReady()
+            let res = PyBridge.shared.appDownload(rel: rel, folder: folder, mirror: mirror, callback: cb)
+            await MainActor.run {
+                self.appDlActive = false
+                self.appDlCb = nil
+                if cb.cancelled {
+                    self.appDlStage = ""
+                    self.appDlSpeed = ""
+                    return
+                }
+                if let err = res["error"] as? String, !err.isEmpty {
+                    self.appDlError = err
+                    self.appDlBad = (res["bad"] as? Bool) ?? false
+                    self.appDlStage = ""
+                    self.appDlSpeed = ""
+                    return
+                }
+                if let path = res["path"] as? String, !path.isEmpty {
+                    self.appDlProgress = 1.0
+                    self.appDlStage = "下载完成"
+                    self.appDlSpeed = ""
+                    self.appDlPath = URL(fileURLWithPath: path)
+                    self.toast("✓ 新版安装包已下载到「文件」")
+                } else {
+                    self.appDlError = "下载失败，未生成安装包"
+                }
+            }
+        }
+    }
+
+    func cancelAppDownload() {
+        appDlCb?.cancelled = true
+        appDlActive = false
+        appDlStage = ""
+        appDlSpeed = ""
     }
 
     func skipAppVersion(_ version: String) {

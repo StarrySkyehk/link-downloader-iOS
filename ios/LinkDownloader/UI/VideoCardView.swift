@@ -26,9 +26,9 @@ struct VideoCardView: View {
         HStack(spacing: 12) {
             SparkView(size: 24, busy: true)
             VStack(alignment: .leading, spacing: 3) {
-                Text("正在解析链接…")
+                Text(item.parseNote.isEmpty ? "正在解析链接…" : item.parseNote)
                     .font(typo.sans(14, weight: .medium))
-                    .foregroundColor(P.text)
+                    .foregroundColor(item.parseNote.isEmpty ? P.text : P.accent)
                 Text(item.url)
                     .font(typo.sans(12))
                     .foregroundColor(P.text3)
@@ -48,6 +48,17 @@ struct VideoCardView: View {
                     Text(item.error.isEmpty ? "解析失败" : item.error)
                         .font(typo.sans(14, weight: .medium))
                         .foregroundColor(P.err)
+                    if !item.explainBody.isEmpty {
+                        Text(item.explainBody)
+                            .font(typo.sans(12.5))
+                            .foregroundColor(P.text2)
+                            .lineSpacing(2)
+                    }
+                    if !item.latestError.isEmpty {
+                        Text(item.latestError)
+                            .font(typo.sans(12))
+                            .foregroundColor(P.accent)
+                    }
                     Text(item.url)
                         .font(typo.sans(12))
                         .foregroundColor(P.text3)
@@ -58,7 +69,8 @@ struct VideoCardView: View {
                 RoundIcon(icon: "x", size: 30, iconSize: 16) { vm.remove(item) }
             }
 
-            if !item.detail.isEmpty {
+            let rawDetails = [item.detail, item.logText].filter { !$0.isEmpty }.joined(separator: "\n---\n")
+            if !rawDetails.isEmpty {
                 Button {
                     withAnimation { detailExpanded.toggle() }
                 } label: {
@@ -69,9 +81,10 @@ struct VideoCardView: View {
                 .buttonStyle(.plain)
 
                 if detailExpanded {
-                    Text(item.detail)
+                    Text(rawDetails)
                         .font(typo.mono(11))
                         .foregroundColor(P.text2)
+                        .textSelection(.enabled)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: 8).fill(P.subtle))
@@ -84,13 +97,20 @@ struct VideoCardView: View {
                         vm.updateCoreNow(silent: false, retryItem: item)
                     }
                 }
-                if item.needLogin {
+                if item.needLogin || item.explainAct == "login" {
                     OutlineButton("去登录\(item.loginSite.isEmpty ? "" : " \(item.loginSite)")", icon: "user", color: P.accent) {
                         openLoginHelper(siteHint: item.loginSite)
                     }
                 }
-                OutlineButton("重试", icon: "refresh") {
-                    vm.reparseVideoItem(item)
+                if item.explainAct == "help" || !item.explainHelp.isEmpty {
+                    OutlineButton("查看帮助", icon: "help") {
+                        vm.showHelp = true
+                    }
+                }
+                if !item.explainDead {
+                    OutlineButton("重试", icon: "refresh") {
+                        vm.reparseVideoItem(item)
+                    }
                 }
                 Spacer()
             }
@@ -142,6 +162,14 @@ struct VideoCardView: View {
                     HStack(spacing: 6) {
                         if item.danmaku {
                             PlatformTag(text: "弹幕", color: P.accent, bg: P.tintAccent)
+                        }
+                        if !item.galleryText.isEmpty {
+                            let label: String = {
+                                if item.pick.isEmpty || item.images.isEmpty { return item.galleryText }
+                                let n = GalleryPickerView.parsePick(item.pick, items: item.images).count
+                                return "已选 \(n)/\(item.images.count) 张"
+                            }()
+                            PlatformTag(text: label)
                         }
                         if !item.subtitleText.isEmpty {
                             PlatformTag(text: "字幕 \(item.subtitleText)")
@@ -223,6 +251,30 @@ struct VideoCardView: View {
                 }
             }
 
+            if item.danmaku && vm.wantDanmaku {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("弹幕范围")
+                            .font(typo.sans(11.5))
+                            .foregroundColor(P.text3)
+                        ForEach([(10, "10%"), (25, "1/4"), (50, "半屏"), (75, "3/4"), (100, "全屏")], id: \.0) { area in
+                            let active = vm.danmakuArea == area.0
+                            Button {
+                                vm.chooseDanmakuArea(area.0)
+                            } label: {
+                                Text(area.1)
+                                    .font(typo.sans(11.5, weight: active ? .semibold : .regular))
+                                    .foregroundColor(active ? P.accent : P.text3)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(active ? P.tintAccent : P.subtle))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
             let dmHint = vm.danmakuHint(for: item)
             if !dmHint.isEmpty {
                 Text(dmHint)
@@ -233,13 +285,20 @@ struct VideoCardView: View {
             // Active task preview if one matches this item & selection
             if let task = matchingTask {
                 VStack(spacing: 6) {
-                    ProgressLine(progress: task.progress, color: task.status == "failed" ? P.err : (task.status == "done" ? P.ok : P.brand))
+                    ProgressLine(progress: task.progress, color: task.status == "failed" ? P.err : (task.status == "done" ? P.ok : (task.status == "paused" ? P.accent : P.brand)))
                     HStack {
-                        Text(task.phase)
-                            .font(typo.sans(12))
-                            .foregroundColor(task.status == "failed" ? P.err : P.text2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(task.phase)
+                                .font(typo.sans(12))
+                                .foregroundColor(task.status == "failed" ? P.err : P.text2)
+                            if !task.note.isEmpty {
+                                Text(task.note)
+                                    .font(typo.sans(11))
+                                    .foregroundColor(P.accent)
+                            }
+                        }
                         Spacer()
-                        if !task.speedText.isEmpty {
+                        if !task.speedText.isEmpty && task.isActive {
                             Text(task.speedText)
                                 .font(typo.sans(12))
                                 .foregroundColor(P.text3)
@@ -251,11 +310,25 @@ struct VideoCardView: View {
                             .font(typo.sans(12.5, weight: .medium))
                             .foregroundColor(P.ok)
                         } else if task.isActive {
-                            Button("取消") {
-                                repo.cancel(task)
+                            HStack(spacing: 10) {
+                                if task.status == "running" || task.status == "queued" {
+                                    Button("暂停") { repo.pause(task) }
+                                        .font(typo.sans(12))
+                                        .foregroundColor(P.accent)
+                                }
+                                Button("取消") { repo.cancel(task) }
+                                    .font(typo.sans(12))
+                                    .foregroundColor(P.text3)
                             }
-                            .font(typo.sans(12))
-                            .foregroundColor(P.text3)
+                        } else if task.status == "paused" {
+                            HStack(spacing: 10) {
+                                Button("继续") { repo.resume(task) }
+                                    .font(typo.sans(12, weight: .medium))
+                                    .foregroundColor(P.accent)
+                                Button("取消") { repo.cancel(task) }
+                                    .font(typo.sans(12))
+                                    .foregroundColor(P.text3)
+                            }
                         }
                     }
                 }
@@ -265,7 +338,18 @@ struct VideoCardView: View {
             HStack(spacing: 8) {
                 RoundIcon(icon: "x", size: 36, iconSize: 18) { vm.remove(item) }
 
-                if !item.thumbURL.isEmpty {
+                if !item.images.isEmpty {
+                    let countLabel = item.pick.isEmpty ? "选图" : "已选 \(GalleryPickerView.parsePick(item.pick, items: item.images).count)"
+                    OutlineButton(countLabel, icon: "grid") {
+                        vm.galleryItem = item
+                    }
+                } else if item.duration >= 3 && !item.options.isEmpty {
+                    OutlineButton("截取", icon: "scissors") {
+                        vm.clipItem = item
+                    }
+                }
+
+                if !item.thumbURL.isEmpty && item.images.isEmpty {
                     OutlineButton("封面", icon: "image") {
                         vm.saveCoverNow(item)
                     }

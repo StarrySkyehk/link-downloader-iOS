@@ -61,6 +61,14 @@ struct DrawerView: View {
                     vm.loadHistory()
                     vm.drawerOpen = false
                 }
+                drawerNavRow(
+                    icon: "help",
+                    title: "新手帮助",
+                    active: false
+                ) {
+                    vm.drawerOpen = false
+                    vm.showHelp = true
+                }
             }
             .padding(.horizontal, 8)
 

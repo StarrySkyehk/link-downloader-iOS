@@ -434,19 +434,42 @@ struct CookieManagerSheet: View {
                     if !vm.cookieSites.isEmpty {
                         SettingsGroup(title: "已保存的登录信息") {
                             ForEach(Array(vm.cookieSites.enumerated()), id: \.element.id) { idx, site in
-                                let meta = "已存 \(site.count) 条 · \(site.ageDays == 0 ? "今天更新" : "\(site.ageDays) 天前")"
+                                let validity = vm.cookieValidity[site.site]
+                                let ageText = site.ageDays == 0 ? "今天更新" : "\(site.ageDays) 天前"
+                                let meta: String = {
+                                    let base = "已存 \(site.count) 条 · \(ageText)"
+                                    if let v = validity, !v.text.isEmpty {
+                                        return "\(v.text) · \(base)"
+                                    }
+                                    return base
+                                }()
+                                let subColor: Color = {
+                                    switch validity?.state {
+                                    case "expired": return P.err
+                                    case "offline": return P.text3
+                                    default: return P.ok
+                                    }
+                                }()
                                 SettingsRow(
                                     icon: "user",
                                     title: site.name.isEmpty ? site.site : site.name,
                                     subtitle: meta,
-                                    subtitleColor: P.ok,
+                                    subtitleColor: subColor,
                                     divider: idx < vm.cookieSites.count - 1
                                 ) {
-                                    Button("清除") {
-                                        vm.clearCookies(site)
+                                    HStack(spacing: 12) {
+                                        Button("检测") {
+                                            vm.testCookieSite(site)
+                                        }
+                                        .font(typo.sans(13))
+                                        .foregroundColor(P.accent)
+
+                                        Button("清除") {
+                                            vm.clearCookies(site)
+                                        }
+                                        .font(typo.sans(13))
+                                        .foregroundColor(P.err)
                                     }
-                                    .font(typo.sans(13))
-                                    .foregroundColor(P.err)
                                 }
                             }
                         }

@@ -16,6 +16,8 @@ struct PanTask: Identifiable {
     var eta: Int64
     let verified: String
     let files: Int
+    let needLogin: Bool
+    let retryAt: Int64
 
     var active: Bool { status == "running" || status == "queued" }
 
@@ -34,7 +36,9 @@ struct PanTask: Identifiable {
             speed: (o["speed"] as? NSNumber)?.int64Value ?? 0,
             eta: (o["eta"] as? NSNumber)?.int64Value ?? -1,
             verified: o["verified"] as? String ?? "",
-            files: (o["files"] as? NSNumber)?.intValue ?? 0
+            files: (o["files"] as? NSNumber)?.intValue ?? 0,
+            needLogin: (o["needLogin"] as? Bool) ?? false,
+            retryAt: (o["retryAt"] as? NSNumber)?.int64Value ?? 0
         )
     }
 }
@@ -70,6 +74,10 @@ final class PanEngine: ObservableObject {
         tasks.values.filter(\.active).count
     }
 
+    var retrying: Bool {
+        tasks.values.contains { $0.status == "failed" && $0.retryAt > 0 }
+    }
+
     private var nextReqId: Int64 = 1
     private var callbacks: [Int64: (Any?, String) -> Void] = [:]
     private var stopping = false
@@ -85,7 +93,7 @@ final class PanEngine: ObservableObject {
         stopping = false
         let dataDir = StorageManager.panDataDir.path
         let dlDir = StorageManager.panDownloadRootURL.path
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.7.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.1"
         let keyHex = PanKey.getHex() ?? ""
 
         DispatchQueue.global(qos: .userInitiated).async {

@@ -66,6 +66,7 @@ private struct VideoTaskCard: View {
             switch task.status {
             case "done": return P.ok
             case "failed": return P.err
+            case "paused": return P.accent
             case "cancelled": return P.text4
             default: return P.brand
             }
@@ -108,6 +109,11 @@ private struct VideoTaskCard: View {
                                 .font(typo.sans(12))
                                 .foregroundColor(P.err)
                                 .lineLimit(2)
+                        } else if !task.note.isEmpty {
+                            Text(task.note)
+                                .font(typo.sans(12))
+                                .foregroundColor(P.accent)
+                                .lineLimit(2)
                         } else if !task.speedText.isEmpty && task.isActive {
                             Text(task.speedText)
                                 .font(typo.sans(12))
@@ -124,9 +130,19 @@ private struct VideoTaskCard: View {
                     Spacer()
 
                     if task.isActive {
-                        OutlineButton("取消") { repo.cancel(task) }
+                        HStack(spacing: 6) {
+                            if task.status == "running" || task.status == "queued" {
+                                RoundIcon(icon: "pause", size: 32, iconSize: 16) { repo.pause(task) }
+                            }
+                            OutlineButton("取消") { repo.cancel(task) }
+                        }
+                    } else if task.status == "paused" {
+                        HStack(spacing: 6) {
+                            PrimaryButton("继续", icon: "play") { repo.resume(task) }
+                            OutlineButton("取消") { repo.cancel(task) }
+                        }
                     } else if task.status == "failed" || task.status == "cancelled" {
-                        OutlineButton("重试", icon: "refresh") { repo.retry(task) }
+                        OutlineButton("重试", icon: "refresh") { repo.resume(task) }
                     } else if task.status == "done", let ref = task.savedRef {
                         HStack(spacing: 6) {
                             RoundIcon(icon: "external", size: 34, iconSize: 17) {
