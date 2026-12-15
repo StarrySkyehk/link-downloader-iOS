@@ -182,22 +182,24 @@ final class LinkDownloaderTests: XCTestCase {
 
     func testVersion281Features() async throws {
         try await Task.detached(priority: .userInitiated) {
-            try PyBridge.shared.startIfNeeded()
+            try PyBridge.shared.ensureInitialized()
         }.value
 
-        // Bundled coreInfo versions
+        // Bundled coreInfo & healthCheck (yt-dlp + yt-dlp-ejs)
         let info = await Task.detached { PyBridge.shared.coreInfo() }.value
-        let ytVer = (info["version"] as? String) ?? (info["yt_dlp"] as? String) ?? ""
-        let ejsVer = (info["ejs"] as? String) ?? (info["yt_dlp_ejs"] as? String) ?? ""
-        XCTAssertFalse(ytVer.isEmpty, "yt-dlp version missing")
-        XCTAssertEqual(ejsVer, "0.9.0", "Expected yt-dlp-ejs 0.9.0")
+        let ytVer = (info["version"] as? String) ?? ""
+        XCTAssertFalse(ytVer.isEmpty, "yt-dlp version missing: \(info)")
 
-        // help_json onboarding + FAQ
+        let health = await Task.detached { PyBridge.shared.healthCheck() }.value
+        let ejsStatus = (health["yt_dlp_ejs"] as? String) ?? ""
+        XCTAssertFalse(ejsStatus.isEmpty, "yt_dlp_ejs missing in healthCheck: \(health)")
+        XCTAssertFalse(ejsStatus.hasPrefix("ERR:"), "yt_dlp_ejs import failed: \(ejsStatus)")
+
+        // help_json onboarding + FAQ schema (tour + groups)
         let help = await Task.detached { PyBridge.shared.helpJSON() }.value
-        let steps = (help["steps"] as? [[String: Any]]) ?? []
-        let faq = (help["faq"] as? [[String: Any]]) ?? []
-        XCTAssertFalse(steps.isEmpty, "help_json steps should not be empty")
-        XCTAssertFalse(faq.isEmpty, "help_json faq should not be empty")
+        let guide = AppViewModel.parseHelpGuide(help)
+        XCTAssertFalse(guide.steps.isEmpty, "help_json tour steps should not be empty: \(help)")
+        XCTAssertFalse(guide.faq.isEmpty, "help_json faq groups should not be empty: \(help)")
 
         // Link unwrapping & descriptive no-link reason
         let unwrapped = await Task.detached {

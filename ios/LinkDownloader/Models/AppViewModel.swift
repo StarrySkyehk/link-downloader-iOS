@@ -849,29 +849,63 @@ final class AppViewModel: ObservableObject {
         showTour = false
     }
 
-    func loadHelpGuide() {
-        Task.detached(priority: .utility) {
-            await self.awaitReady()
-            let r = PyBridge.shared.helpJSON()
-            let rawSteps = (r["steps"] as? [[String: Any]]) ?? []
-            let steps = rawSteps.map {
+    nonisolated static func parseHelpGuide(_ r: [String: Any]) -> HelpGuideData {
+        let stepIcons = ["link", "sliders", "photo.on.rectangle", "person.crop.circle"]
+        let rawTour = (r["tour"] as? [[Any]]) ?? []
+        var steps: [HelpGuideStep] = rawTour.enumerated().compactMap { idx, pair in
+            guard pair.count >= 2 else { return nil }
+            let title = ((pair[0] as? String) ?? "").replacingOccurrences(of: "**", with: "")
+            let body = ((pair[1] as? String) ?? "").replacingOccurrences(of: "**", with: "")
+            guard !title.isEmpty else { return nil }
+            let icon = idx < stepIcons.count ? stepIcons[idx] : "sparkle"
+            return HelpGuideStep(icon: icon, title: title, body: body)
+        }
+        if steps.isEmpty, let legacy = r["steps"] as? [[String: Any]] {
+            steps = legacy.map {
                 HelpGuideStep(
                     icon: ($0["icon"] as? String) ?? "sparkle",
                     title: ($0["title"] as? String) ?? "",
                     body: ($0["body"] as? String) ?? ""
                 )
             }
-            let rawFaq = (r["faq"] as? [[String: Any]]) ?? []
-            let faq = rawFaq.map {
+        }
+
+        var faq: [HelpGuideQA] = []
+        let rawGroups = (r["groups"] as? [[Any]]) ?? []
+        for grp in rawGroups {
+            guard grp.count >= 2,
+                  let gName = grp[0] as? String,
+                  let entries = grp[1] as? [[Any]] else { continue }
+            for entry in entries {
+                guard entry.count >= 2,
+                      let q = entry[0] as? String,
+                      let a = entry[1] as? String else { continue }
+                faq.append(HelpGuideQA(
+                    q: q.replacingOccurrences(of: "**", with: ""),
+                    a: a.replacingOccurrences(of: "**", with: ""),
+                    group: gName
+                ))
+            }
+        }
+        if faq.isEmpty, let legacyFaq = r["faq"] as? [[String: Any]] {
+            faq = legacyFaq.map {
                 HelpGuideQA(
                     q: ($0["q"] as? String) ?? "",
                     a: ($0["a"] as? String) ?? "",
                     group: ($0["group"] as? String) ?? "常见问题"
                 )
             }
-            if !steps.isEmpty || !faq.isEmpty {
+        }
+        return HelpGuideData(steps: steps, faq: faq)
+    }
+
+    func loadHelpGuide() {
+        Task.detached(priority: .utility) {
+            await self.awaitReady()
+            let parsed = Self.parseHelpGuide(PyBridge.shared.helpJSON())
+            if !parsed.steps.isEmpty || !parsed.faq.isEmpty {
                 await MainActor.run {
-                    self.helpData = HelpGuideData(steps: steps, faq: faq)
+                    self.helpData = parsed
                 }
             }
         }
