@@ -331,125 +331,10 @@ struct AppUpdateModalView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 10) {
-                        SparkView(size: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("发现新版本 \(info.version)")
-                                .font(typo.sans(18, weight: .semibold))
-                                .foregroundColor(P.text)
-                            let sizeNote = info.size > 0 ? " · \(fmtSize(info.size))" : ""
-                            Text("当前版本 \(vm.appVersion)\(sizeNote)")
-                                .font(typo.sans(13))
-                                .foregroundColor(P.text3)
-                        }
-                    }
-
-                    if !info.groups.isEmpty {
-                        ForEach(info.groups) { grp in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(grp.title)
-                                    .font(typo.sans(15, weight: .semibold))
-                                    .foregroundColor(P.accent)
-                                ForEach(grp.items, id: \.self) { line in
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Text("•").foregroundColor(P.text3)
-                                        Text(line).font(typo.sans(13.5)).foregroundColor(P.text2).lineSpacing(2)
-                                    }
-                                }
-                            }
-                            .padding(.top, 4)
-                        }
-                    } else if !info.body.isEmpty {
-                        Text(info.body)
-                            .font(typo.sans(13.5))
-                            .foregroundColor(P.text2)
-                            .lineSpacing(3)
-                    }
-
-                    if vm.appDlActive {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ProgressLine(progress: vm.appDlProgress, indeterminate: vm.appDlProgress <= 0)
-                            HStack {
-                                Text(vm.appDlStage.isEmpty ? "正在下载安装包…" : vm.appDlStage)
-                                    .font(typo.sans(12.5))
-                                    .foregroundColor(P.text2)
-                                Spacer()
-                                if !vm.appDlSpeed.isEmpty {
-                                    Text(vm.appDlSpeed)
-                                        .font(typo.mono(12))
-                                        .foregroundColor(P.text3)
-                                }
-                            }
-                            OutlineButton("取消下载", color: P.err) {
-                                vm.cancelAppDownload()
-                            }
-                        }
-                        .padding(12)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(P.surface)
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(P.border, lineWidth: 1))
-                        )
-                        .padding(.top, 6)
-                    } else if let path = vm.appDlPath {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("✓ 安装包已就绪（可在文件 App 的「安装包」目录找到，或直接通过旁加载工具安装）")
-                                .font(typo.sans(13))
-                                .foregroundColor(P.ok)
-                            PrimaryButton("导出 / 分享安装包 (.ipa)", icon: "external", fillWidth: true) {
-                                shareURL = SharePresentation(items: [path])
-                            }
-                        }
-                        .padding(.top, 8)
-                    } else {
-                        if !vm.appDlError.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(vm.appDlError)
-                                    .font(typo.sans(13))
-                                    .foregroundColor(P.err)
-                                if vm.appDlBad {
-                                    OutlineButton("换用 GitHub 原站重试下载") {
-                                        vm.startAppDownload(info: info, mirror: false)
-                                    }
-                                }
-                            }
-                            .padding(.top, 6)
-                        }
-
-                        if !info.downloadUrl.isEmpty {
-                            PrimaryButton(
-                                vm.appDlError.isEmpty ? "应用内下载新 IPA" : "重新下载新 IPA",
-                                icon: "download",
-                                fillWidth: true
-                            ) {
-                                vm.startAppDownload(info: info, mirror: true)
-                            }
-                            .padding(.top, 8)
-                        }
-
-                        if !info.url.isEmpty {
-                            OutlineButton("在浏览器中打开发布页", icon: "external") {
-                                openWebURL(info.url)
-                                vm.appUpdateModal = nil
-                            }
-                            .padding(.top, 4)
-                        }
-                    }
-
-                    HStack {
-                        Button("跳过此版本") {
-                            vm.skipAppVersion(info.version)
-                        }
-                        .font(typo.sans(13.5))
-                        .foregroundColor(P.text3)
-                        Spacer()
-                        Button("以后再说") {
-                            vm.appUpdateModal = nil
-                        }
-                        .font(typo.sans(13.5))
-                        .foregroundColor(P.text2)
-                    }
-                    .padding(.top, 4)
+                    headerSection
+                    notesSection
+                    downloadSection
+                    footerSection
                 }
                 .padding(20)
             }
@@ -465,5 +350,140 @@ struct AppUpdateModalView: View {
                 ShareSheet(items: pres.items)
             }
         }
+    }
+
+    private var headerSection: some View {
+        let sizeNote = info.size > 0 ? " · \(fmtSize(info.size))" : ""
+        return HStack(spacing: 10) {
+            SparkView(size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("发现新版本 \(info.version)")
+                    .font(typo.sans(18, weight: .semibold))
+                    .foregroundColor(P.text)
+                Text("当前版本 \(vm.appVersion)\(sizeNote)")
+                    .font(typo.sans(13))
+                    .foregroundColor(P.text3)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var notesSection: some View {
+        if !info.groups.isEmpty {
+            ForEach(info.groups) { grp in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(grp.title)
+                        .font(typo.sans(15, weight: .semibold))
+                        .foregroundColor(P.accent)
+                    ForEach(grp.items, id: \.self) { line in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("•").foregroundColor(P.text3)
+                            Text(line).font(typo.sans(13.5)).foregroundColor(P.text2).lineSpacing(2)
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
+        } else if !info.body.isEmpty {
+            Text(info.body)
+                .font(typo.sans(13.5))
+                .foregroundColor(P.text2)
+                .lineSpacing(3)
+        }
+    }
+
+    @ViewBuilder
+    private var downloadSection: some View {
+        if vm.appDlActive {
+            VStack(alignment: .leading, spacing: 8) {
+                ProgressLine(progress: vm.appDlProgress, indeterminate: vm.appDlProgress <= 0)
+                HStack {
+                    Text(vm.appDlStage.isEmpty ? "正在下载安装包…" : vm.appDlStage)
+                        .font(typo.sans(12.5))
+                        .foregroundColor(P.text2)
+                    Spacer()
+                    if !vm.appDlSpeed.isEmpty {
+                        Text(vm.appDlSpeed)
+                            .font(typo.mono(12))
+                            .foregroundColor(P.text3)
+                    }
+                }
+                OutlineButton("取消下载", color: P.err) {
+                    vm.cancelAppDownload()
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(P.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(P.border, lineWidth: 1))
+            )
+            .padding(.top, 6)
+        } else if let path = vm.appDlPath {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("✓ 安装包已就绪（可在文件 App 的「安装包」目录找到，或直接通过旁加载工具安装）")
+                    .font(typo.sans(13))
+                    .foregroundColor(P.ok)
+                PrimaryButton("导出 / 分享安装包 (.ipa)", icon: "external", fillWidth: true) {
+                    shareURL = SharePresentation(items: [path])
+                }
+            }
+            .padding(.top, 8)
+        } else {
+            idleDownloadButtons
+        }
+    }
+
+    @ViewBuilder
+    private var idleDownloadButtons: some View {
+        if !vm.appDlError.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(vm.appDlError)
+                    .font(typo.sans(13))
+                    .foregroundColor(P.err)
+                if vm.appDlBad {
+                    OutlineButton("换用 GitHub 原站重试下载") {
+                        vm.startAppDownload(info: info, mirror: false)
+                    }
+                }
+            }
+            .padding(.top, 6)
+        }
+
+        if !info.downloadUrl.isEmpty {
+            PrimaryButton(
+                vm.appDlError.isEmpty ? "应用内下载新 IPA" : "重新下载新 IPA",
+                icon: "download",
+                fillWidth: true
+            ) {
+                vm.startAppDownload(info: info, mirror: true)
+            }
+            .padding(.top, 8)
+        }
+
+        if !info.url.isEmpty {
+            OutlineButton("在浏览器中打开发布页", icon: "external") {
+                openWebURL(info.url)
+                vm.appUpdateModal = nil
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private var footerSection: some View {
+        HStack {
+            Button("跳过此版本") {
+                vm.skipAppVersion(info.version)
+            }
+            .font(typo.sans(13.5))
+            .foregroundColor(P.text3)
+            Spacer()
+            Button("以后再说") {
+                vm.appUpdateModal = nil
+            }
+            .font(typo.sans(13.5))
+            .foregroundColor(P.text2)
+        }
+        .padding(.top, 4)
     }
 }
