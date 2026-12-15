@@ -10,8 +10,8 @@ import os
 import subprocess
 
 import shiboken6
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QPushButton, QSizePolicy, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -21,7 +21,8 @@ from . import icons, theme, ui
 from .folder_dialog import TextDialog
 from .history import PAN
 from .pan import (
-    COMPLETED, FAILED, LOGIN_PROVIDERS, PAUSED, PROVIDERS, QUEUED, RUNNING, Batch, Engine, fmt_bytes, human_eta, now,
+    BROWSER_LOGIN, COMPLETED, FAILED, LOGIN_PROVIDERS, PAUSED, PROVIDERS, QUEUED, RUNNING, Batch, Engine, fmt_bytes, human_eta,
+    now,
 )
 from .theme import c
 from .ui import Card, HLine, IconButton, PlatformTag, ProgressLine, SelectButton, Spark
@@ -30,8 +31,10 @@ from .widgets import ElidedLabel
 log = logging.getLogger(__name__)
 
 LOGOS = {'baidu': 'brand_baidupan', 'quark': 'brand_quark', 'pan123': 'brand_123pan', 'mega': 'brand_mega',
-         'torrent': 'magnet',
+         'pikpak': 'brand_pikpak', 'torrent': 'magnet',
          'telegram': 'brand_telegram'}
+
+STAGE_PROVIDERS = ('baidu', 'quark', 'pikpak')     # 下载前可能要先临时转存到自己网盘的
 
 _EXT_ICONS = {}
 for _icon, _exts in (('film', 'mp4 mkv avi mov wmv flv webm m4v ts rmvb rm mpg mpeg 3gp'),
@@ -300,6 +303,26 @@ class PanTree(QTreeWidget):
         walk(self.invisibleRootItem())
         return [e for e in out if e]
 
+    def picked_sizes(self):
+        """勾选的文件各有多大（点开过的文件夹连里面的一起算），还有几个文件夹没读过、不知道里面多大。"""
+        sizes, unknown = [], 0
+
+        def walk(parent):
+            nonlocal unknown
+            for i in range(parent.childCount()):
+                it = parent.child(i)
+                if it.checkState(0) == Qt.Unchecked:
+                    continue
+                e = it.data(0, self.ENTRY) or {}
+                if not e.get('isDir'):
+                    sizes.append(max(0, e.get('size') or 0))
+                    continue
+                if not it.data(0, self.LOADED):
+                    unknown += 1
+                walk(it)
+        walk(self.invisibleRootItem())
+        return sizes, unknown
+
     def set_all(self, on):
         """全选 / 全不选；搜索时只管搜到的那些"""
         st = Qt.Checked if on else Qt.Unchecked
@@ -490,6 +513,13 @@ class PanCard(Card):
         self.add_note = ''
         self.save_dir = win.pan_save_dir(self.provider)
         self.tree = None
+        # 夸克、百度非会员的大文件要先临时转存到自己网盘：下载前就说清楚还放不放得下（见 _ask_stage）
+        self.stage_row = None
+        self._stage_seq = 0
+        self._stage_timer = QTimer(self)
+        self._stage_timer.setSingleShot(True)
+        self._stage_timer.setInterval(250)
+        self._stage_timer.timeout.connect(self._ask_stage)
         self.search = self.find_label = self.only_btn = None
         self._tree_req, self._tree_asked, self._tree_note = None, set(), ''
         self.v = QVBoxLayout(self)
@@ -583,7 +613,7 @@ class PanCard(Card):
             act.addStretch(1)
             if self.state == 'opening':
                 tile.set_busy(True)
-                line.addWidget(_label('正在打开分享…', 'meta'))
+                line.addWidget(_label('正在找种子信息，一般几秒，最多等 3 分钟…' if self.provider == 'torrent' else '正在打开分享…', 'meta'))
                 line.addStretch(1)
                 col.addLayout(line)
                 col.addStretch(1)
@@ -614,13 +644,17 @@ class PanCard(Card):
             else:
                 ic = QLabel()
                 ic.setPixmap(icons.pixmap('alert', c('err'), 15))
-                line.addWidget(ic)
-                err = ElidedLabel(self.error, 'metaError')
-                err.set_full_text(self.error, self.error)
-                line.addWidget(err, 1)
+                ic.setContentsMargins(0, 3, 0, 0)
+                err = _label(self.error, 'metaError', wrap=True)      # 一行放不下就换行，别截断
+                err.setContentsMargins(0, 1, 0, 0)
+                line.itemAt(0).setAlignment(Qt.AlignTop)
+                line.addWidget(ic, 0, Qt.AlignTop)
+                line.addWidget(err, 1, Qt.AlignTop)
                 col.addLayout(line)
                 col.addStretch(1)
                 act.addWidget(_button('移除', self.remove, 'ghost'))
+                if '代理' in self.error:           # 连不上 Mega、PikPak：要开代理
+                    act.addWidget(_button('代理设置', lambda: self.win._open_settings('network'), icon='globe'))
                 act.addWidget(_button('重试', lambda: self.open(), icon='refresh'))
             col.addLayout(act)
         self._set_body(body)
@@ -708,6 +742,19 @@ class PanCard(Card):
         if single:
             head_w.hide()
             self.tree.hide()
+        self.stage_row = _clear()
+        sl = QHBoxLayout(self.stage_row)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(8)
+        self.stage_icon = QLabel()
+        sl.addWidget(self.stage_icon, 0, Qt.AlignTop)
+        self.stage_label = _label('', 'meta', wrap=True)
+        sl.addWidget(self.stage_label, 1)
+        self.stage_btn = _button(f'登录 {self.name}', lambda: self.win.pan_login(self.provider), icon='user')
+        self.stage_btn.hide()
+        sl.addWidget(self.stage_btn, 0, Qt.AlignTop)
+        self.stage_row.hide()
+        v.addWidget(self.stage_row)
         # 保存位置 + 下载
         foot = QHBoxLayout()
         foot.setSpacing(6)
@@ -807,6 +854,32 @@ class PanCard(Card):
         self.all_box.setChecked(self.tree.all_checked())
         note = (self.result or {}).get('downloadNote')
         self.dl_btn.setEnabled(bool(picked) and not self.adding and not note)
+        if self.provider in STAGE_PROVIDERS and not note:
+            self._stage_timer.start()       # 连着勾好几个时只问最后一次
+
+    def _ask_stage(self):
+        """问引擎：勾选的这些要不要先转存到自己网盘、空间够不够（文字由引擎写，电脑和手机用同一份）。"""
+        if self.tree is None or not shiboken6.isValid(self.tree) or self.state != 'list':
+            return
+        self._stage_seq += 1
+        sizes, folders = self.tree.picked_sizes()
+
+        def done(res, err, seq=self._stage_seq):
+            if err:
+                log.info('查不了转存空间：%s', err)
+            if shiboken6.isValid(self) and seq == self._stage_seq:
+                self._show_stage(res or {})
+        self.engine.call('stageNote', {'sessionId': self.session, 'sizes': sizes, 'folders': folders}, done)
+
+    def _show_stage(self, note):
+        row = self.stage_row
+        if row is None or not shiboken6.isValid(row):
+            return
+        warn = bool(note.get('warn'))
+        self.stage_icon.setPixmap(icons.pixmap('alert' if warn else 'info', c('warn' if warn else 'text3'), 15))
+        self.stage_label.setText(note.get('text') or '')
+        self.stage_btn.setVisible(bool(note.get('login')))       # PikPak：登录以后才下得全
+        row.setVisible(bool(note.get('text')))
 
     def _update_folder_btn(self):
         d = self.save_dir
@@ -844,6 +917,9 @@ class PanCard(Card):
     def recheck(self):
         if not self.session:
             self.open()
+            return
+        if self.provider in STAGE_PROVIDERS and self.result is not None and not self.result.get('downloadNote'):
+            self._ask_stage()       # 本来就能下，只有转存的提醒会变：不重画，免得丢掉勾选
             return
 
         def done(note, err):
@@ -923,6 +999,18 @@ class PanCard(Card):
 
 # ---------------------------------------------------------------- 一批网盘下载的进度
 
+def failed_reason(tasks, most=3):
+    """失败的原因。大家都一样的只说一遍；不一样的写上是哪个文件，最多列 most 个。"""
+    by = {}
+    for t in tasks:
+        if t.get('status') == FAILED:
+            by.setdefault(t.get('error') or '下载失败', []).append(t.get('name') or '')
+    if len(by) < 2:
+        return next(iter(by), '')
+    lines = [f'「{names[0]}」' + (f'等 {len(names)} 个' if len(names) > 1 else '') + f'：{err}' for err, names in by.items()]
+    return '\n'.join(lines[:most] + (['……'] if len(lines) > most else []))
+
+
 class PanBatchView(Card):
     """一批网盘下载。compact=True：解析页卡片里的一行进度；否则是「下载」页里的一张卡片（可以展开看每个文件）。"""
 
@@ -941,6 +1029,16 @@ class PanBatchView(Card):
         self.bar = ProgressLine(height=5 if compact else 6)
         self.status = _label('', 'metaStrong')
         self.detail = ElidedLabel('', 'meta')
+        self.reason = _label('', 'meta', wrap=True)     # 失败的原因、下不动的原因：完整显示（比如要腾出多少空间，写在最后面）
+        self.reason.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.reason.hide()
+        # 没登录、登录失效造成的失败：旁边直接放登录按钮，登录好了自动接着下
+        self.login_btn = _button(f'登录 {batch.provider_name}', lambda: self.win.pan_login(self.batch.provider), icon='user')
+        self.login_btn.hide()
+        why = QHBoxLayout()
+        why.setSpacing(8)
+        why.addWidget(self.reason, 1)
+        why.addWidget(self.login_btn, 0, Qt.AlignTop)
         btns = QHBoxLayout()
         btns.setSpacing(2)
         for b in (self.b1, self.b2, self.b3):
@@ -963,6 +1061,7 @@ class PanBatchView(Card):
             top.addLayout(btns)
             v.addLayout(top)
             v.addWidget(self.bar)
+            v.addLayout(why)
         else:
             outer = QVBoxLayout(self)
             outer.setContentsMargins(12, 12, 12, 12)
@@ -989,6 +1088,7 @@ class PanBatchView(Card):
             bottom.addWidget(self.status)
             bottom.addWidget(self.detail, 1)
             col.addLayout(bottom)
+            col.addLayout(why)
             h.addLayout(col, 1)
             h.addLayout(btns)
             outer.addLayout(h)
@@ -1074,13 +1174,18 @@ class PanBatchView(Card):
             self.bar.set_state(0, 'text4')
             self.status.setText(text)
             self.detail.set_full_text('')
+            self.reason.hide()
+            self.login_btn.hide()
             self.b1.setEnabled(False)
             self._style_status(role)
             return
         self.b1.setEnabled(True)
+        reason = ''
         if st['active']:
             running = [t for t in b.tasks(eng) if t.get('status') == RUNNING]
             phase = next((t.get('phase') for t in running if t.get('phase')), '')
+            if len(phase) > 18:         # 长的（种子下不动的原因）单独一行，能换行
+                phase, reason = '', phase
             status = f'{st["progress"] * 100:.0f}%' + (f' · {phase}' if phase else '')
             role = 'brand'
             parts = [f'已完成 {st["done"]}/{total} 个文件' if many else '']
@@ -1096,8 +1201,7 @@ class PanBatchView(Card):
             self.b2.set_icon('x', '删除任务')
         elif st['failed']:
             status, role = f'{st["failed"]} 个文件失败' if many else '下载失败', 'err'
-            first = next((t for t in b.tasks(eng) if t.get('status') == FAILED), {})
-            parts = [f'已完成 {st["done"]}/{total} 个文件' if many else '', first.get('error', '')]
+            parts = [f'已完成 {st["done"]}/{total} 个文件' if many else '']
             self.bar.set_state(st['progress'], 'err')
             self.b1.set_icon('refresh', '重试失败的文件')
             self.b1.color_role = None
@@ -1121,6 +1225,13 @@ class PanBatchView(Card):
         self.status.setText(status)
         self._style_status(role)
         self.detail.set_full_text('  ·  '.join(p for p in parts if p), b.location(eng))
+        if st['failed'] and not st['active']:
+            reason = failed_reason(b.tasks(eng))
+        if reason != self.reason.text():
+            self.reason.setText(reason)
+        self.reason.setVisible(bool(reason))
+        self.login_btn.setVisible(bool(st['failed'] and not st['active'] and b.provider in LOGIN_PROVIDERS and
+                                       any(t.get('needLogin') for t in b.tasks(eng) if t.get('status') == FAILED)))
         if self.expanded:
             self._render_files()
 
@@ -1176,45 +1287,68 @@ class _FileRow(QWidget):
 # ---------------------------------------------------------------- 扫码登录 / 验证码
 
 class QRLoginDialog(QDialog):
-    """网盘扫码登录：显示二维码，每 1.5 秒查一次扫码结果。exec() 返回真表示登录成功（账号信息在 self.account）。"""
+    """网盘登录：用手机扫二维码；PikPak 是在浏览器里授权（PikPak 肯给的时候也有二维码，扫了在手机上授权）。
+    每 1.5 秒查一次结果。exec() 返回真表示登录成功（账号信息在 self.account）。"""
 
     STATES = {'waiting': '等待扫码…', 'scanned': '已扫码，请在手机上确认登录', 'expired': '二维码已过期',
               'rejected': '已在手机上取消', 'confirmed': '登录成功'}
+    WEB_STATES = {'waiting': '等你在浏览器里授权…', 'expired': '等得太久，这次登录已经失效', 'rejected': '没有登录成功',
+                  'confirmed': '登录成功'}
 
     def __init__(self, parent, engine, provider):
         super().__init__(parent)
         self.engine, self.provider = engine, provider
         self.name = PROVIDERS.get(provider, provider)
-        self.qr_id = ''
+        self.web = provider in BROWSER_LOGIN
+        self.qr_id = self.link = ''
         self.account = None
         self._req = None
-        self.setWindowTitle(f'{self.name}扫码登录')
+        self.setWindowTitle(f'登录 {self.name}' if self.web else f'{self.name}扫码登录')
         v = QVBoxLayout(self)
         v.setContentsMargins(26, 22, 26, 18)
         v.setSpacing(10)
-        v.addWidget(_label(f'登录{self.name}', 'sectionTitle'))
+        v.addWidget(_label(f'登录 {self.name}' if self.web else f'登录{self.name}', 'sectionTitle'))
         self.hint = _label('', 'rowDesc', wrap=True)
         v.addWidget(self.hint)
+        if self.web:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addStretch(1)
+            self.open_btn = _button('在浏览器里登录', self._open, 'primary', icon='external')
+            row.addWidget(self.open_btn)
+            self.copy_btn = _button('复制网址', self._copy, tip='默认浏览器不是你想用的那个时：复制以后粘贴到这台电脑的另一个浏览器里打开')
+            row.addWidget(self.copy_btn)
+            row.addStretch(1)
+            v.addSpacing(4)
+            v.addLayout(row)
+            self.or_scan = _label(f'也可以用手机扫码，在手机上授权（手机也要能打开 {self.name}）：', 'meta', wrap=True)
+            self.or_scan.setAlignment(Qt.AlignCenter)
+            self.or_scan.hide()
+            v.addWidget(self.or_scan)
         self.img = QLabel()
         self.img.setFixedSize(232, 232)
         self.img.setAlignment(Qt.AlignCenter)
         self.img.setStyleSheet('background: #ffffff; border-radius: 12px;')      # 二维码一直白底，深色模式也扫得出
+        self.img.setVisible(not self.web)
         v.addWidget(self.img, 0, Qt.AlignHCenter)
-        self.status = _label('正在获取二维码…', 'meta')
+        self.status = _label('', 'meta', wrap=self.web)
         self.status.setAlignment(Qt.AlignCenter)
         v.addWidget(self.status)
-        note = _label('登录信息加密保存在本机（只有当前 Windows 用户能解开），只用于下载网盘分享。', 'hint', wrap=True)
-        v.addWidget(note)
+        kept = '登录信息加密保存在本机（只有当前 Windows 用户能解开），只用于下载网盘分享。'
+        if self.web:
+            kept = (f'授权是在 {self.name} 自己的网页上点的，本软件看不到你的密码。网页上会写这不是 {self.name} 发布的应用、'
+                    f'没有核实过：第三方软件都这样，不是出错。') + kept
+        v.addWidget(_label(kept, 'hint', wrap=True))
         btns = QHBoxLayout()
-        token = _button('粘贴凭证登录…', self._token, 'ghost')
-        btns.addWidget(token)
+        if not self.web:
+            btns.addWidget(_button('粘贴凭证登录…', self._token, 'ghost'))
         btns.addStretch(1)
-        self.refresh_btn = _button('刷新二维码', self.start, icon='refresh')
+        self.refresh_btn = _button('重新开始' if self.web else '刷新二维码', self.start, icon='refresh')
         self.refresh_btn.hide()
         btns.addWidget(self.refresh_btn)
         btns.addWidget(_button('取消', self.reject))
         v.addLayout(btns)
-        self.setMinimumWidth(400)
+        self.setMinimumWidth(440 if self.web else 400)
         self.timer = QTimer(self, interval=1500)
         self.timer.timeout.connect(self._poll)
         self.start()
@@ -1222,14 +1356,18 @@ class QRLoginDialog(QDialog):
     def start(self):
         self.timer.stop()
         self.refresh_btn.hide()
-        self.status.setText('正在获取二维码…')
         self.img.clear()
+        self.link = ''
+        if self.web:
+            self.open_btn.setEnabled(False)
+            self.copy_btn.setEnabled(False)
+        self.status.setText(f'正在连接 {self.name}…' if self.web else '正在获取二维码…')
 
         def done(res, err):
             if not shiboken6.isValid(self):
                 return
             if err:
-                self.status.setText(f'获取二维码失败：{err}')
+                self.status.setText(f'连不上：{err}' if self.web else f'获取二维码失败：{err}')
                 self.refresh_btn.show()
                 return
             self.qr_id = res.get('id', '')
@@ -1237,9 +1375,28 @@ class QRLoginDialog(QDialog):
             pm = pixmap_from_data_uri(res.get('image', ''))
             if not pm.isNull():
                 self.img.setPixmap(pm.scaled(212, 212, Qt.KeepAspectRatio, Qt.FastTransformation))   # 二维码不要平滑，边缘清楚好扫
-            self.status.setText(self.STATES['waiting'])
+            if self.web:
+                self.link = res.get('link') or ''
+                self.open_btn.setEnabled(bool(self.link))
+                self.copy_btn.setEnabled(bool(self.link))
+                self.or_scan.setVisible(not pm.isNull())
+                self.img.setVisible(not pm.isNull())
+            self._say('waiting')
             self.timer.start()
         self.engine.call('startQR', {'provider': self.provider}, done)
+
+    def _say(self, state, message=''):
+        self.status.setText(message or (self.WEB_STATES if self.web else self.STATES).get(state, state))
+
+    def _open(self):
+        if self.link and not QDesktopServices.openUrl(QUrl(self.link)):
+            self._copy()
+            self.status.setText('打不开默认浏览器。网址已经复制，请粘贴到浏览器里打开')
+
+    def _copy(self):
+        if self.link:
+            QGuiApplication.clipboard().setText(self.link)
+            self.status.setText('网址已经复制，粘贴到这台电脑的浏览器里打开')
 
     def _poll(self):
         if self._req is not None or not self.qr_id:
@@ -1250,16 +1407,23 @@ class QRLoginDialog(QDialog):
             if not shiboken6.isValid(self) or not self.isVisible():
                 return
             if err:
-                self.status.setText(f'查询扫码结果失败：{err}')
+                self.status.setText(f'查询{"登录" if self.web else "扫码"}结果失败：{err}')
                 return
             state = res.get('state', '')
-            self.status.setText(self.STATES.get(state, state))
+            if state != 'waiting' or not self.web:      # 浏览器登录：等着的时候留着「网址已经复制」这些话
+                self._say(state, res.get('message') or '')
             if state == 'confirmed':
                 self.timer.stop()
                 self.account = res.get('account')
+                if self.web:                            # 人还在浏览器那边：把软件叫到前面来
+                    self.activateWindow()
+                    QApplication.alert(self)
                 self.accept()
             elif state in ('expired', 'rejected'):
                 self.timer.stop()
+                if self.web:
+                    self.open_btn.setEnabled(False)
+                    self.copy_btn.setEnabled(False)
                 self.refresh_btn.show()
         self._req = self.engine.call('pollQR', {'provider': self.provider, 'qrId': self.qr_id}, done)
 
@@ -1297,6 +1461,7 @@ class CaptchaDialog(QDialog):
         super().__init__(parent)
         self.cap = cap
         self.code = ''
+        self.refresh = False        # 看不清，换一张
         name = PROVIDERS.get(cap.get('provider', ''), '网盘')
         self.setWindowTitle(f'{name}验证码')
         v = QVBoxLayout(self)
@@ -1307,9 +1472,13 @@ class CaptchaDialog(QDialog):
             v.addWidget(_label(cap['prompt'], 'rowDesc', wrap=True))
         img = QLabel()
         pm = pixmap_from_data_uri(cap.get('image', ''))
-        if not pm.isNull():
-            img.setPixmap(pm.scaledToHeight(min(120, max(40, pm.height())), Qt.SmoothTransformation))
+        if not pm.isNull():         # 百度给的图很小（一百来个像素宽），放大了才看得清
+            r = self.devicePixelRatioF()
+            pm = pm.scaled(QSize(320, 96) * r, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pm.setDevicePixelRatio(r)
+            img.setPixmap(pm)
         img.setAlignment(Qt.AlignCenter)
+        img.setStyleSheet('background: #ffffff; border-radius: 8px; padding: 8px;')
         v.addWidget(img)
         self.edit = QLineEdit()
         self.edit.setPlaceholderText('图片里的字符')
@@ -1317,11 +1486,19 @@ class CaptchaDialog(QDialog):
         self.edit.returnPressed.connect(self.accept)
         v.addWidget(self.edit)
         btns = QHBoxLayout()
+        btns.addWidget(_button('看不清，换一张', self._change))
         btns.addStretch(1)
         btns.addWidget(_button('取消', self.reject))
-        btns.addWidget(_button('提交', self.accept, 'primary'))
+        ok = _button('提交', self.accept, 'primary')
+        ok.setDefault(True)
+        btns.addWidget(ok)
         v.addLayout(btns)
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(400)
+        self.edit.setFocus()
+
+    def _change(self):
+        self.refresh = True
+        self.reject()
 
     def accept(self):
         self.code = self.edit.text().strip()
@@ -1365,6 +1542,8 @@ class PanMixin:
                 continue
             self._pan_add_view(b)
         self._pan_started = True
+        if self.settings_panel is not None:
+            self.settings_panel.refresh_pan_accounts()      # 设置开得早，还写着「正在启动」
 
     def _pan_apply_proxy(self):
         """网盘和视频用同一个代理设置（网盘部分重启软件后生效）。"""
@@ -1615,6 +1794,12 @@ class PanMixin:
         return out
 
     # ---- 登录
+    def pan_recheck_cards(self, provider):
+        """登录状态变了：已经打开的分享重新看一下能不能下。"""
+        for card in self.pan_cards.values():
+            if shiboken6.isValid(card) and card.provider == provider and card.state == 'list':
+                card.recheck()
+
     def pan_login(self, provider, after=None):
         if not self.pan.alive:
             self.notify(self.pan.error or '网盘解析组件没有运行', 'error')
@@ -1624,13 +1809,17 @@ class PanMixin:
             acc = dlg.account or {}
             who = acc.get('nickname') or ''
             vip = acc.get('vip') or ''
-            self.notify(f'已登录{PROVIDERS.get(provider, provider)}' + (f'：{who}' if who else '') +
+            space = ' ' if provider in BROWSER_LOGIN else ''        # PikPak 是英文名，前面空一格
+            self.notify(f'已登录{space}{PROVIDERS.get(provider, provider)}' + (f'：{who}' if who else '') +
                         (f'（{vip}）' if vip else ''), 'ok')
             if self.settings_panel is not None and hasattr(self.settings_panel, 'refresh_pan_accounts'):
                 self.settings_panel.refresh_pan_accounts()
-            for card in self.pan_cards.values():
-                if shiboken6.isValid(card) and card.provider == provider and card.state == 'list':
-                    card.recheck()
+            self.pan_recheck_cards(provider)
+            # 之前因为没登录、登录失效而失败的：登录好了接着下，不用一个个点重试
+            again = [t['id'] for t in self.pan.tasks.values()
+                     if t.get('provider') == provider and t.get('status') == FAILED and t.get('needLogin')]
+            if again:
+                self.pan.call('resumeMany', {'ids': again})
             if after:
                 after()
             return True
@@ -1653,7 +1842,9 @@ class PanMixin:
                 dlg = CaptchaDialog(self, cap)
                 ok = dlg.exec()
                 self._pan_captcha_open = False
-                if ok:
+                if dlg.refresh:
+                    self.pan.call('refreshCaptcha', {'id': cap['id']})          # 新图来了会再弹一次
+                elif ok:
                     self.pan.call('submitCaptcha', {'id': cap['id'], 'code': dlg.code})
                 else:
                     self.pan.call('cancelCaptcha', {'id': cap['id']})

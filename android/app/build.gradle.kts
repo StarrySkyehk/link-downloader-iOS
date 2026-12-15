@@ -14,8 +14,8 @@ android {
         applicationId = "com.videodl.app"
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 18
-        versionName = "2.7.0"
+        versionCode = 21
+        versionName = "2.8.1"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }
@@ -32,6 +32,10 @@ android {
                 storePassword = p.getProperty("storePassword")
                 keyAlias = p.getProperty("keyAlias")
                 keyPassword = p.getProperty("keyPassword")
+                // minSdk >= 24 时 Gradle 默认只签 v2，2.7.1 起 v1 也签上。手机说「缺少开发者证书」「没有签名文件」
+                // 和签名方式没有关系，是安装包下坏了（改坏一个字节就会报），所以更新改成在软件里下载并核对（AppUpdate.kt）
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }
@@ -89,15 +93,15 @@ val buildPanEngine = tasks.register<Exec>("buildPanEngine") {
 tasks.named("preBuild") { dependsOn(buildPanEngine) }
 
 // 内置的解析内核版本：和电脑版一致；yt-dlp-ejs（YouTube 验证脚本）必须和 yt-dlp 配套，升级时两个一起改
-val ytDlpVersion = "2026.11.23"
-val ytDlpEjsVersion = "0.8.0"
+val ytDlpVersion = "2026.12.12"
+val ytDlpEjsVersion = "0.9.0"
 
 // 解析核心直接复用电脑版源码：构建前把需要的文件同步进来（电脑版改了，手机版重新编译就会带上）
 val syncPythonCore = tasks.register<Sync>("syncPythonCore") {
     from(rootProject.file("../app")) {
-        include("__init__.py", "core.py", "extractors.py", "collection.py", "bilibili.py", "danmaku.py", "config.py",
-            "history.py", "fastdl.py", "fastfd.py", "bili_lists.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
-            "page_sniff.py", "sniffer.py", "browser.py", "comments.py", "comment_page.py",
+        include("__init__.py", "core.py", "extractors.py", "collection.py", "bilibili.py", "danmaku.py", "config.py", "explain.py", "login_check.py",
+            "history.py", "details.py", "fastdl.py", "fastfd.py", "fragfix.py", "clip.py", "bili_lists.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
+            "page_sniff.py", "sniffer.py", "browser.py", "motion_photo.py", "comments.py", "comment_page.py", "help_guide.py",
             "fonts/VDSans-Regular.ttf", "fonts/VDSans-SemiBold.ttf", "fonts/VDSerif-Regular.ttf", "fonts/VDSerif-SemiBold.ttf",
             "fonts/OFL.txt")       // 评论存档网页里嵌的英文字体（SIL OFL）
     }
@@ -154,11 +158,15 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("io.coil-kt.coil3:coil-compose:3.6.3")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.6.3")
+    // 扫网盘分享二维码：ZXing 解码（纯 Java，不依赖谷歌服务）；相机用系统的 Camera2（CameraX 会让安装包大 6 MB）
+    implementation("com.google.zxing:core:3.5.4")
     // 弹幕版：用手机硬件编码器把弹幕画进视频（谷歌官方 Media3）
     val media3 = "1.11.1"
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-effect:$media3")
     implementation("androidx.media3:media3-common:$media3")
+    // 后台打开网页找视频（PageFetcher.watch）：让网页组件静音、在播放器的框架里也能自动播放
+    implementation("androidx.webkit:webkit:1.14.0")
     // YouTube 的 JS 验证：借用系统 WebView 的 V8 引擎（手机上没有 Node.js）
     implementation("androidx.javascriptengine:javascriptengine:1.1.1")
 }

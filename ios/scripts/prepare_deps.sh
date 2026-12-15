@@ -5,8 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$IOS_DIR/.." && pwd)"
 
-YTDLP_VERSION="${YTDLP_VERSION:-2026.11.23}"
-YTDLP_EJS_VERSION="${YTDLP_EJS_VERSION:-0.8.0}"
+YTDLP_VERSION="${YTDLP_VERSION:-2026.12.12}"
+YTDLP_EJS_VERSION="${YTDLP_EJS_VERSION:-0.9.0}"
 PY_SUPPORT_TAG="${PY_SUPPORT_TAG:-3.13-b18}"
 PY_SUPPORT_ARCHIVE="Python-3.13-iOS-support.b18.tar.gz"
 PY_SUPPORT_URL="https://github.com/beeware/Python-Apple-support/releases/download/${PY_SUPPORT_TAG}/${PY_SUPPORT_ARCHIVE}"
@@ -56,9 +56,10 @@ rm -rf "$PYCORE_DIR"
 mkdir -p "$PYCORE_DIR/app/fonts"
 CORE_FILES=(
   __init__.py core.py extractors.py collection.py bilibili.py danmaku.py config.py
-  history.py fastdl.py fastfd.py bili_lists.py core_update.py app_update.py
-  gdrive.py cloud_guide.py secure_store.py runtime_update.py page_sniff.py
-  sniffer.py browser.py comments.py comment_page.py
+  explain.py login_check.py history.py details.py fastdl.py fastfd.py fragfix.py
+  clip.py bili_lists.py core_update.py app_update.py gdrive.py cloud_guide.py
+  secure_store.py runtime_update.py page_sniff.py sniffer.py browser.py
+  motion_photo.py comments.py comment_page.py help_guide.py
 )
 for f in "${CORE_FILES[@]}"; do
   cp "$ROOT_DIR/app/$f" "$PYCORE_DIR/app/$f"

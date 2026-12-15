@@ -1,9 +1,9 @@
-"""Telegram 频道 / 群组的界面（电脑版）：解析页里的频道卡片、登录窗口、「我加入的频道和群组」，以及主窗口里的 TgMixin。
+"""Telegram 频道 / 群组 / 机器人的界面（电脑版）：解析页里的频道卡片、登录窗口、「我的 Telegram 对话」，以及主窗口里的 TgMixin。
 
 和网盘共用后台的下载引擎（pan-engine，Telegram 部分在 pan/internal/provider/telegram）：
 - 粘贴频道链接（t.me/用户名）、消息链接（t.me/用户名/123、私有频道的 t.me/c/…/123）或邀请链接（t.me/+…），
   解析页出现一张频道卡片：按「视频 / 音频 / 语音 / 视频消息 / 文件」分类，先扫描最新的 100 个，
-  不够再点「继续扫描」或「全部扫描」；勾选后点「下载」。
+  不够再点「继续扫描」或「全部扫描」；勾选后点「下载」。和机器人的私聊（t.me/xxx_bot）、自己的收藏夹也是一样的卡片。
 - 要先用自己的 Telegram 账号登录（扫码，或手机号 + 验证码，开了两步验证的还要密码）：
   Telegram 没有网页 cookies 可以用，公开频道的网页预览也看不到大文件和「限制保存」的频道。
 - 每点一次「下载」= 一个批次（和网盘一样在卡片下方和「下载」页显示进度）。打开频道成功记一条解析记录（网盘分区里的 Telegram）。
@@ -14,7 +14,7 @@ import os
 import re
 
 import shiboken6
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QSizePolicy,
@@ -25,8 +25,8 @@ from . import icons, theme, ui
 from .history import PAN
 from .pan import fmt_bytes
 from .tg import (  # noqa: F401  （is_tg_url 等给 gui.py 用）
-    KIND_ICONS, KIND_NAMES, KINDS, MY_TELEGRAM, NAME, PEER_KINDS, PROVIDER, SCAN_BATCH, fmt_count, fmt_dur, has_tg_link,
-    is_tg_url, item_meta, link_key, safe_dir_name, system_proxy,
+    KIND_ICONS, KIND_NAMES, KINDS, MY_TELEGRAM, NAME, PRIVATE_KINDS, PROVIDER, SAVED_URL, SCAN_BATCH, fmt_count, fmt_dur,
+    has_tg_link, is_tg_url, item_meta, link_key, peer_label, safe_dir_name, system_proxy,
 )
 from .pan_ui import _button, _clear, _label, pixmap_from_data_uri, reveal
 from .theme import c
@@ -75,7 +75,9 @@ def _icon_tile(name, w, h):
 # ---------------------------------------------------------------- 卡片左边的头像
 
 class TgTile(QWidget):
-    """卡片左边的「封面」：浅灰圆角底 + 频道头像（圆形；没有头像时是 Telegram 的 logo）。打开时显示转动的星芒。"""
+    """卡片左边的「封面」：浅灰圆角底 + 频道头像（圆形；没有头像时是 Telegram 的 logo，收藏夹是书签）。打开时显示转动的星芒。"""
+
+    icon = 'brand_telegram'
 
     def __init__(self, w=176, h=99, radius=10, parent=None):
         super().__init__(parent)
@@ -116,7 +118,7 @@ class TgTile(QWidget):
             p.drawPixmap(box, self.avatar, QRectF(self.avatar.rect()))
             return
         s = min(self.height() * 0.42, 44)
-        icons.paint(p, 'brand_telegram', QRectF((self.width() - s) / 2, (self.height() - s) / 2, s, s), c('text3'))
+        icons.paint(p, self.icon, QRectF((self.width() - s) / 2, (self.height() - s) / 2, s, s), c('text3'))
 
 
 # ---------------------------------------------------------------- 文件列表
@@ -346,6 +348,8 @@ class TgCard(Card):
 
     def message_url(self, it):
         res = self.res or {}
+        if res.get('kind') in PRIVATE_KINDS:
+            return ''
         if res.get('username'):
             return f'https://t.me/{res["username"]}/{it["msgId"]}'
         if res.get('peerId'):
@@ -415,7 +419,7 @@ class TgCard(Card):
                 return
             if err:
                 if '过期' in err:
-                    self.win.notify('频道打开太久了，已重新打开', 'error')
+                    self.win.notify('打开太久了，已重新打开', 'error')
                     self.open()
                     return
                 if err != '已取消':
@@ -544,7 +548,7 @@ class TgCard(Card):
             col.addWidget(title)
             line = QHBoxLayout()
             line.setSpacing(8)
-            line.addWidget(PlatformTag(NAME))
+            line.addWidget(PlatformTag(NAME), 0, Qt.AlignTop if self.state == 'error' else Qt.Alignment())
             act = QHBoxLayout()
             act.setSpacing(6)
             act.addStretch(1)
@@ -556,7 +560,7 @@ class TgCard(Card):
                 col.addStretch(1)
                 act.addWidget(_button('移除', self.remove, 'ghost'))
             elif self.state == 'login':
-                line.addWidget(_label('要先登录 Telegram 才能读取频道（公开频道也要）', 'meta'))
+                line.addWidget(_label('要先登录 Telegram 才能读取（公开频道也要）', 'meta'))
                 line.addStretch(1)
                 col.addLayout(line)
                 if self.error and '请先登录' not in self.error:
@@ -567,10 +571,8 @@ class TgCard(Card):
             else:
                 ic = QLabel()
                 ic.setPixmap(icons.pixmap('alert', c('err'), 15))
-                line.addWidget(ic)
-                err = ElidedLabel(self.error, 'metaError')
-                err.set_full_text(self.error, self.error)
-                line.addWidget(err, 1)
+                line.addWidget(ic, 0, Qt.AlignTop)
+                line.addWidget(_label(self.error, 'metaError', wrap=True), 1)      # 一行放不下就换行，别截断
                 col.addLayout(line)
                 col.addStretch(1)
                 act.addWidget(_button('移除', self.remove, 'ghost'))
@@ -580,15 +582,16 @@ class TgCard(Card):
 
     def _render_list(self, v, col):
         res = self.res or {}
+        if res.get('kind') == 'saved':
+            self.tile.icon = 'bookmark'
         self.tile.set_avatar(res.get('avatar') or '')
         t = ElidedLabel(self.title, 'cardTitle')
-        t.set_full_text(self.title, f'{self.title}\n{res.get("url", "")}')
+        t.set_full_text(self.title, self.title + ('' if res.get('kind') == 'saved' else f'\n{res.get("url", "")}'))
         col.addWidget(t)
         line = QHBoxLayout()
         line.setSpacing(6)
         line.addWidget(PlatformTag(NAME))
-        bits = [PEER_KINDS.get(res.get('kind'), '频道') if res.get('username') else
-                '私有' + PEER_KINDS.get(res.get('kind'), '频道')]
+        bits = [peer_label(res.get('kind'), res.get('username'))]
         if res.get('members'):
             bits.append(f'{fmt_count(res["members"])} ' + ('订阅者' if res.get('kind') == 'channel' else '成员'))
         if res.get('username'):
@@ -605,6 +608,12 @@ class TgCard(Card):
         if res.get('postError'):
             col.addWidget(_label(f'链接里的那条消息：{res["postError"]}', 'metaError', wrap=True))
         col.addStretch(1)
+        if res.get('note'):             # 机器人还没把文件发来、收藏夹是空的：告诉用户先去 Telegram 里做什么
+            note = QHBoxLayout()
+            note.setSpacing(12)
+            note.addWidget(_label(res['note'], 'metaStrong', wrap=True), 1)
+            note.addWidget(_button('重新打开', self.open, icon='refresh'), 0, Qt.AlignTop)
+            v.addLayout(note)
 
         # 分类
         tabs = QHBoxLayout()
@@ -817,8 +826,9 @@ class TgCard(Card):
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         res = self.res or {}
         url = res.get('url') or self.link.get('url', '')
-        m.addAction(ic('copy'), '复制频道链接', lambda: QGuiApplication.clipboard().setText(url))
-        m.addAction(ic('external'), '在 Telegram 里打开', lambda: QDesktopServices.openUrl(QUrl(url)))
+        if url != SAVED_URL:            # 收藏夹没有链接
+            m.addAction(ic('copy'), '复制链接', lambda: QGuiApplication.clipboard().setText(url))
+            m.addAction(ic('external'), '在 Telegram 里打开', lambda: QDesktopServices.openUrl(QUrl(url)))
         if self.state == 'list':
             if self.items.get('post') and any((res.get('counts') or {}).values()) and 'post' in self.tab_btns:
                 m.addAction(ic('refresh'), '扫描整个频道', lambda: self._switch(next(
@@ -857,7 +867,7 @@ class TgCard(Card):
                 self.add_label.setText('')
             if err:
                 if '过期' in err and shiboken6.isValid(self):
-                    self.win.notify('频道打开太久了，已重新打开，请重新勾选后再点下载', 'error')
+                    self.win.notify('打开太久了，已重新打开，请重新勾选后再点下载', 'error')
                     self.open()
                 else:
                     self.win.notify(f'添加失败：{err}', 'error')
@@ -897,6 +907,21 @@ class TgCard(Card):
 
 
 # ---------------------------------------------------------------- 登录
+
+class _LoginPage(QWidget):
+    """登录窗口里的一页。QStackedLayout 算高度（heightForWidth）时会把所有页都问一遍、取最高的，
+    不看 _fit_stack 设的 Ignored：页里有自动换行的文字时，每一页都被撑到二维码页那么高，下面空一大块。
+    所以不是当前页（Ignored）时不参与。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName('clear')
+
+    def heightForWidth(self, w):
+        if self.sizePolicy().verticalPolicy() == QSizePolicy.Ignored:
+            return -1
+        return super().heightForWidth(w)
+
 
 class TgLoginDialog(QDialog):
     """登录 Telegram：扫码（手机上的 Telegram → 设置 → 设备 → 连接桌面设备）或手机号 + 验证码，
@@ -939,6 +964,7 @@ class TgLoginDialog(QDialog):
         self.stack.addWidget(self._phone_page())
         self.stack.addWidget(self._password_page())
         self.stack.addWidget(self._api_page())
+        self._fit_stack(self.stack.currentIndex())     # 后加的几页也设好（当前页没变时不会再触发 currentChanged）
         self.status = _label('', 'meta', wrap=True)
         v.addWidget(self.status)
         note = _label('登录信息加密保存在本机（只有当前 Windows 用户能解开），只用来读取你打开的频道和下载里面的文件，'
@@ -961,6 +987,20 @@ class TgLoginDialog(QDialog):
         else:
             self._mode('qr')
 
+    def sizeHint(self):
+        # adjustSize 按 sizeHint 的宽度算自动换行文字的高度；这个宽度比窗口最小宽度窄，文字会多算几行，下面多出空白
+        return super().sizeHint().expandedTo(QSize(self.minimumWidth(), 0))
+
+    def event(self, e):
+        # 内容变多（出现验证码那一段、状态文字变长）时窗口跟着长高：有自动换行的文字时 Qt 不会自己把窗口撑够高。
+        # 只长不缩；换页时 _fit_stack 再按当前这一页定高度
+        r = super().event(e)
+        if e.type() == QEvent.LayoutRequest and self.layout() is not None:
+            h = self.layout().totalHeightForWidth(self.width())
+            if h > self.height():
+                self.resize(self.width(), h)
+        return r
+
     def _fit_stack(self, idx):
         """窗口按当前这一页的高度来（不然所有页都按最高的二维码页留空）。"""
         for i in range(self.stack.count()):
@@ -971,7 +1011,7 @@ class TgLoginDialog(QDialog):
 
     # ---- 页面
     def _qr_page(self):
-        w = _clear()
+        w = _LoginPage()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 4, 0, 0)
         v.setSpacing(8)
@@ -984,11 +1024,13 @@ class TgLoginDialog(QDialog):
         return w
 
     def _phone_page(self):
-        w = _clear()
+        w = _LoginPage()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 4, 0, 0)
         v.setSpacing(8)
         v.addWidget(_label('手机号（带国家代码；中国大陆的 11 位号码可以直接填）', 'rowDesc', wrap=True))
+        # 有人以为要填手机短信里的验证码：发验证码之前就说清楚
+        v.addWidget(_label('验证码一般不是短信：Telegram 会把它发到你已经登录的 Telegram App 里（一条来自官方账号「Telegram」的消息），去 App 里看', 'rowDesc', wrap=True))
         row = QHBoxLayout()
         row.setSpacing(6)
         self.phone = QLineEdit()
@@ -1022,7 +1064,7 @@ class TgLoginDialog(QDialog):
         return w
 
     def _password_page(self):
-        w = _clear()
+        w = _LoginPage()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 4, 0, 0)
         v.setSpacing(8)
@@ -1042,7 +1084,7 @@ class TgLoginDialog(QDialog):
         return w
 
     def _api_page(self):
-        w = _clear()
+        w = _LoginPage()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 4, 0, 0)
         v.setSpacing(8)
@@ -1291,22 +1333,23 @@ class TgLoginDialog(QDialog):
         super().done(r)
 
 
-# ---------------------------------------------------------------- 我加入的频道和群组
+# ---------------------------------------------------------------- 我的 Telegram 对话
 
 class TgPickerDialog(QDialog):
-    """列出这个账号加入的频道和群组（私有的也在里面），选一个打开。exec() 返回真时 self.urls 是选中的链接。"""
+    """列出收藏夹、这个账号加入的频道和群组（私有的也在里面）、用过的机器人，选几个打开。exec() 返回真时 self.urls 是选中的链接。"""
 
     def __init__(self, parent, engine):
         super().__init__(parent)
         self.engine = engine
         self.urls = []
         self.dialogs = []
-        self.setWindowTitle('我加入的频道和群组')
+        self.setWindowTitle('我的 Telegram 对话')
         v = QVBoxLayout(self)
         v.setContentsMargins(24, 20, 24, 18)
         v.setSpacing(10)
-        v.addWidget(_label('我加入的频道和群组', 'sectionTitle'))
-        v.addWidget(_label('私有频道没有公开链接：在这里直接选。勾选几个后点「打开」，每个频道一张卡片。', 'rowDesc', wrap=True))
+        v.addWidget(_label('我的 Telegram 对话', 'sectionTitle'))
+        v.addWidget(_label('频道、群组、用过的机器人和收藏夹（Saved Messages）都在这里，勾选后点「打开」。\n'
+                           '和朋友的私聊不在这里：想下载里面的文件，先在 Telegram 里转发到收藏夹。', 'rowDesc', wrap=True))
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜索名称或 @用户名')
         self.search.setClearButtonEnabled(True)
@@ -1351,7 +1394,7 @@ class TgPickerDialog(QDialog):
         self.dialogs = res or []
         self.tree.blockSignals(True)
         for d in self.dialogs:
-            meta = [('私有' if not d.get('username') else '') + PEER_KINDS.get(d.get('kind'), '频道')]
+            meta = [peer_label(d.get('kind'), d.get('username'))]
             if d.get('members'):
                 meta.append(f'{fmt_count(d["members"])} 人')
             if d.get('username'):
@@ -1361,11 +1404,12 @@ class TgPickerDialog(QDialog):
             row.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             row.setCheckState(0, Qt.Unchecked)
             pm = pixmap_from_data_uri(d['avatar']) if d.get('avatar') else QPixmap()
-            row.setIcon(0, QIcon(_rounded(pm, 32, 32, 16) if not pm.isNull() else _icon_tile('brand_telegram', 32, 32)))
+            row.setIcon(0, QIcon(_rounded(pm, 32, 32, 16) if not pm.isNull() else
+                                 _icon_tile('bookmark' if d.get('kind') == 'saved' else 'brand_telegram', 32, 32)))
             row.setForeground(1, c('text3'))
             self.tree.addTopLevelItem(row)
         self.tree.blockSignals(False)
-        self.status.setText(f'共 {len(self.dialogs)} 个' if self.dialogs else '这个账号还没有加入任何频道或群组')
+        self.status.setText(f'共 {len(self.dialogs)} 个')
         self.search.setFocus()
 
     def _filter(self, text):
@@ -1403,6 +1447,7 @@ class TgMixin:
         self.tg_status = {}
         self.pan.tg_scan_progress.connect(self._tg_on_scan_progress)
         self.pan.ready.connect(lambda _d: self._tg_on_ready())
+        self.pan.before_net = self.tg_apply_proxy
         self.pan.tasks_changed.connect(lambda *_: self._tg_refresh_marks())
 
     def _tg_on_ready(self):
@@ -1410,7 +1455,7 @@ class TgMixin:
         self.tg_refresh_status()
 
     def tg_apply_proxy(self, force=False):
-        """连接 Telegram 用的代理：设置里填的代理，没填就用 Windows 的系统代理（国内直连不了 Telegram）。"""
+        """连接 Telegram、Mega、PikPak 用的代理：设置里填的代理，没填就用 Windows 的系统代理（国内直连不了它们）。"""
         proxy = (self.settings.proxy or '').strip() or system_proxy()
         if force or proxy != getattr(self, '_tg_proxy', None):
             self._tg_proxy = proxy
@@ -1443,7 +1488,7 @@ class TgMixin:
             except RuntimeError as e:
                 log.warning('识别 Telegram 链接失败: %s', e)
         from . import core
-        return [{'url': u} for u in core.extract_urls(text) if is_tg_url(u)]
+        return [{'url': u} for u in core.extract_urls(text) if is_tg_url(u)] + ([{'url': SAVED_URL}] if SAVED_URL in text else [])
 
     def _tg_submit_links(self, links):
         n = 0
@@ -1545,7 +1590,7 @@ class TgMixin:
         self.pan.call('tgLogout', None, done)
 
     def tg_pick_channel(self):
-        """「我加入的频道和群组」：没登录先登录。"""
+        """「我的 Telegram 对话」：没登录先登录。"""
         if not self.pan.alive:
             self.notify(self.pan.error or '解析组件没有运行', 'error')
             return
@@ -1569,6 +1614,8 @@ class TgMixin:
 
     @staticmethod
     def _tg_link_fields(url):
+        if url == SAVED_URL:
+            return {'saved': True}
         m = re.match(r'https://t\.me/c/(\d+)', url)
         if m:
             return {'channel': int(m.group(1))}

@@ -2,18 +2,33 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 扫网盘分享二维码（只在点「扫二维码」时才申请；没有相机的设备也能装） -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- 判断是不是 Wi-Fi：只在不按流量计费的网络下自动更新解析内核 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 后台下载：前台服务 + 通知栏进度 + 锁屏时保持 CPU 运行 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 防止锁屏后被系统限速：申请「不受电池优化限制」 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 应用内更新：下好、核对过的新版安装包交给手机的安装程序（第一次用时手机会问用户允不允许） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 网盘下载：引擎直接把文件写进「下载/链接解析下载器/网盘」。Android 11 起写自己创建的文件不需要权限，
          只有 Android 10 需要这个权限（配合 requestLegacyExternalStorage） -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+
+    <!-- 用浏览器下载安装包时，看一下默认浏览器是不是 Edge（个别手机上用它下的装不上，见 openDownload） -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
 
     <application
         android:name="com.chaquo.python.android.PyApplication"
@@ -25,7 +40,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/AppTheme"
-        android:usesCleartextTraffic="false">
+        android:networkSecurityConfig="@xml/network_security_config">
 
         <activity
             android:name=".MainActivity"
@@ -42,12 +57,13 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
-            <!-- 点网页里的磁力链接、在文件管理里点种子文件：可以选本应用打开（BT 下载） -->
+            <!-- 点网页里的磁力链接（或包着它的迅雷链接）、在文件管理里点种子文件：可以选本应用打开（BT 下载） -->
             <intent-filter android:label="BT 下载">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="magnet" />
+                <data android:scheme="thunder" />
             </intent-filter>
             <intent-filter android:label="BT 下载">
                 <action android:name="android.intent.action.VIEW" />
@@ -57,6 +73,18 @@
                 <data android:mimeType="application/x-bittorrent" />
             </intent-filter>
         </activity>
+        <!-- 相册里「分享 → 识别二维码」：识别网盘分享海报、截图里的二维码（MainActivity.handleShare 认这个别名） -->
+        <activity-alias
+            android:name=".QrShare"
+            android:exported="true"
+            android:label="识别二维码"
+            android:targetActivity=".MainActivity">
+            <intent-filter android:label="识别二维码">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity-alias>
         <activity
             android:name=".BiliLoginActivity"
             android:exported="false"
@@ -72,9 +100,25 @@
             android:name=".CommentViewerActivity"
             android:exported="false" />
 
+        <!-- 应用内更新：把下好的安装包给手机的安装程序读（只有点了「安装」才临时给，只能读那一个文件夹） -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.update"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
+
+        <!-- 安卓 14 起用 specialUse：dataSync 在安卓 15 上一天只让在后台跑 6 小时（见 DownloadService） -->
         <service
             android:name=".DownloadService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="下载用户自己加的视频和文件，大的种子要下好几个小时" />
+        </service>
     </application>
 </manifest>

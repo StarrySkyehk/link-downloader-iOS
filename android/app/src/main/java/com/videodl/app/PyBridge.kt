@@ -5,6 +5,11 @@ import com.chaquo.python.Python
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** 解析要多等一会儿时（YouTube 拦了一下，自动再试），Python 叫一声：把这句话显示在卡片上。返回 false：卡片已经移除了，不用再试 */
+fun interface ParseNote {
+    fun show(text: String): Boolean
+}
+
 /** 调用 Python 端（android_bridge.py → 复用电脑版的解析核心）。 */
 object PyBridge {
     private val module by lazy { Python.getInstance().getModule("android_bridge") }
@@ -20,14 +25,21 @@ object PyBridge {
                 MediaCaps.attach(ctx)
                 module.callAttr("set_media_caps", MediaCaps)    // 这台手机能合并 / 播放哪些编码（YouTube 2K、4K）
                 module.callAttr("set_js_engine", JsEngine)      // YouTube 的 JS 验证交给系统 V8
+                module.callAttr("set_page_fetcher", PageFetcher(ctx.applicationContext))    // 抖音实况图
                 initialized = true
             }
         }
     }
 
+    /** 后台预先加载 yt-dlp（第一次解析就不用等了），返回用了几秒 */
+    fun preload(): Double = module.callAttr("preload").toDouble()
+
+    /** 要单独排队慢慢解析的链接（抖音：请求得太快会被要求人机验证） */
+    fun needsQueue(url: String): Boolean = module.callAttr("needs_queue", url).toBoolean()
+
     /** probe=false：从选集加入的视频，不用再查一遍所属合集。 */
-    fun parse(url: String, probe: Boolean = true): JSONObject =
-        JSONObject(module.callAttr("parse", url, probe).toString())
+    fun parse(url: String, probe: Boolean, note: ParseNote): JSONObject =
+        JSONObject(module.callAttr("parse", url, probe, note).toString())
 
     fun collectionEntries(key: String): JSONObject = JSONObject(module.callAttr("collection_entries", key).toString())
 
@@ -38,8 +50,25 @@ object PyBridge {
     /** 我的 B站 收藏夹（要登录）：{playlist} 或 {error} */
     fun biliFavorites(): JSONObject = JSONObject(module.callAttr("bili_favorites").toString())
 
-    fun download(key: String, index: Int, outDir: String, cb: DownloadCallback, wantSubs: Boolean): JSONObject =
-        JSONObject(module.callAttr("download", key, index, outDir, cb, wantSubs).toString())
+    /** 新手帮助（app/help_guide.py，和电脑版共用）：{qq, qq_text, tour, usage, faq}，每条是 [标题, 正文] */
+    fun helpJson(): JSONObject = JSONObject(module.callAttr("help_json").toString())
+
+    /** pick：图文帖只下这几张（「1,3,7」）；空 = 全部 */
+    fun download(key: String, index: Int, outDir: String, cb: DownloadCallback, wantSubs: Boolean, pick: String = ""): JSONObject =
+        JSONObject(module.callAttr("download", key, index, outDir, cb, wantSubs, pick).toString())
+
+    /** 只下载其中一段的准备（见 android_bridge.clip_prepare、Clip.kt） */
+    fun clipPrepare(key: String, index: Int, start: Double, end: Double, outDir: String, cb: DownloadCallback): JSONObject =
+        JSONObject(module.callAttr("clip_prepare", key, index, start, end, outDir, cb).toString())
+
+    /** 网上文件的 [start, end) 这一块 */
+    fun clipRead(id: Int, start: Long, end: Long): ByteArray =
+        module.callAttr("clip_read", id, start, end).toJava(ByteArray::class.java)
+
+    fun clipClose(id: Int) { module.callAttr("clip_close", id) }
+
+    /** clipRead 出的错：{error, whole}；没出错返回 null */
+    fun clipError(id: Int): JSONObject? = module.callAttr("clip_error", id).toString().ifEmpty { null }?.let { JSONObject(it) }
 
     /** 抓评论区并导出到 outRoot（见 android_bridge.comments_fetch） */
     fun commentsFetch(url: String, opts: String, outRoot: String, cb: CommentCallback, ytKey: String = ""): JSONObject =
@@ -48,9 +77,9 @@ object PyBridge {
     /** 下载封面原图到 outDir：{path, ext} 或 {error} */
     fun cover(key: String, outDir: String): JSONObject = JSONObject(module.callAttr("cover", key, outDir).toString())
 
-    /** 弹幕版：下载弹幕并排好位置：{xml, layout, count} 或 {error} */
-    fun danmakuPrepare(key: String, index: Int, outDir: String): JSONObject =
-        JSONObject(module.callAttr("danmaku_prepare", key, index, outDir).toString())
+    /** 弹幕版（start、end：只要其中一段的弹幕，时间从 0 开始；area：显示范围，画面高度的百分之几）：下载弹幕并排好位置：{xml, layout, count} 或 {error} */
+    fun danmakuPrepare(key: String, index: Int, outDir: String, start: Double, end: Double, area: Int): JSONObject =
+        JSONObject(module.callAttr("danmaku_prepare", key, index, outDir, start, end, area).toString())
 
     // ---------------------------------------------------------- 下载历史
     fun historyAdd(key: String, index: Int, uri: String, size: Long, suffix: String = "") {
@@ -61,6 +90,9 @@ object PyBridge {
     fun historyList(search: String = "", section: Long = -1): JSONArray =
         JSONArray(module.callAttr("history_list", search, section).toString())
     fun historyDelete(id: Long) { module.callAttr("history_delete", id) }
+    /** 详细信息：[[名称, 内容, 种类]]。media：从文件里读出来的；where：文件在哪（给人看的） */
+    fun historyDetails(id: Long, media: String, where: String): JSONArray =
+        JSONArray(module.callAttr("history_details", id, media, where).toString())
     fun historyClear() { module.callAttr("history_clear") }
 
     // ---------------------------------------------------------- 分区（和电脑版共用）
@@ -94,6 +126,10 @@ object PyBridge {
     /** App 里网页登录后保存这个网站的 Cookie（cookiesJson：{域名: {名字: 值}}）。返回 cookiesStatus 或 {error} */
     fun saveSiteCookies(site: String, cookiesJson: String): JSONObject =
         JSONObject(module.callAttr("site_cookies_save", site, cookiesJson).toString())
+    /** 每个保存过登录信息的网站，登录还有没有效（会联网问网站）：{文件名: {state, text}}。force：10 分钟内问过的也再问一次 */
+    fun loginsCheck(force: Boolean): JSONObject = JSONObject(module.callAttr("logins_check", force).toString())
+    /** 刚登录完 / 刚导入：登录成功没有（会联网）。{state: ok 有效 / bad 没登录上 / saved 没法确认, text, offline} */
+    fun loginTest(site: String): JSONObject = JSONObject(module.callAttr("login_test", site).toString())
 
     // ---------------------------------------------------------- B站登录
     /** 保存 App 内网页登录得到的 cookies，返回账号状态 JSON 字符串。 */
@@ -114,11 +150,19 @@ object PyBridge {
     fun coreLatest(channel: String): JSONObject = JSONObject(module.callAttr("core_latest", channel).toString())
     fun coreReset(): JSONObject = JSONObject(module.callAttr("core_reset").toString())
     fun appCheck(current: String): JSONObject = JSONObject(module.callAttr("app_check", current).toString())
+    /** 下载新版安装包到 dir 并核对：{path} 或 {error, cancelled, bad}。rel：appCheck 的原文；mirror=false：只从 GitHub 下 */
+    fun appDownload(rel: String, dir: String, cb: DownloadCallback, mirror: Boolean): JSONObject =
+        JSONObject(module.callAttr("app_download", rel, dir, cb, mirror).toString())
 
     fun setCodecPref(pref: String) { module.callAttr("set_codec_pref", pref) }
     fun setShowHdr(on: Boolean) { module.callAttr("set_show_hdr", on) }
     /** 直链多连接下载：每个文件同时用几条连接（1–32） */
     fun setConnections(n: Int) { module.callAttr("set_connections", n) }
+
+    /** 迅雷链接、只有特征码的磁力先还原成普通链接 */
+    fun unwrapLinks(text: String): String = module.callAttr("unwrap_links", text).toString()
+    /** 没找到能解析的链接时的说明（电驴、FTP），没有要说的返回空的 */
+    fun noLinkReason(text: String): String = module.callAttr("no_link_reason", text).toString()
 
     fun extractUrls(text: String): List<String> {
         val arr = JSONArray(module.callAttr("extract_urls", text).toString())
@@ -136,8 +180,15 @@ class ProgressCallback(private val onProgress: (Float) -> Unit) {
 @Suppress("FunctionName")
 class DownloadCallback(private val onProgress: (Long, Long, Long, String) -> Unit) {
     @Volatile var cancelled = false
+    /** 加在阶段说明前面（「先下整个视频 · 视频 1/2」） */
+    @Volatile var prefix = ""
 
-    fun on_progress(done: Long, total: Long, speed: Long, stage: String) = onProgress(done, total, speed, stage)
+    fun on_progress(done: Long, total: Long, speed: Long, stage: String) =
+        onProgress(done, total, speed, listOf(prefix, stage).filter { it.isNotEmpty() }.joinToString(" · "))
+
+    /** 只下载一段时：连不上、正在重试（「连接断开，正在重试（2/10）」），显示在哪由 Clip 定 */
+    @Volatile var onRetry: ((String) -> Unit)? = null
+    fun on_retry(text: String) { onRetry?.invoke(text) }
 
     fun is_cancelled(): Boolean = cancelled
 }

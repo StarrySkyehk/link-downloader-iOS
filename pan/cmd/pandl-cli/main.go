@@ -67,8 +67,8 @@ func main() {
 		}
 		for _, a := range c.Accounts() {
 			if a.LoggedIn && a.CanLogin {
-				v, err := c.RefreshAccount(context.Background(), a.Provider)
-				fmt.Printf("刷新 %s：%s 会员=%v「%s」 %v\n", a.ProviderName, v.Nickname, v.IsVIP, v.VIP, err)
+				v, err := c.RefreshAccount(context.Background(), a.Provider, true)
+				fmt.Printf("刷新 %s：%s 失效=%v 会员=%v「%s」 %v\n", a.ProviderName, v.Nickname, v.Expired, v.IsVIP, v.VIP, err)
 			}
 		}
 	case "detect":

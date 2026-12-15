@@ -2,10 +2,13 @@
 
 B站 UP 主主页、「我的收藏夹」这类有好几个列表的（col['sources']），顶部多一个下拉框切换列表：
 切换时在后台读取（loader(col, key) → entries），在不同列表里勾选的视频会累积起来一起加入解析。
+B站 合集里有分P的那几集（entries 带 'group'）：先放一行组名（第几集 + 标题），下面是这一集的各个分P；点组名整集勾选 / 取消。
 """
 import threading
+from collections import Counter
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
 )
@@ -22,6 +25,9 @@ def _dur(sec):
     return f'{h}:{m:02d}:{s:02d}' if h else f'{m:02d}:{s:02d}'
 
 
+GROUP = Qt.UserRole + 1         # 分P属于第几集（组名那一行也有）；组名那一行的 Qt.UserRole 是 None
+
+
 class EpisodeDialog(QDialog):
     _loaded = Signal(str, object, str)          # 来源 key, entries, 错误
 
@@ -31,7 +37,7 @@ class EpisodeDialog(QDialog):
         self.loader = loader
         self.auto_download = False
         self.selected = []
-        self.picked = {}                # url → entry：勾选过的（跨列表累积）
+        self.picked = {}                # url → (第几个列表, 在列表里第几个, entry)：勾选过的（跨列表累积）
         self.existing = set(existing_urls)
         self.entries = col['entries']
         self._loading = None
@@ -85,6 +91,7 @@ class EpisodeDialog(QDialog):
         self.list.setUniformItemSizes(True)
         self.list.itemChanged.connect(self._item_changed)
         self.list.itemDoubleClicked.connect(self._toggle)
+        self.list.itemClicked.connect(self._group_clicked)
         v.addWidget(self.list, 1)
 
         foot = QHBoxLayout()
@@ -119,20 +126,38 @@ class EpisodeDialog(QDialog):
             text += '　（正在读取…）'
         else:
             bad = sum(1 for e in self.entries if e.get('invalid'))
-            text += f'　（共 {len(self.entries)} 个视频' + (f'，{bad} 个已失效' if bad else '') + '）'
+            eps = col.get('episodes')
+            if eps and any(e.get('group') for e in self.entries):
+                text += f'　（{eps} 集，展开分P后共 {len(self.entries)} 个视频' + (f'，{bad} 个已失效' if bad else '') + '）'
+            else:
+                text += f'　（共 {len(self.entries)} 个视频' + (f'，{bad} 个已失效' if bad else '') + '）'
         self.head.setText(text)
 
     def _fill(self, entries, cur=-1):
         self.entries = entries
         self.list.blockSignals(True)
         self.list.clear()
-        width = len(str(len(entries)))
+        width = len(str(max([len(entries)] + [e.get('no') or 0 for e in entries])))
+        rows = {}
+        parts = Counter(e.get('no') for e in entries if e.get('group'))        # 第几集 → 几个分P
+        bold = QFont(self.list.font())
+        bold.setBold(True)
         for i, e in enumerate(entries):
+            group = e.get('group')
+            if group and (i == 0 or entries[i - 1].get('group') != group or entries[i - 1].get('no') != e.get('no')):
+                head = QListWidgetItem(f'{e.get("no") or 0:0{width}d}　{group}　（{parts[e.get("no")]} 个分P，点这里整集勾选）')
+                head.setFont(bold)
+                head.setFlags(Qt.ItemIsEnabled)
+                head.setData(Qt.UserRole, None)
+                head.setData(GROUP, e.get('no'))
+                self.list.addItem(head)
             mark = '　·　当前' if i == cur else ''
             bad = e.get('invalid')
-            text = f'{i + 1:0{width}d}　{e["title"]}' + (f'　·　{_dur(e.get("duration"))}' if e.get('duration') else '') \
+            num = '　　' if group else f'{e.get("no") or i + 1:0{width}d}　'
+            text = f'{num}{e["title"]}' + (f'　·　{_dur(e.get("duration"))}' if e.get('duration') else '') \
                 + ('　·　已失效' if bad else '') + mark
             item = QListWidgetItem(text)
+            item.setData(GROUP, e.get('no') if group else None)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if e['url'] in self.picked else Qt.Unchecked)
             item.setData(Qt.UserRole, i)
@@ -144,9 +169,10 @@ class EpisodeDialog(QDialog):
                 item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
                 item.setToolTip('这个视频已经失效（被删除或下架），没法下载')
             self.list.addItem(item)
+            rows[i] = self.list.count() - 1
         self.list.blockSignals(False)
-        if 0 <= cur < self.list.count():
-            self.list.scrollToItem(self.list.item(cur), QListWidget.PositionAtCenter)
+        if cur in rows:
+            self.list.scrollToItem(self.list.item(rows[cur]), QListWidget.PositionAtCenter)
         if self.after_btn is not None:
             self.after_btn.setEnabled(cur >= 0)
         self._filter(self.search.text())
@@ -193,16 +219,17 @@ class EpisodeDialog(QDialog):
     def _items(self, visible_only=True):
         for i in range(self.list.count()):
             it = self.list.item(i)
-            if not (it.flags() & Qt.ItemIsEnabled):
+            if it.data(Qt.UserRole) is None or not (it.flags() & Qt.ItemIsEnabled):       # 组名那一行、不能选的
                 continue
             if visible_only and it.isHidden():
                 continue
             yield it
 
     def _sync(self, it):
-        e = self.entries[it.data(Qt.UserRole)]
+        i = it.data(Qt.UserRole)
+        e = self.entries[i]
         if it.checkState() == Qt.Checked:
-            self.picked[e['url']] = e
+            self.picked[e['url']] = (0 if self.sources is None else self.sources.currentIndex(), i, e)
         else:
             self.picked.pop(e['url'], None)
 
@@ -229,17 +256,49 @@ class EpisodeDialog(QDialog):
         self._bulk(lambda it: Qt.Checked if it.data(Qt.UserRole) > cur else Qt.Unchecked, visible_only=False)
 
     def _toggle(self, it):
-        if it.flags() & Qt.ItemIsEnabled:
+        if it.data(Qt.UserRole) is not None and it.flags() & Qt.ItemIsEnabled:
             it.setCheckState(Qt.Unchecked if it.checkState() == Qt.Checked else Qt.Checked)
 
+    def _group_clicked(self, it):
+        """点组名：这一集（看得见的）分P全勾上；已经全勾了就全取消"""
+        if it.data(Qt.UserRole) is not None:
+            return
+        key = it.data(GROUP)
+        kids = [x for x in self._items() if x.data(GROUP) == key]
+        on = any(x.checkState() != Qt.Checked for x in kids)
+        self.list.blockSignals(True)
+        for x in kids:
+            x.setCheckState(Qt.Checked if on else Qt.Unchecked)
+            self._sync(x)
+        self.list.blockSignals(False)
+        self._update_count()
+
     def _filter(self, text):
+        """按标题搜。组名对上时整集都显示；组里有对上的分P时也显示组名"""
         text = text.strip().lower()
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            it.setHidden(bool(text) and text not in it.text().lower())
+        items = [self.list.item(i) for i in range(self.list.count())]
+        i = 0
+        while i < len(items):
+            it = items[i]
+            if it.data(Qt.UserRole) is None:            # 组名
+                j = i + 1
+                while j < len(items) and items[j].data(Qt.UserRole) is not None and items[j].data(GROUP) == it.data(GROUP):
+                    j += 1
+                head_hit = not text or text in it.text().lower()
+                shown = False
+                for k in range(i + 1, j):
+                    show = head_hit or text in items[k].text().lower()
+                    items[k].setHidden(not show)
+                    shown = shown or show
+                it.setHidden(not shown)
+                i = j
+            else:
+                it.setHidden(bool(text) and text not in it.text().lower())
+                i += 1
 
     def _checked(self):
-        return list(self.picked.values())
+        # 按列表里的顺序，不管勾的先后（解析、下载都照这个顺序来）
+        return [e for _, _, e in sorted(self.picked.values(), key=lambda p: p[:2])]
 
     def _update_count(self):
         sel = self._checked()

@@ -43,7 +43,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val TG_PEER_KINDS = mapOf("channel" to "频道", "group" to "群组", "chat" to "群组")
+private val TG_PEER_KINDS = mapOf("channel" to "频道", "group" to "群组", "chat" to "群组", "bot" to "机器人", "saved" to "Saved Messages")
+
+/** 对话的类型：「频道」「私有群组」「机器人」……没有用户名的频道、群组是私有的 */
+private fun peerLabel(kind: String, username: String): String {
+    val name = TG_PEER_KINDS[kind] ?: "频道"
+    return if (username.isNotEmpty() || kind in TgModel.PRIVATE_KINDS) name else "私有$name"
+}
 private val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA)
 private val shortDateFmt = SimpleDateFormat("MM-dd", Locale.CHINA)
 private val yearFmt = SimpleDateFormat("yyyy", Locale.CHINA)
@@ -82,7 +88,7 @@ private fun openUrl(ctx: Context, url: String) = runCatching {
     ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-/** 卡片左边的「封面」：浅灰圆角底 + 圆形的频道头像（没有时是 Telegram 的 logo）；打开时星芒在转 */
+/** 卡片左边的「封面」：浅灰圆角底 + 圆形的频道头像（没有时是 Telegram 的 logo，收藏夹是书签）；打开时星芒在转 */
 @Composable
 private fun TgTile(s: TgShare, w: Dp, h: Dp) {
     Box(Modifier.size(width = w, height = h).clip(RoundedCornerShape(10.dp)).background(P.subtle)
@@ -91,7 +97,7 @@ private fun TgTile(s: TgShare, w: Dp, h: Dp) {
         when {
             s.state == "opening" -> Spark(30.dp, busy = true)
             av != null -> Image(av, null, Modifier.size(h - 16.dp).clip(CircleShape), contentScale = ContentScale.Crop)
-            else -> LIcon(LineIcons.BrandTelegram, P.text3, h * 0.42f)
+            else -> LIcon(if (s.isSaved) LineIcons.Bookmark else LineIcons.BrandTelegram, P.text3, h * 0.42f)
         }
     }
 }
@@ -124,18 +130,13 @@ fun TgShareCard(s: TgShare, vm: MainViewModel) {
                 Spacer(Modifier.height(5.dp))
                 when (s.state) {
                     "opening" -> Text("正在打开…", color = P.text3, fontSize = 13.sp)
-                    "login" -> Text("要先登录 Telegram 才能读取频道（公开频道也要）", color = P.text3, fontSize = 13.sp, lineHeight = 18.sp)
-                    "error" -> Row {
-                        LIcon(LineIcons.Alert, P.err, 15.dp, Modifier.padding(top = 2.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(s.error, color = P.err, fontSize = 13.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                    }
+                    "login" -> Text("要先登录 Telegram 才能读取（公开频道也要）", color = P.text3, fontSize = 13.sp, lineHeight = 18.sp)
+                    "error" -> Unit
                     else -> Column {
                         PlatformTag("Telegram")
                         val r = s.res
                         val kind = r?.optString("kind").orEmpty()
-                        val bits = mutableListOf((if (r?.optString("username").isNullOrEmpty()) "私有" else "") +
-                            (TG_PEER_KINDS[kind] ?: "频道"))
+                        val bits = mutableListOf(peerLabel(kind, r?.optString("username").orEmpty()))
                         val members = r?.optInt("members") ?: 0
                         if (members > 0) bits.add("${TgModel.fmtCount(members)} " + if (kind == "channel") "订阅者" else "成员")
                         r?.optString("username")?.takeIf { it.isNotEmpty() }?.let { bits.add("@$it") }
@@ -146,6 +147,7 @@ fun TgShareCard(s: TgShare, vm: MainViewModel) {
                 }
             }
         }
+        if (s.state == "error") ErrorNote(s.error)
         when (s.state) {
             "opening" -> Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
                 TextButton(onClick = { tg.remove(s) }) { Text("移除", color = P.text3) }
@@ -178,9 +180,15 @@ private fun TgShareBody(s: TgShare, vm: MainViewModel) {
     r?.optString("postError")?.takeIf { it.isNotEmpty() }?.let {
         Text("链接里的那条消息：$it", fontSize = 13.sp, color = P.err, modifier = Modifier.padding(top = 8.dp))
     }
+    // 机器人还没把文件发来、收藏夹是空的：告诉用户先去 Telegram 里做什么
+    r?.optString("note")?.takeIf { it.isNotEmpty() }?.let {
+        Text(it, fontSize = 13.sp, lineHeight = 19.sp, color = P.text2, modifier = Modifier.padding(top = 10.dp, bottom = 8.dp))
+        OutlineButton("重新打开", icon = LineIcons.Refresh) { tg.open(s) }
+    }
     val tabs = (if (s.list("post").isNotEmpty()) listOf("post") else emptyList()) + counts
     if (tabs.isEmpty()) {
-        Text("这里没有视频、音频或文件", fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(top = 10.dp))
+        if (r?.optString("note").isNullOrEmpty())
+            Text("这里没有视频、音频或文件", fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(top = 10.dp))
     } else {
         Row(Modifier.fillMaxWidth().padding(top = 10.dp).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -307,11 +315,13 @@ private fun TgItemRow(s: TgShare, it: TgItem, vm: MainViewModel) {
                 leadingIcon = { LIcon(LineIcons.Check, P.text2, 19.dp) }, onClick = { menu = false; vm.tg.only(s, it) })
             if (it.caption.isNotEmpty()) DropdownMenuItem(text = { Text(if (it.open) "收起说明文字" else "展开说明文字", color = P.text, fontSize = 15.sp) },
                 leadingIcon = { LIcon(LineIcons.FileText, P.text2, 19.dp) }, onClick = { menu = false; it.open = !it.open })
-            DropdownMenuItem(text = { Text("复制消息链接", color = P.text, fontSize = 15.sp) },
-                leadingIcon = { LIcon(LineIcons.Copy, P.text2, 19.dp) },
-                onClick = { menu = false; copyText(ctx, url); vm.toast("已复制") })
-            DropdownMenuItem(text = { Text("在 Telegram 里打开", color = P.text, fontSize = 15.sp) },
-                leadingIcon = { LIcon(LineIcons.External, P.text2, 19.dp) }, onClick = { menu = false; openUrl(ctx, url) })
+            if (url.isNotEmpty()) {
+                DropdownMenuItem(text = { Text("复制消息链接", color = P.text, fontSize = 15.sp) },
+                    leadingIcon = { LIcon(LineIcons.Copy, P.text2, 19.dp) },
+                    onClick = { menu = false; copyText(ctx, url); vm.toast("已复制") })
+                DropdownMenuItem(text = { Text("在 Telegram 里打开", color = P.text, fontSize = 15.sp) },
+                    leadingIcon = { LIcon(LineIcons.External, P.text2, 19.dp) }, onClick = { menu = false; openUrl(ctx, url) })
+            }
         }
     }
 }
@@ -380,6 +390,9 @@ fun TgLoginDialog(l: TgLogin, vm: MainViewModel) {
                     }
                     else -> {
                         Text("手机号（带国家代码；中国大陆的 11 位号码可以直接填）", fontSize = 13.sp, color = P.text3)
+                        // 有人以为要填手机短信里的验证码：发验证码之前就说清楚
+                        if (l.stage != "code") Text("验证码一般不是短信：Telegram 会把它发到你已经登录的 Telegram App 里（一条来自官方账号「Telegram」的消息），去 App 里看", fontSize = 13.sp, color = P.text3, lineHeight = 19.sp,
+                            modifier = Modifier.padding(top = 4.dp))
                         Spacer(Modifier.height(6.dp))
                         OutlinedTextField(phone, { phone = it.take(24) }, singleLine = true, shape = RoundedCornerShape(12.dp),
                             placeholder = { Text("+86 138 0000 0000") }, enabled = l.stage != "code",
@@ -433,14 +446,16 @@ fun TgLoginDialog(l: TgLogin, vm: MainViewModel) {
         dismissButton = { TextButton(onClick = { tg.cancelLogin() }) { Text("取消", color = P.text2) } })
 }
 
-// ================================================================ 我加入的频道和群组
+// ================================================================ 我的 Telegram 对话
 
 @Composable
 fun TgPickerDialog(p: TgPicker, vm: MainViewModel) {
     Dialog(onDismissRequest = { vm.tg.picker = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = P.bg) {
             Column(Modifier.fillMaxSize().systemBarsPadding()) {
-                TopBar("我加入的频道和群组", { vm.tg.picker = null })
+                TopBar("我的 Telegram 对话", { vm.tg.picker = null })
+                Text("频道、群组、用过的机器人和收藏夹（Saved Messages）。和朋友的私聊不在这里：想下载里面的文件，先在 Telegram 里转发到收藏夹。",
+                    fontSize = 13.sp, lineHeight = 19.sp, color = P.text3, modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp))
                 OutlinedTextField(p.search, { p.search = it }, singleLine = true, shape = RoundedCornerShape(12.dp),
                     placeholder = { Text("搜索名称或 @用户名") }, leadingIcon = { LIcon(LineIcons.Search, P.text3, 18.dp) },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp))
@@ -454,13 +469,11 @@ fun TgPickerDialog(p: TgPicker, vm: MainViewModel) {
                             Spacer(Modifier.height(10.dp))
                             Text("正在读取…", color = P.text3, fontSize = 14.sp)
                         }
-                        list.isEmpty() -> Text("这个账号还没有加入任何频道或群组", color = P.text3, fontSize = 14.sp,
-                            modifier = Modifier.padding(20.dp))
                         else -> LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
                             val shown = if (q.isEmpty()) list else list.filter {
                                 q in (it.optString("title") + " " + it.optString("username")).lowercase()
                             }
-                            items(shown, key = { it.optString("url") }) { d ->
+                            items(shown, key = { "${it.optString("kind")}${it.optLong("id")}" }) { d ->
                                 val url = d.optString("url")
                                 val on = url in p.checked
                                 val avatar = remember(url) { dataUriBitmap(d.optString("avatar")) }
@@ -469,13 +482,13 @@ fun TgPickerDialog(p: TgPicker, vm: MainViewModel) {
                                     Checkbox(on, { v -> if (v) p.checked.add(url) else p.checked.remove(url) }, colors = tgChecks())
                                     Box(Modifier.size(40.dp).clip(CircleShape).background(P.subtle), contentAlignment = Alignment.Center) {
                                         if (avatar != null) Image(avatar, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                                        else LIcon(LineIcons.BrandTelegram, P.text3, 22.dp)
+                                        else LIcon(if (url == TgModel.SAVED_URL) LineIcons.Bookmark else LineIcons.BrandTelegram, P.text3, 22.dp)
                                     }
                                     Spacer(Modifier.width(12.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(d.optString("title"), fontSize = 15.sp, color = P.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         val user = d.optString("username")
-                                        val bits = listOfNotNull((if (user.isEmpty()) "私有" else "") + (TG_PEER_KINDS[d.optString("kind")] ?: "频道"),
+                                        val bits = listOfNotNull(peerLabel(d.optString("kind"), user),
                                             d.optInt("members").takeIf { it > 0 }?.let { "${TgModel.fmtCount(it)} 人" },
                                             if (user.isNotEmpty()) "@$user" else null)
                                         Text(bits.joinToString(" · "), fontSize = 12.sp, color = P.text3, maxLines = 1,
@@ -511,12 +524,12 @@ fun TgAccountRows(vm: MainViewModel) {
         !PanEngine.alive -> PanEngine.error.ifEmpty { "解析组件正在启动…" }
         logged -> "已登录：" + listOf(user!!.optString("name"), user.optString("username").let { if (it.isNotEmpty()) "@$it" else "" },
             user.optString("phone"), if (user.optBoolean("premium")) "Premium 会员" else "").filter { it.isNotEmpty() }.joinToString(" · ")
-        else -> "解析频道、群组里的视频和音频要先登录（公开频道也要）"
+        else -> "下载频道、群组、机器人发的视频和文件要先登录（公开频道也要）"
     }, subtitleColor = if (logged) P.ok else null, divider = logged,
         onClick = { if (logged) confirm = true else tg.startLogin() }) {
         Text(if (logged) "退出" else "登录", color = if (logged) P.text3 else P.accent, fontSize = 14.sp)
     }
-    if (logged) SettingsRow(LineIcons.List, "我加入的频道和群组", "私有频道没有公开链接：在这里直接选", divider = false,
+    if (logged) SettingsRow(LineIcons.List, "我的 Telegram 对话", "频道、群组、机器人和收藏夹：在这里直接选", divider = false,
         subtitleIsTip = true, onClick = { tg.openPicker() }) {
         LIcon(LineIcons.ChevronRight, P.text3, 18.dp)
     }

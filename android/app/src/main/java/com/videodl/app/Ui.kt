@@ -16,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -150,6 +151,9 @@ fun Tag(text: String, bg: Color, fg: Color, onClick: (() -> Unit)? = null) {
             .padding(horizontal = 7.dp, vertical = 2.dp))
 }
 
+// 一行里放不下时（系统字体调大了）按钮上的字自动缩小一点，不会被切掉
+internal val ButtonText = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = 14.sp, stepSize = 0.5.sp)
+
 /** 主按钮：黑底白字胶囊（深色模式反过来），像 Claude 的「新建会话」 */
 @Composable
 fun PrimaryButton(text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, enabled: Boolean = true,
@@ -159,8 +163,8 @@ fun PrimaryButton(text: String, modifier: Modifier = Modifier, icon: ImageVector
         .padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center) {
         if (icon != null) { LIcon(icon, P.onPrimary, 17.dp); Spacer(Modifier.width(6.dp)) }
-        Text(text, color = if (color != null) Color.White else P.onPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
-            maxLines = 1)
+        Text(text, color = if (color != null) Color.White else P.onPrimary, fontWeight = FontWeight.SemiBold,
+            autoSize = ButtonText, maxLines = 1)
     }
 }
 
@@ -171,7 +175,7 @@ fun OutlineButton(text: String, modifier: Modifier = Modifier, icon: ImageVector
     Row(modifier.clip(CircleShape).border(1.dp, P.borderStrong, CircleShape).clickable(onClick = onClick)
         .padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) { LIcon(icon, color, 16.dp); Spacer(Modifier.width(5.dp)) }
-        Text(text, color = color, fontSize = 14.sp, maxLines = 1)
+        Text(text, color = color, autoSize = ButtonText, maxLines = 1)
     }
 }
 
@@ -310,7 +314,7 @@ fun SettingsRow(icon: ImageVector?, title: String, subtitle: String? = null, sub
 
 /** 底部深色胶囊提示（代替系统 Toast） */
 @Composable
-fun ToastHost(message: String, seq: Int, bottom: Dp) {
+fun ToastHost(message: String, seq: Int, bottom: Dp, onDone: (Int) -> Unit) {
     var shown by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
     LaunchedEffect(seq) {
@@ -319,6 +323,7 @@ fun ToastHost(message: String, seq: Int, bottom: Dp) {
         visible = true
         kotlinx.coroutines.delay(2400L + minOf(2400L, shown.length * 40L))
         visible = false
+        onDone(seq)
     }
     Box(Modifier.fillMaxSize().padding(bottom = bottom, start = 24.dp, end = 24.dp), contentAlignment = Alignment.BottomCenter) {
         AnimatedVisibility(visible, enter = fadeIn() + slideInVertically { it / 3 }, exit = fadeOut() + slideOutVertically { it / 3 }) {

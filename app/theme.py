@@ -91,7 +91,7 @@ PLATFORM_COLORS = {
     'X': '#6b7280', 'TikTok': '#fe2c55', '微博': '#e6162d', '小红书': '#ff2442', 'Instagram': '#c13584',
     'Vimeo': '#1ab7ea', 'Facebook': '#1877f2', 'Twitch': '#9146ff', '西瓜视频': '#ff3b30',
     '百度网盘': '#06a7ff', '夸克网盘': '#4f6bf6', '123云盘': '#5a7cfa', 'Mega': '#d9272e', 'Telegram': '#2aabee',
-    'BT 种子': '#3fa34d',
+    'BT 种子': '#3fa34d', 'PikPak': '#478dff', '视频号': '#fa9d3b',
 }
 
 # 任务状态 → 颜色令牌
@@ -226,11 +226,20 @@ def apply(app, new_mode=None, oled=None):
     m = _state['mode']
     dark = _system_dark() if m == 'system' else m == 'dark'
     _state['dark'] = dark
+    colors = (OLED if _state['oled'] else DARK) if dark else LIGHT
+    if P == colors and app.styleSheet():
+        return      # 颜色没变（浅色时开关「纯黑」、系统是浅色时从「跟随系统」换成「浅色」）：不用把整个界面重画一遍
     P.clear()
-    P.update((OLED if _state['oled'] else DARK) if dark else LIGHT)
+    P.update(colors)
     load_fonts()
     app.setPalette(_palette())
-    app.setStyleSheet(stylesheet())
+    qss = stylesheet()
+    if app.styleSheet():
+        # 已经有样式表时直接换新的，Qt 会把每个控件按它嵌套的层数重复套好几遍样式（界面上卡片多时切换要 1～2 秒）；
+        # 先清空再设置走的是「换整个样式」的路子，每个控件只套一遍（和程序启动时第一次设样式表一样），快 6～7 倍：
+        # 12-11 实测 40 张解析卡片 + 打开设置面板，2.1 秒 → 0.35 秒，画出来逐像素一样。两步之间不处理事件，不会闪
+        app.setStyleSheet('')
+    app.setStyleSheet(qss)
     signals.changed.emit()
 
 
@@ -300,7 +309,7 @@ def _stylesheet():
     ic = _make_icons()
     # 任务状态文字的颜色：换状态时只改控件的名字（st_ok、st_err…），不用每次刷新进度都重设样式表
     status_rules = ''.join(f'QLabel#st_{r} {{ font-size: 12px; color: {p[r]}; }}\n'
-                           for r in ('brand', 'info', 'ok', 'err', 'text2', 'text3', 'text4'))
+                           for r in ('brand', 'info', 'ok', 'err', 'warn', 'text2', 'text3', 'text4'))
     return f"""
 QWidget {{ font-size: 13px; color: {p['text']}; }}
 QMainWindow, QDialog {{ background: {p['bg']}; }}
@@ -329,6 +338,8 @@ QLabel#rowLabel {{ font-size: 14px; color: {p['text']}; }}
 QLabel#rowDesc, QLabel#meta, QLabel#hint {{ font-size: 12px; color: {p['text3']}; }}
 QLabel#metaStrong {{ font-size: 12px; color: {p['text2']}; }}
 QLabel#metaError {{ font-size: 12px; color: {p['err']}; }}
+QLabel#whyHead {{ font-size: 14px; font-weight: 600; color: {p['err']}; }}
+QLabel#whyBody {{ font-size: 13px; color: {p['text2']}; }}
 QLabel#metaOk {{ font-size: 12px; color: {p['ok']}; }}
 QLabel#metaBusy {{ font-size: 12px; color: {p['brand']}; }}
 {status_rules}QLabel#sideSection {{ font-size: 12px; color: {p['text3']}; padding-left: 10px; }}
@@ -385,7 +396,7 @@ QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
 
 QComboBox {{
     background: {p['field']}; color: {p['text']}; border: 1px solid {p['border_strong']}; border-radius: 8px;
-    padding: 5px 30px 5px 10px; min-height: 20px;
+    padding: 5px 4px 5px 10px; min-height: 20px;
 }}
 QComboBox:hover {{ border-color: {p['border_focus']}; }}
 QComboBox:on {{ border-color: {p['border_focus']}; }}

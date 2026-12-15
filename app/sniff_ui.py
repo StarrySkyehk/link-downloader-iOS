@@ -11,7 +11,7 @@ import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
-from . import browser, core, page_sniff, ui
+from . import browser, core, explain, page_sniff, ui
 from .ui import Card, HLine, Spark, sync_layout
 from .widgets import ElidedLabel
 
@@ -111,6 +111,7 @@ class SniffCard(Card):
         self.cookies = {}               # 资源 key -> 下载时要带的 Cookie（后台浏览器里拿到的）
         self.state = 'starting'
         self.error = ''
+        self.why = None                 # 一个都没找到：为什么、怎么办（explain.Why）
         self.cancelled = False
         self.show_small = False
         v = QVBoxLayout(self)
@@ -125,8 +126,10 @@ class SniffCard(Card):
         top.addWidget(self.title, 1)
         self.stop_btn = _btn('停止', lambda: win.sniff_stop(self))
         self.again_btn = _btn('重新查找', lambda: win.sniff_start(self.url, replace=self))
+        self.login_btn = _btn('', lambda: win.login_for_url(self.url, lambda: win.sniff_start(self.url, replace=self)),
+                              tip='打开浏览器窗口登录这个网站，登录好以后自动重新查找')
         self.remove_btn = _btn('移除', lambda: win.sniff_remove(self), 'ghost')
-        for b in (self.stop_btn, self.again_btn, self.remove_btn):
+        for b in (self.remove_btn, self.stop_btn, self.again_btn, self.login_btn):
             top.addWidget(b)
         v.addLayout(top)
         self.sub = ElidedLabel(url, 'meta')
@@ -143,8 +146,9 @@ class SniffCard(Card):
         self.small_btn = _btn('', self._toggle_small, 'link')
         v.addWidget(self.small_btn, 0, Qt.AlignLeft)
         self.note = QLabel('')
-        self.note.setObjectName('metaError')
+        self.note.setObjectName('whyBody')
         self.note.setWordWrap(True)
+        self.note.setTextInteractionFlags(Qt.TextSelectableByMouse)
         v.addWidget(self.note)
         ui.tip_signals.changed.connect(self._tips_changed)
         self.refresh()
@@ -178,14 +182,19 @@ class SniffCard(Card):
             head = f'正在读取网页 · {name}'
         elif state == 'running':
             head = f'正在查找（已找到 {n} 个）· {name}' if n else f'正在查找 · {name}'
+        elif self.why is not None:
+            head = self.why.head
         elif state == 'failed':
             head = f'没有找到视频 · {name}'
         else:
             head = f'找到 {n} 个视频 · {name}' if n else f'没有找到视频 · {name}'
-        self.title.set_full_text(head)
+        self.title.set_full_text(head, f'{head}\n{self.url}')
         self.stop_btn.setVisible(state in ('starting', 'running'))
-        self.again_btn.setVisible(state in ('stopped', 'failed'))
+        self.again_btn.setVisible(state in ('stopped', 'failed') and not (self.why and self.why.dead))
         self.remove_btn.setVisible(state in ('stopped', 'failed'))
+        act = self.why.act if self.why and state in ('stopped', 'failed') else ''
+        self.login_btn.setVisible(act in (explain.MAYBE, explain.AGAIN, explain.LOGIN))
+        self.login_btn.setText('重新登录' if act == explain.AGAIN else '登录这个网站')
         tips = {'starting': '正在读取网页源码，找里面写着的视频地址…',
                 'running': '网页源码里没有直接写视频地址：正在后台打开这个网页并自动播放，找播放器请求的视频地址'
                            '（不会弹出窗口，最多半分钟）…'}
@@ -199,13 +208,14 @@ class SniffCard(Card):
         self.small_btn.setText((f'收起 {len(small)} 个小文件' if self.show_small else
                                 f'还有 {len(small)} 个小文件（多半是广告、预览），点这里展开'))
         note = ''
-        if state == 'failed':
-            note = self.error or '没有找到视频'
+        if state == 'failed' and self.error:
+            note = self.error
+        elif self.why is not None:
+            note = self.why.body
         elif sn and (sn.drm or any(r.protected for r in res)):
-            note = '这个页面的视频受版权保护（DRM），无法下载。'
-        elif state == 'stopped' and not res:
-            note = ('网页里没有找到视频地址。可能要登录才能看（设置 → 网络与登录），或者视频在别的页面里：'
-                    '把播放页的网址发过来再试试。' if not self.cancelled else '已停止。')
+            note = '这个页面的视频加了密（DRM 版权保护），下不了。'
+        elif state in ('stopped', 'failed') and not res:
+            note = '已停止。' if self.cancelled else '没有找到视频。'
         self.note.setText(note)
         self.note.setVisible(bool(note))
 
@@ -261,6 +271,11 @@ class SniffMixin:
         emit = self.bridge.ui_call.emit
         log = self.bridge.log.emit
 
+        def nothing(drm=False, title=''):
+            """一个都没找到：看看是不是没登录、链接不对、弹了人机验证，卡片上说清楚"""
+            if not card.cancelled:
+                card.why = explain.nothing_found(url, self.settings, core.login_saved, log, drm=drm, title=title)
+
         def work():
             try:
                 title, found = page_sniff.sniff_static(url, cookies=self._sniff_cookies(url), log=log)
@@ -273,7 +288,9 @@ class SniffMixin:
                 emit(lambda: card.set_state('stopped'))
                 return
             if not browser.available():
-                emit(lambda: card.set_state('failed', err or '网页源码里没有找到视频地址；电脑上没有 Edge 或 Chrome，'
+                if not err:
+                    nothing(title=title)
+                emit(lambda: card.set_state('failed', err or '网页源码里没有找到视频地址；电脑上没有 Edge、Chrome 或 Brave，'
                                                              '没法在后台打开网页查找。'))
                 return
             emit(lambda: card.set_state('running'))
@@ -282,6 +299,8 @@ class SniffMixin:
                                                        stopped=lambda: card.cancelled, log=log,
                                                        _attach=lambda s: setattr(card, 'sn', s))
                 card.cookies = cookies
+                if not [r for r in sn.resources if not r.protected]:
+                    nothing(drm=bool(sn.drm or sn.resources), title=sn.title)
                 emit(lambda: card.set_state('stopped'))
             except Exception as e:  # noqa: BLE001
                 msg = str(e) or type(e).__name__

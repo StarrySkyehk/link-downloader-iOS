@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -18,7 +19,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -32,8 +35,13 @@ import org.json.JSONObject
 /**
  * 可以在 App 里直接登录的网站。[key] 主域名（也是保存登录信息的文件名）；[domains] 这些域名的 Cookie 都属于它；
  * [names] 出现了就说明已经登录的 Cookie（空 = 认不出来，由用户点「完成」）。
+ * [use] 拿来做什么用的（网站本身不是要下载的那个）。
  */
-data class LoginSite(val key: String, val name: String, val url: String, val domains: List<String>, val names: List<String> = emptyList())
+data class LoginSite(val key: String, val name: String, val url: String, val domains: List<String>, val names: List<String> = emptyList(),
+                     val use: String = "")
+
+/** 微信视频号要借腾讯元宝的网页来解析（Python 端 extractors.WeixinChannelsIE） */
+val YUANBAO = LoginSite("tencent.com", "腾讯元宝", "https://yuanbao.tencent.com/", listOf("tencent.com"), listOf("hy_token"), "解析视频号用")
 
 /** 常用网站。YouTube 不在这里：谷歌不允许在 App 内嵌的网页里登录，还是用「导入 cookies.txt」。 */
 val LOGIN_SITES = listOf(
@@ -41,7 +49,18 @@ val LOGIN_SITES = listOf(
     LoginSite("x.com", "X", "https://x.com/i/flow/login", listOf("x.com", "twitter.com"), listOf("auth_token")),
     LoginSite("instagram.com", "Instagram", "https://www.instagram.com/accounts/login/", listOf("instagram.com"), listOf("sessionid")),
     LoginSite("vimeo.com", "Vimeo", "https://vimeo.com/log_in", listOf("vimeo.com"), listOf("vimeo")),
+    YUANBAO,
 )
+
+private val CHANNELS_LINK = Regex("https?://(?:weixin\\.qq\\.com/sph/|channels\\.weixin\\.qq\\.com/).*", RegexOption.IGNORE_CASE)
+
+/** 短链接的域名不是网站本身：登录它没有用 */
+private val SHORT_LINKS = setOf("xhslink.com", "xhslink.cn", "t.co", "t.cn", "b23.tv", "redd.it", "fb.watch", "youtu.be")
+
+/** 解析失败、说要登录时，卡片上的「去登录」登录哪个网站。谷歌不让在 App 里登录，B站 有自己的扫码登录：这两个返回 null */
+fun loginSiteOfLink(url: String, key: String = ""): LoginSite? = LOGIN_SITES.firstOrNull { it.key == key }
+    ?: if (CHANNELS_LINK.matches(url)) YUANBAO
+    else loginSiteFor(url)?.takeIf { it.key !in SHORT_LINKS && it.key !in setOf("youtube.com", "bilibili.com") }
 
 /**
  * 登录页用的 WebViewClient：网页链接都在本页打开；「打开 App」一类的 intent:// / snssdk:// 等链接 WebView 打不开
@@ -79,20 +98,28 @@ fun loginSiteFor(text: String): LoginSite? {
  * 网站登录：在 App 里打开网站的登录页（系统 WebView），登录后用 CookieManager 把这个网站的 Cookie 取出来，
  * 交给 Python 端加密保存（和导入的 cookies.txt 同一个位置，解析时自动带上）。
  * 检测到关键登录 Cookie 时自动保存并关闭；检测不到的网站，登录好以后点右上角「完成」。
+ *
+ * 「使用 Google 继续」这类第三方登录用 window.open 开一个小窗口，验证完通过 window.opener 把结果传回登录页、再自己关掉。
+ * WebView 默认不支持小窗口：它会直接顶掉登录页，验证完没有「原来的页面」可传，就停在白屏（1-15）。
+ * 所以打开多窗口，小窗口（[popups]）是另一个 WebView，盖在登录页上面。
  */
 class SiteLoginActivity : ComponentActivity() {
     companion object {
-        const val RESULT_NAME = "name"
+        const val RESULT_SAID = "said"           // 登录成功没有（给用户看的话）
 
-        fun intent(ctx: Context, site: LoginSite): Intent = Intent(ctx, SiteLoginActivity::class.java)
+        /** again：以前登录过、现在不能用了（过期）。先把网页组件里旧的 Cookie 清掉，不然一打开就会被当成已经登录好了 */
+        fun intent(ctx: Context, site: LoginSite, again: Boolean = false): Intent = Intent(ctx, SiteLoginActivity::class.java)
             .putExtra("key", site.key).putExtra("name", site.name).putExtra("url", site.url)
-            .putExtra("domains", site.domains.toTypedArray()).putExtra("names", site.names.toTypedArray())
+            .putExtra("domains", site.domains.toTypedArray()).putExtra("names", site.names.toTypedArray()).putExtra("again", again)
     }
 
     private lateinit var site: LoginSite
     private var saving = false
     private var web: WebView? = null
     private var canGoBack by mutableStateOf(false)
+
+    private class Popup(val web: WebView) { var host by mutableStateOf("") }
+    private val popups = mutableStateListOf<Popup>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -101,6 +128,7 @@ class SiteLoginActivity : ComponentActivity() {
             intent.getStringArrayExtra("names")?.toList() ?: emptyList())
         if (site.key.isEmpty() || site.url.isEmpty()) { finish(); return }
         CookieManager.getInstance().setAcceptCookie(true)
+        if (intent.getBooleanExtra("again", false) && savedInstanceState == null) forget()
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         val mode = prefs.getString("theme", "system") ?: "system"
         setContent {
@@ -112,17 +140,24 @@ class SiteLoginActivity : ComponentActivity() {
             }
             VdTheme(mode, prefs.getBoolean("dark_oled", false)) {
                 var status by remember { mutableStateOf(
-                    (if (site.names.isEmpty()) "在下面登录，登录好以后点右上角的「完成」" else "在下面登录，登录好以后会自动保存；没有反应就点右上角的「完成」") +
-                        "。请用这个网站自己的账号密码登录：谷歌不允许在 App 里登录谷歌账号（「使用 Google 继续」会被拒绝），" +
-                        "要用谷歌账号的话请在电脑版上登录") }
+                    if (site.key == YUANBAO.key) "微信不在网页上放视频号的视频，要借腾讯元宝的网页来解析。用手机号或 QQ 登录一次，登录好会自动保存"
+                    else (if (site.names.isEmpty()) "登录好，或者做完网站弹出来的验证、看得到视频了，就点右上角的「完成」" else "登录好以后会自动保存；没有反应就点右上角的「完成」") +
+                        "。用谷歌账号登录会弹出小窗口，停住不动的话关掉它，改用邮箱或手机号登录") }
                 Column(Modifier.fillMaxSize().background(P.bg).systemBarsPadding()) {
                     TopBar("登录 ${site.name}", { finish() }) {
                         TextButton(onClick = { save(manual = true) { status = it } }) { Text("完成", color = P.accent, fontSize = 15.sp) }
                     }
                     Text(status, fontSize = 12.sp, color = P.text3, modifier = Modifier.padding(16.dp, 4.dp, 16.dp, 8.dp))
-                    WebPage()
-                    // 返回键先在网页里后退（比如点了网页上的「打开 App」跳到了别的页面），退到头才关闭登录页
-                    BackHandler(enabled = canGoBack) { web?.goBack() }
+                    Box(Modifier.fillMaxSize()) {
+                        WebPage()
+                        popups.forEach { p -> key(p) { PopupPage(p) } }
+                    }
+                    // 返回键先在网页里后退（比如点了网页上的「打开 App」跳到了别的页面），退到头才关闭登录页；
+                    // 开着小窗口时先退小窗口
+                    BackHandler(enabled = canGoBack || popups.isNotEmpty()) {
+                        val p = popups.lastOrNull()
+                        if (p == null) web?.goBack() else if (p.web.canGoBack()) p.web.goBack() else popups.remove(p)
+                    }
                 }
                 // 登录成功后页面不一定跳转：每秒看一次有没有出现登录 Cookie
                 LaunchedEffect(Unit) {
@@ -140,21 +175,57 @@ class SiteLoginActivity : ComponentActivity() {
         }
     }
 
+    /** 登录页和小窗口共用的设置 */
     @SuppressLint("SetJavaScriptEnabled")
+    private fun setup(w: WebView): WebView = w.apply {
+        fillParent()
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        @Suppress("DEPRECATION")
+        settings.databaseEnabled = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(true)
+        settings.mediaPlaybackRequiresUserGesture = false
+        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message): Boolean {
+                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                if (popups.size >= 3) return false
+                val p = Popup(WebView(this@SiteLoginActivity))
+                setup(p.web).webViewClient = object : InAppClient() {
+                    override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                        p.host = url?.let { android.net.Uri.parse(it).host } ?: ""
+                    }
+                }
+                popups.add(p)
+                transport.webView = p.web
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onCloseWindow(window: WebView) { popups.removeAll { it.web === window } }      // 网页自己关掉小窗口
+        }
+    }
+
+    /** 网页开的小窗口：盖住整个登录页；上面一行写明是哪个网站（要在里面输密码），可以手动关掉 */
+    @Composable
+    private fun PopupPage(p: Popup) {
+        Column(Modifier.fillMaxSize().background(P.bg)) {
+            Row(Modifier.fillMaxWidth().padding(16.dp, 0.dp, 4.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(p.host.ifEmpty { "正在打开…" }, fontSize = 13.sp, color = P.text2, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f))
+                TextButton(onClick = { popups.remove(p) }) { Text("关闭小窗口", color = P.accent, fontSize = 14.sp) }
+            }
+            AndroidView(modifier = Modifier.fillMaxSize(), factory = { p.web }, onRelease = { it.destroy() })
+        }
+    }
+
     @Composable
     private fun WebPage() {
         AndroidView(modifier = Modifier.fillMaxSize(), factory = { ctx ->
-            WebView(ctx).apply {
-                fillParent()
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                @Suppress("DEPRECATION")
-                settings.databaseEnabled = true
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                settings.javaScriptCanOpenWindowsAutomatically = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            setup(WebView(ctx)).apply {
                 webViewClient = object : InAppClient() {
                     override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                         canGoBack = view.canGoBack()
@@ -184,16 +255,30 @@ class SiteLoginActivity : ComponentActivity() {
         return out
     }
 
+    /** 清掉这个网站在网页组件里的 Cookie（系统只能全清或者一条条设成过期） */
+    private fun forget() {
+        val cm = CookieManager.getInstance()
+        fun names(host: String) = cm.getCookie("https://$host/")?.split(';')?.map { it.substringBefore('=').trim() }.orEmpty()
+        for (d in site.domains) for (host in listOf(d, "www.$d", "m.$d")) {
+            for (n in names(host)) for (scope in listOf("", "; domain=.$d", "; domain=.$host"))
+                cm.setCookie("https://$host/", "$n=; Max-Age=0; path=/; Secure$scope")
+        }
+        cm.flush()
+        android.util.Log.i("VideoDL", "重新登录 ${site.name}：旧的 Cookie 清掉以后还剩 ${site.domains.sumOf { names(it).size }} 条")
+    }
+
     private fun loggedIn(): Boolean {
         val all = collect()
         return site.domains.any { d -> all.optJSONObject(d)?.let { c -> site.names.any { n -> c.optString(n).isNotEmpty() } } == true }
     }
 
+    /** 保存登录信息，再问一下网站认不认：登录好了关掉这一页，网站说没登录上就留在这里 */
     private fun save(manual: Boolean, onStatus: (String) -> Unit) {
         if (saving) return
         val cookies = collect()
-        if (cookies.length() == 0) {
-            if (manual) onStatus("这个网站还没有登录信息：请先在下面登录")
+        // 「完成」点早了（还没登录上）：不要保存，不然会盖掉以前的登录信息，别处还显示成「登录已失效」
+        if (cookies.length() == 0 || site.names.isNotEmpty() && !loggedIn()) {
+            if (manual) onStatus("还没有登录上 ${site.name}：先在下面登录，登录好会自动保存")
             return
         }
         saving = true
@@ -201,9 +286,19 @@ class SiteLoginActivity : ComponentActivity() {
         CookieManager.getInstance().flush()
         lifecycleScope.launch(Dispatchers.IO) {
             val r = runCatching { PyBridge.saveSiteCookies(site.key, cookies.toString()) }.getOrNull()
+            val saved = r != null && !r.has("error")
+            if (saved && site.names.isNotEmpty()) withContext(Dispatchers.Main) { onStatus("保存好了，正在问 ${site.name} 认不认这个登录…") }
+            val test = if (saved) runCatching { PyBridge.loginTest(site.key) }.getOrNull() else null
             withContext(Dispatchers.Main) {
-                if (r != null && !r.has("error")) {
-                    setResult(Activity.RESULT_OK, intent.putExtra(RESULT_NAME, site.name))
+                if (test?.optString("state") == "bad") {
+                    saving = false
+                    onStatus("${site.name} 说还没有登录上：看看下面是不是还要输验证码、确认身份，弄完再点右上角的「完成」")
+                } else if (saved) {
+                    setResult(Activity.RESULT_OK, intent.putExtra(RESULT_SAID, when {
+                        test?.optString("state") == "ok" -> "✓ ${site.name} 登录成功，登录信息已加密保存"
+                        test?.optBoolean("offline") == true -> "${site.name} 的登录信息已加密保存（刚才没连上它，没法确认有没有效）"
+                        else -> "${site.name} 的登录信息已加密保存（这个网站没法自动确认，解析一个要登录才能看的视频就知道了）"
+                    }))
                     finish()
                 } else {
                     saving = false

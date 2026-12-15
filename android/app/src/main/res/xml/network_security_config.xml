@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 从网页里找视频、登录「其它网站」：很多小网站还是没加密的 http://，系统默认不让 App 里的网页组件打开。
+     有账号的网站照旧只许加密连接（登录信息不会明文传出去）。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">bilibili.com</domain>
+        <domain includeSubdomains="true">google.com</domain>
+        <domain includeSubdomains="true">googleapis.com</domain>
+        <domain includeSubdomains="true">youtube.com</domain>
+        <domain includeSubdomains="true">x.com</domain>
+        <domain includeSubdomains="true">twitter.com</domain>
+        <domain includeSubdomains="true">instagram.com</domain>
+        <domain includeSubdomains="true">facebook.com</domain>
+        <domain includeSubdomains="true">tiktok.com</domain>
+        <domain includeSubdomains="true">vimeo.com</domain>
+        <domain includeSubdomains="true">twitch.tv</domain>
+        <domain includeSubdomains="true">reddit.com</domain>
+        <domain includeSubdomains="true">nicovideo.jp</domain>
+        <domain includeSubdomains="true">weibo.com</domain>
+        <domain includeSubdomains="true">xiaohongshu.com</domain>
+        <domain includeSubdomains="true">douyin.com</domain>
+        <domain includeSubdomains="true">tencent.com</domain>
+        <domain includeSubdomains="true">baidu.com</domain>
+        <domain includeSubdomains="true">quark.cn</domain>
+        <domain includeSubdomains="true">123pan.com</domain>
+        <domain includeSubdomains="true">123pan.cn</domain>
+        <domain includeSubdomains="true">mypikpak.com</domain>
+        <domain includeSubdomains="true">telegram.org</domain>
+        <domain includeSubdomains="true">github.com</domain>
+    </domain-config>
+</network-security-config>

@@ -46,6 +46,9 @@ object MediaCaps {
         }
     }
 
+    /** 有没有能放这种编码的解码器（不管分辨率） */
+    fun hasDecoder(mime: String): Boolean = decoders.any { info -> info.supportedTypes.any { it.equals(mime, true) } }
+
     /** 有没有解码器能播放这个分辨率和帧率（横竖都试，竖屏视频的宽高是反的）；hdr：还要支持 10 位 HDR 规格 */
     fun canDecode(mime: String, w: Int, h: Int, fps: Double, hdr: Boolean = false): Boolean {
         val rate = if (fps > 1) fps else 30.0

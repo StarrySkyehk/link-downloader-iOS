@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,6 +36,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -147,27 +150,23 @@ fun PanShareCard(s: PanShare, vm: MainViewModel) {
                     if (s.state == "list") FontWeight.SemiBold else FontWeight.Normal)
                 Spacer(Modifier.height(5.dp))
                 when (s.state) {
-                    "opening" -> Text("正在打开分享…", color = P.text3, fontSize = 13.sp)
-                    "error" -> Row {
-                        LIcon(LineIcons.Alert, P.err, 15.dp, Modifier.padding(top = 2.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(s.error, color = P.err, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    }
+                    "opening" -> Text(if (s.provider == "torrent") "正在找种子信息，一般几秒，最多等 3 分钟…" else "正在打开分享…",
+                        color = P.text3, fontSize = 13.sp)
+                    "error" -> Unit
                     "password" -> Text(if (s.pwdWrong) "${s.pwdLabel}不对，请重新输入" else "这个分享需要${s.pwdLabel}",
                         color = if (s.pwdWrong) P.err else P.text3, fontSize = 13.sp)
-                    else -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        PlatformTag(s.name)
+                    else -> TagLine(s.name) {
                         val files = s.roots.filter { !it.isDir }
                         val dirs = s.roots.size - files.size
                         val size = files.sumOf { maxOf(0L, it.size) }
-                        Text("  " + listOfNotNull(if (dirs > 0) "$dirs 个文件夹" else null,
+                        listOfNotNull(if (dirs > 0) "$dirs 个文件夹" else null,
                             if (files.isNotEmpty()) "${files.size} 个文件" else null, fmtSize(size).ifEmpty { null })
-                            .joinToString(" · ").ifEmpty { "分享是空的" },
-                            color = P.text3, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            .joinToString(" · ").ifEmpty { "分享是空的" }
                     }
                 }
             }
         }
+        if (s.state == "error") ErrorNote(s.error)
         when (s.state) {
             "password" -> {
                 var pwd by remember(s) { mutableStateOf("") }
@@ -193,6 +192,17 @@ fun PanShareCard(s: PanShare, vm: MainViewModel) {
         }
         // 这个分享的下载进度（每点一次下载一行）
         s.batchIds.mapNotNull { id -> pan.batches.firstOrNull { it.id == id } }.forEach { PanBatchLine(it, vm) }
+    }
+}
+
+/** 网盘名标签 + 「3 个文件 · 1.2 GB」。手机字体调大了、一行放不下时，后面这段整个换到下一行（省略掉的话看不到大小） */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TagLine(name: String, info: @Composable () -> String) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        PlatformTag(name)
+        Text(info(), color = P.text3, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.CenterVertically))
     }
 }
 
@@ -252,6 +262,23 @@ private fun PanShareBody(s: PanShare, vm: MainViewModel) {
             if (rows.size > limit) TextButton(onClick = { limit += 500 }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
                 Text("还有 ${rows.size - limit} 项，显示更多", color = P.text2)
             }
+        }
+    }
+    if (s.provider in PAN_STAGE_PROVIDERS && s.note.isEmpty()) {
+        // 夸克、百度非会员的大文件要先临时转存到自己网盘：下载前就说清楚还放不放得下
+        val want by remember(s) { derivedStateOf { pan.pickedSizes(s) } }
+        LaunchedEffect(s.session, want, s.stageAgain) {
+            delay(250)          // 连着勾好几个时只问最后一次
+            pan.askStage(s, want.first, want.second)
+        }
+        if (s.stage.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+            LIcon(if (s.stageWarn) LineIcons.Alert else LineIcons.Info, if (s.stageWarn) P.warn else P.text3, 15.dp,
+                Modifier.padding(top = 2.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(s.stage, color = if (s.stageWarn) P.text2 else P.text3, fontSize = 13.sp, lineHeight = 18.sp)
+        }
+        if (s.stage.isNotEmpty() && s.stageLogin) Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
+            OutlineButton("登录 ${s.name}", icon = LineIcons.User) { pan.startLogin(s.provider) }
         }
     }
     Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -318,15 +345,19 @@ private fun PanTreeRow(s: PanShare, n: PanNode, vm: MainViewModel) {
 @Composable
 private fun batchStatus(st: BatchStats): Pair<String, Color> = when {
     st.total == 0 -> (if (PanEngine.alive) "任务已删除" else "等待中") to P.text3
-    st.active > 0 -> ("${(st.progress * 100).toInt()}%" + if (st.phase.isNotEmpty()) " · ${st.phase}" else "") to P.brand
+    st.active > 0 -> ("${(st.progress * 100).toInt()}%" + if (st.phase.isNotEmpty() && !longPhase(st)) " · ${st.phase}" else "") to P.brand
     st.failed > 0 -> (if (st.total > 1) "${st.failed} 个文件失败" else "下载失败") to P.err
+    st.paused > 0 && st.heldByNet > 0 -> "已暂停 · 等连上 Wi-Fi" to P.warn
     st.paused > 0 -> "已暂停" to P.text3
     else -> (if (st.verified == st.total) "已完成 · ✓ 校验通过" else "已完成") to P.ok
 }
 
+/** 长的状态（种子下不动的原因）不和百分比挤在一行，放到下面单独显示（见 BatchReason） */
+private fun longPhase(st: BatchStats) = st.phase.length > 18
+
 private fun batchDetail(st: BatchStats) = listOfNotNull(
     if (st.total > 1) "${st.done}/${st.total} 个文件" else null,      // 一个任务（单个文件 / 一个种子）时不说「0/1 个文件」
-    if (st.size > 0 && st.active > 0) "${fmtSize(st.downloaded).ifEmpty { "0 MB" }} / ${fmtSize(st.size)}"
+    if (st.size > 0 && (st.active > 0 || st.paused > 0)) "${fmtSize(st.downloaded).ifEmpty { "0 MB" }} / ${fmtSize(st.size)}"
     else if (st.size > 0) fmtSize(st.size) else null,
     if (st.speed > 0) "${fmtSize(st.speed)}/s" else null,
 ).joinToString(" · ")
@@ -340,6 +371,7 @@ private fun batchColor(st: BatchStats) = when {
 }
 
 /** 网盘卡片里的一行下载进度 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PanBatchLine(b: PanBatch, vm: MainViewModel) {
     val ctx = LocalContext.current
@@ -349,14 +381,27 @@ fun PanBatchLine(b: PanBatch, vm: MainViewModel) {
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             val (status, color) = batchStatus(st)
-            Text(status, fontSize = 13.sp, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false))
+            // 一行放得下就一行；放不下时（字体大、状态文字长）大小和速度换到下一行，状态文字完整显示
+            FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(status, fontSize = 13.sp, lineHeight = 18.sp, color = color)
+                Text(batchDetail(st), fontSize = 12.sp, lineHeight = 18.sp, color = P.text3)
+            }
             Spacer(Modifier.width(6.dp))
-            Text(batchDetail(st), fontSize = 12.sp, color = P.text3, maxLines = 1, modifier = Modifier.weight(1f))
             BatchPrimaryButton(b, st, vm, ctx)
         }
         Spacer(Modifier.height(4.dp))
         ProgressLine(st.progress, batchColor(st))
+        BatchReason(b, st, vm)
+    }
+}
+
+/** 失败的原因、下不动的原因，完整显示（比如要腾出多少空间，写在最后面）。没登录、登录失效的：下面直接放登录按钮，登录好了自动接着下 */
+@Composable
+private fun BatchReason(b: PanBatch, st: BatchStats, vm: MainViewModel) {
+    val text = if (st.active > 0) (if (longPhase(st)) st.phase else "") else if (st.failed > 0) st.error else ""
+    if (text.isNotEmpty()) Text(text, fontSize = 13.sp, lineHeight = 18.sp, color = P.text2, modifier = Modifier.padding(top = 6.dp))
+    if (st.active == 0 && st.needLogin) Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
+        PrimaryButton("登录 ${b.name}", icon = LineIcons.User) { vm.pan.startLogin(b.provider) }
     }
 }
 
@@ -390,11 +435,7 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
             Column(Modifier.weight(1f)) {
                 FoldTitle(b.title, 2, 14.sp, 19.sp, P.text, FontWeight.SemiBold)
                 Spacer(Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    PlatformTag(b.name)
-                    Text("  ${st.files} 个文件" + if (st.size > 0) " · ${fmtSize(st.size)}" else "", color = P.text3, fontSize = 12.sp,
-                        maxLines = 1)
-                }
+                TagLine(b.name) { "${st.files} 个文件" + if (st.size > 0) " · ${fmtSize(st.size)}" else "" }
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -402,10 +443,10 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
         val (status, color) = batchStatus(st)
         Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(status, color = color, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(status, color = color, fontSize = 13.sp, lineHeight = 18.sp)
                 val detail = if (st.active == 0 && st.failed == 0 && st.paused == 0 && st.total > 0)
                     "已保存到「下载/${b.saveDir.substringAfter("/Download/")}」" else batchDetail(st)
-                if (detail.isNotEmpty()) Text(detail, color = P.text3, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (detail.isNotEmpty()) Text(detail, color = P.text3, fontSize = 12.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)   // 大字体下存的位置要三行
                 val cloud = vm.cloud.status("batch:${b.id}")
                     ?: if (vm.cloud.isFlagged(b.id) && st.active > 0) "下完后上传云盘" to P.text3 else null
                 cloud?.let { (t, col) -> Text(t, color = col, fontSize = 12.sp) }
@@ -429,7 +470,8 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
                 st.total > 0 -> PrimaryButton("打开", icon = LineIcons.PlayCircle) { openBatch(b, ctx, vm) }
             }
         }
-        if (st.total > 1 || st.failed > 0) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { showFiles = !showFiles }
+        BatchReason(b, st, vm)
+        if (st.total > 1) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { showFiles = !showFiles }
             .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (showFiles) "收起" else "查看每个文件", fontSize = 13.sp, color = P.text2)
             LIcon(if (showFiles) LineIcons.ChevronUp else LineIcons.ChevronDown, P.text3, 15.dp)
@@ -481,8 +523,8 @@ private fun PanFileRow(t: PanTask, vm: MainViewModel, ctx: Context) {
             "completed" -> RoundIcon(LineIcons.PlayCircle, { openPanFile(ctx, t.filePath, vm) }, size = 30.dp, iconSize = 16.dp)
         }
     }
-    if (t.status == "failed" && t.error.isNotEmpty()) Text(t.error, fontSize = 11.sp, color = P.err, maxLines = 2,
-        overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 24.dp))
+    if (t.status == "failed" && t.error.isNotEmpty()) Text(t.error, fontSize = 12.sp, lineHeight = 16.sp, color = P.err,
+        modifier = Modifier.padding(start = 24.dp))
 }
 
 // ================================================================ 扫码登录 / 凭证 / 验证码
@@ -498,6 +540,13 @@ private fun saveQr(ctx: Context, png: ByteArray, name: String): Boolean = runCat
     true
 }.getOrDefault(false)
 
+/** 登录失效了、又不想再登这个号：在登录窗口里就能退出（设置里那一行点了是重新登录） */
+@Composable
+private fun ForgetAccount(l: PanLogin, vm: MainViewModel) {
+    if (vm.pan.accounts.any { it.provider == l.provider && it.loggedIn && it.expired })
+        TextButton(onClick = { vm.pan.login = null; vm.pan.logout(l.provider) }) { Text("不再登录这个账号，退出", color = P.text2, fontSize = 13.sp) }
+}
+
 @Composable
 fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
     val ctx = LocalContext.current
@@ -508,8 +557,12 @@ fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
             vm.pan.pollQr(l)
         }
     }
+    if (l.web) {
+        PanBrowserLogin(l, vm)
+        return
+    }
     AlertDialog(onDismissRequest = { vm.pan.login = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
-        title = { Text("登录${l.name}", color = P.text, fontSize = 18.sp) },
+        title = { Text(l.title, color = P.text, fontSize = 18.sp) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(Modifier.size(220.dp).clip(RoundedCornerShape(14.dp)).background(Color.White), contentAlignment = Alignment.Center) {
@@ -527,6 +580,7 @@ fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
                 Spacer(Modifier.height(6.dp))
                 Text("登录信息加密保存在本机 App 里，只用于下载网盘分享。", fontSize = 12.sp, color = P.text4)
                 TextButton(onClick = { token = "" }) { Text("粘贴凭证登录（备用）", color = P.text2, fontSize = 13.sp) }
+                ForgetAccount(l, vm)
             }
         },
         confirmButton = {
@@ -558,6 +612,38 @@ fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
     }
 }
 
+/** 在浏览器里授权登录（PikPak）。点空白处不关：多半是刚从浏览器切回来，误点一下就白授权了 */
+@Composable
+private fun PanBrowserLogin(l: PanLogin, vm: MainViewModel) {
+    AlertDialog(onDismissRequest = {}, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
+        title = { Text(l.title, color = P.text, fontSize = 18.sp) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (l.hint.isNotEmpty()) Text(l.hint + "。授权完回到这里就行，浏览器停在打不开的页面也没关系。",
+                    fontSize = 14.sp, color = P.text2, lineHeight = 21.sp, modifier = Modifier.padding(bottom = 12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!l.expired) { Spark(18.dp, busy = true); Spacer(Modifier.width(8.dp)) }
+                    Text(l.status, fontSize = 14.sp, color = if (l.expired) P.err else P.text2, lineHeight = 20.sp)
+                }
+                if (l.link2.isNotEmpty() && !l.expired) TextButton(onClick = { vm.pan.openLogin(l, l.link2) }) {
+                    Text("授权完这里没反应？换一种方式", color = P.text2, fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("授权是在 ${l.name} 自己的网页上点的，本软件看不到你的密码。网页上会写这不是 ${l.name} 发布的应用、没有核实过：" +
+                    "第三方软件都这样，不是出错。登录信息加密保存在本机 App 里，只用于下载网盘分享。",
+                    fontSize = 12.sp, color = P.text3, lineHeight = 18.sp)
+                ForgetAccount(l, vm)
+            }
+        },
+        confirmButton = {
+            if (l.expired) TextButton(onClick = { vm.pan.requestQr(l) }) { Text("重新开始", color = P.accent) }
+            else TextButton(enabled = l.link.isNotEmpty(), onClick = { vm.pan.openLogin(l, l.link) }) {
+                Text("在浏览器里登录", color = if (l.link.isNotEmpty()) P.accent else P.text4)
+            }
+        },
+        dismissButton = { TextButton(onClick = { vm.pan.login = null }) { Text("取消", color = P.text2) } })
+}
+
 @Composable
 fun PanCaptchaDialog(c: org.json.JSONObject, vm: MainViewModel) {
     var code by remember(c.optString("id")) { mutableStateOf("") }
@@ -568,17 +654,29 @@ fun PanCaptchaDialog(c: org.json.JSONObject, vm: MainViewModel) {
         }.getOrNull()
     }
     val name = PAN_PROVIDERS[c.optString("provider")] ?: "网盘"
+    val busy = vm.pan.captchaBusy
+    LaunchedEffect(busy) { if (busy) { delay(20_000); vm.pan.answerCaptcha(null) } }      // 换不出来（断网了）：别一直转圈
     AlertDialog(onDismissRequest = {}, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
         title = { Text("${name}需要输入验证码", color = P.text, fontSize = 18.sp) },
         text = {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (c.optString("prompt").isNotEmpty()) Text(c.optString("prompt"), fontSize = 13.sp, color = P.text3)
-                if (img != null) Image(img, "验证码", Modifier.padding(vertical = 10.dp).height(70.dp), contentScale = ContentScale.Fit)
-                OutlinedTextField(code, { code = it.take(32) }, singleLine = true, shape = RoundedCornerShape(12.dp),
-                    placeholder = { Text("图片里的字符") })
+                // 百度给的图很小（一百来个像素宽）：铺满窗口的宽度放大显示，点一下换一张
+                Box(Modifier.padding(top = 12.dp).fillMaxWidth().height(108.dp).clip(RoundedCornerShape(12.dp)).background(Color.White)
+                    .border(1.dp, P.border, RoundedCornerShape(12.dp)).clickable(enabled = !busy) { vm.pan.refreshCaptcha() },
+                    contentAlignment = Alignment.Center) {
+                    if (busy) CircularProgressIndicator(Modifier.size(24.dp), color = P.accent, strokeWidth = 2.dp)
+                    else if (img != null) Image(img, "验证码图片", Modifier.fillMaxSize().padding(8.dp), contentScale = ContentScale.Fit,
+                        filterQuality = FilterQuality.High)
+                }
+                TextButton(enabled = !busy, onClick = { vm.pan.refreshCaptcha() }) { Text("看不清，换一张", fontSize = 13.sp, color = P.accent) }
+                OutlinedTextField(code, { code = it.take(32) }, Modifier.fillMaxWidth(), singleLine = true, shape = RoundedCornerShape(12.dp),
+                    placeholder = { Text("图片里的字符") }, textStyle = LocalTextStyle.current.copy(fontSize = 19.sp, letterSpacing = 2.sp),
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (code.isNotBlank() && !busy) vm.pan.answerCaptcha(code) }))
             }
         },
-        confirmButton = { TextButton(enabled = code.isNotBlank(), onClick = { vm.pan.answerCaptcha(code) }) { Text("提交", color = P.accent) } },
+        confirmButton = { TextButton(enabled = code.isNotBlank() && !busy, onClick = { vm.pan.answerCaptcha(code) }) { Text("提交", color = P.accent) } },
         dismissButton = { TextButton(onClick = { vm.pan.answerCaptcha(null) }) { Text("取消", color = P.text2) } })
 }
 
@@ -590,21 +688,30 @@ fun PanAccountRows(vm: MainViewModel) {
     PAN_LOGIN_PROVIDERS.forEach { p ->
         val a = vm.pan.accounts.firstOrNull { it.provider == p }
         val name = PAN_PROVIDERS[p] ?: p
+        val web = p in PAN_BROWSER_LOGIN
+        val gone = a?.loggedIn == true && a.expired         // 登录已经失效：点一下就重新登录
+        val ok = a?.loggedIn == true && !gone
+        val who = if (a == null) "" else listOf(a.nickname, a.vip).filter { it.isNotEmpty() }.joinToString(" · ")
         SettingsRow(LineIcons.named(PAN_LOGOS[p] ?: "folder"), name, when {
             !PanEngine.alive -> PanEngine.error.ifEmpty { "网盘解析组件正在启动…" }
-            a?.loggedIn == true -> "已登录：" + listOf(a.nickname.ifEmpty { "已登录" }, a.vip).filter { it.isNotEmpty() }.joinToString(" · ")
-            else -> a?.note ?: "扫码登录后才能下载"
-        }, subtitleColor = if (a?.loggedIn == true) P.ok else null,
-            onClick = { if (a?.loggedIn == true) confirmLogout = p else vm.pan.startLogin(p) }) {
-            Text(if (a?.loggedIn == true) "退出" else "扫码登录", color = if (a?.loggedIn == true) P.text3 else P.accent, fontSize = 14.sp)
+            a == null || !a.loggedIn -> a?.note ?: "扫码登录后才能下载"
+            gone -> "登录已经失效" + (if (a.nickname.isNotEmpty()) "（${a.nickname}）" else "") + "，要重新登录"
+            else -> (if (a.checked && !a.offline) "登录有效" else "已登录") + (if (who.isNotEmpty()) "：$who" else "") +
+                    (if (a.offline) " · 没连上${if (web) " " else ""}$name，不知道登录还有没有效" else "")
+        }, subtitleColor = if (gone) P.err else if (ok) P.ok else null,
+            onClick = { if (ok) confirmLogout = p else vm.pan.startLogin(p) }) {
+            Text(if (ok) "退出" else if (gone) (if (web) "重新登录" else "重新扫码") else if (web) "登录" else "扫码登录",
+                color = if (ok) P.text3 else P.accent, fontSize = 14.sp)
         }
     }
-    SettingsRow(LineIcons.named("brand_mega"), "Mega", "Mega 的分享链接不需要登录就能下载", divider = false)
+    SettingsRow(LineIcons.named("brand_mega"), "Mega", "分享链接不需要登录就能下载（国内要开 VPN）", divider = false)
     confirmLogout?.let { p ->
-        val name = PAN_PROVIDERS[p] ?: p
+        val web = p in PAN_BROWSER_LOGIN
+        val name = (PAN_PROVIDERS[p] ?: p).let { if (web) " $it " else it }
         AlertDialog(onDismissRequest = { confirmLogout = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
-            title = { Text("退出${name}？", color = P.text, fontSize = 18.sp) },
-            text = { Text("本机保存的登录信息会被删除，下次下载${name}的分享要重新扫码。", color = P.text2, fontSize = 14.sp) },
+            title = { Text("退出${name}？".replace(" ？", "？"), color = P.text, fontSize = 18.sp) },
+            text = { Text(if (web) "本机保存的登录信息会被删除。想把给本软件的授权也收回，到${name}网页版的「账号与安全 → 已连接的应用」里移除。"
+                else "本机保存的登录信息会被删除，下次下载${name}的分享要重新扫码。", color = P.text2, fontSize = 14.sp, lineHeight = 21.sp) },
             confirmButton = { TextButton(onClick = { confirmLogout = null; vm.pan.logout(p) }) { Text("退出", color = P.err) } },
             dismissButton = { TextButton(onClick = { confirmLogout = null }) { Text("取消", color = P.text2) } })
     }
@@ -634,7 +741,7 @@ fun PanSettingRows(vm: MainViewModel) {
     var open by remember { mutableStateOf(false) }
     val limits = listOf(0, 1024, 2048, 5120, 10240, 20480)
     val cur = st.optInt("speedLimitKB", 0)
-    SettingsRow(LineIcons.Clock, "网盘下载限速", if (cur == 0) "不限速" else "所有网盘下载加起来不超过 ${fmtSize(cur * 1024L)}/s",
+    SettingsRow(LineIcons.Clock, "限速", "网盘、种子、Telegram 下载加起来" + if (cur == 0) "的速度上限" else "不超过 ${fmtSize(cur * 1024L)}/s",
         divider = false, onClick = { open = true }) {
         Box {
             Text(if (cur == 0) "不限速" else "${fmtSize(cur * 1024L)}/s", color = P.text2, fontSize = 14.sp)

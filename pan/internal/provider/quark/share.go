@@ -20,6 +20,8 @@ import (
 
 const needLoginNote = "夸克网盘需要登录后才能下载（会自动转存到你网盘的临时文件夹，下载完自动删除），请先扫码登录"
 
+const expiredNote = "夸克网盘的登录已经失效，重新扫码登录后才能下载"
+
 // Provider 实现 share.Provider。
 type Provider struct {
 	client   *http.Client
@@ -105,10 +107,12 @@ func getStoken(ctx context.Context, client *http.Client, cookie, pwdID, passcode
 	}
 	if r.Code != 0 {
 		switch {
-		case r.Code == 41006 || r.Status == http.StatusNotFound:
-			return "", "", fmt.Errorf("%w（%s）", share.ErrNotFound, r.Message)
+		// 先看是不是提取码的事：没填提取码（41008）、填错了（41007）时，夸克回的 status 也是 404，
+		// 先看 status 就会当成「分享不存在」
 		case r.Code == 41007 || r.Code == 41008 || strings.Contains(r.Message, "提取码") || strings.Contains(r.Message, "密码"):
 			return "", "", &share.PasswordError{Label: "提取码", Wrong: passcode != ""}
+		case r.Code == 41006 || r.Status == http.StatusNotFound:
+			return "", "", fmt.Errorf("%w（%s）", share.ErrNotFound, r.Message)
 		default:
 			return "", "", fmt.Errorf("夸克：%s（%d）", r.Message, r.Code)
 		}
@@ -140,12 +144,16 @@ func (s *session) Title() string {
 	return s.title
 }
 
-// DownloadNote：登录后为空（可以下载），未登录时提示去登录。
+// DownloadNote：登录后为空（可以下载），未登录、登录失效时提示去登录。
 func (s *session) DownloadNote() string {
-	if acc, ok := s.p.accounts.Get(share.Quark); ok && len(acc.Cookies) > 0 {
-		return ""
+	acc, ok := s.p.accounts.Get(share.Quark)
+	switch {
+	case !ok || len(acc.Cookies) == 0:
+		return needLoginNote
+	case s.p.accounts.Expired(share.Quark):
+		return expiredNote
 	}
-	return needLoginNote
+	return ""
 }
 
 func (s *session) List(ctx context.Context, dirID string) ([]share.Entry, error) {

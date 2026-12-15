@@ -141,7 +141,7 @@ def main():
     for mark, plat, title, note, secs in rows:
         print(f'{mark} [{plat}] {title}  ({secs:.1f}s)\n    {note}')
     print()
-    print('全部通过' if not failed else f'{failed} 个失败：先试试「更新内核.bat」；抖音 / 快手是自研解析，要改 app/extractors.py')
+    print('全部通过' if not failed else f'{failed} 个失败：先试试「更新内核.bat」；抖音 / 快手 / 视频号是自研解析，要改 app/extractors.py')
     return 1 if failed else 0
 
 

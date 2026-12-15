@@ -3,12 +3,15 @@
 - UpdateHint：侧边栏左下角头像上方的小条「新版本 2.5.0 · 查看」。启动时查到新版本只显示它，不弹窗。
 - UpdateDialog：点开后的更新窗口。顶部是星芒图标、「链接解析下载器 x.y.z」和一行灰色小字（当前版本 · 发布日期 ·
   安装包大小）；中间是按「新功能 / 改进 / 修复」分组的更新内容（多了在窗口里滚动，不截断）；底部是
-  「下载并安装 / 以后再说 / 跳过此版本」和「在 GitHub 查看完整说明」。
+  「下载并安装 / 以后再说 / 跳过此版本」、「在 GitHub 查看完整说明」和「用镜像下载」。
 - 应用内更新：点「下载并安装」后在窗口里显示进度，下载 -windows-setup.exe，用 GitHub 给出的 sha256 核对，
   通过后启动安装程序并退出软件；核对不通过绝不运行。便携版（解压即用的 zip）、从源码运行、
   GitHub 没给校验值时，按钮是「去下载页」。
+- 用镜像下载：安装版还是在窗口里下载，只是换成镜像的地址（照样核对 GitHub 给的 sha256）；
+  别的情况在浏览器里打开镜像上免安装版的地址。
 """
 import datetime
+import errno
 import html
 import os
 import re
@@ -79,7 +82,7 @@ def clean_downloads():
     except OSError:
         return
     for name in names:
-        m = re.match(r'LinkDownloader-(\d+(?:\.\d+)*)-windows-setup\.exe(\.part)?$', name)
+        m = re.match(r'LinkDownloader-(\d+(?:\.\d+)*)-windows-setup\.exe(\.(?:\d+\.)?part)?$', name)
         if m and (m.group(2) or app_update._norm(m.group(1)) <= app_update._norm(APP_VERSION)):
             try:
                 os.remove(os.path.join(UPDATE_DIR, name))
@@ -165,9 +168,26 @@ class _Notes(ui.SmoothScrollArea):
         return QSize(self.inner, min(self.MAX_H, h))
 
 
-class _Sig(QObject):
-    progress = Signal(float)
-    done = Signal(str, str)         # (安装包路径, 错误)
+GITHUB, MIRROR = ' GitHub ', '镜像'          # 从哪下载（拼在中文里，英文两边空一格）
+
+
+def download_error(e, where):
+    """安装包没下下来：给用户看的原因。"""
+    if where == MIRROR and getattr(e, 'code', 0) == 404:
+        return '镜像上还没有这个版本（刚发布的几分钟里还在同步）。过一会儿再试，或者用 GitHub 下载。'
+    if isinstance(e, OSError) and e.errno == errno.ENOSPC:          # 这两种换个地方下也没用。连不上的错误都包在 URLError 里，没有 errno
+        return f'磁盘满了，安装包存不下。{os.path.splitdrive(UPDATE_DIR)[0]} 盘腾出一些空间再试。'.replace(': 盘', ' 盘')
+    if isinstance(e, PermissionError) and e.errno == errno.EACCES:
+        return '安装包写不进硬盘（文件正被别的程序占用，或者被杀毒软件拦住了）。过一会儿再试，还不行就点「去下载页」手动下载。'
+    if isinstance(e, OSError):          # 连不上、超时、中途断线
+        return (f'从{where}下载没成功（{getattr(e, "reason", None) or e}）。' +
+                ('可以再试一次，或者用 GitHub 下载。' if where == MIRROR else '可以点「重试」，或者用镜像下载。'))
+    return str(e) or type(e).__name__
+
+
+class _Sig(QObject):                # 第一个都是「第几次下载」：取消以后旧的线程可能还没停，它发来的不算
+    progress = Signal(int, float)
+    done = Signal(int, str, str)    # (第几次, 安装包路径, 错误)
 
 
 class UpdateDialog(ui.Dialog):
@@ -179,7 +199,7 @@ class UpdateDialog(ui.Dialog):
         super().__init__(host, f'{APP_NAME} {rel["version"]}', width=self.WIDTH)
         self.rel, self.proxy = rel, proxy
         self.installer = ''
-        self._cancel = False
+        self._run = 0                   # 第几次下载；取消、关窗口时也加一，正在下的那次就知道该停了
         self._busy = False
         self.title.setWordWrap(False)
         self.head.insertWidget(0, ui.Spark(30))
@@ -209,7 +229,17 @@ class UpdateDialog(ui.Dialog):
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(link)
         row.addStretch(1)
+        self.direct = can_install(rel)
+        self.mirror = (rel.get('mirror') if installed_copy() else rel.get('mirror_zip') or rel.get('mirror')) or ''
+        self.mirror_btn = QPushButton('下载慢、打不开？用镜像下载')
+        self.mirror_btn.setObjectName('link')
+        self.mirror_btn.setCursor(Qt.PointingHandCursor)
+        self.mirror_btn.setFocusPolicy(Qt.NoFocus)
+        self.mirror_btn.setToolTip('新版本刚发布的几分钟里镜像可能还没有，打不开就过一会儿再试')
+        self.mirror_btn.clicked.connect(self._go_mirror)
+        row.addWidget(self.mirror_btn)
         self.body.addLayout(row)
+        self.mirror_btn.setVisible(bool(self.mirror))
         # 下载进度（点了「下载并安装」才出现）
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
@@ -223,7 +253,6 @@ class UpdateDialog(ui.Dialog):
         self.body.addWidget(self.progress)
         self.body.addSpacing(6)
         self.body.addWidget(self.status)
-        self.direct = can_install(rel)
         self.skip_btn = self.add_button('跳过此版本', 'skip', 'link', left=True)
         self.later_btn = self.add_button('以后再说')
         self.go_btn = self.add_button('下载并安装' if self.direct else '去下载页', 'go', 'primary')
@@ -290,9 +319,9 @@ class UpdateDialog(ui.Dialog):
             self._layout()
 
     def _later(self):
-        if self._busy:                  # 下载中：这个按钮是「取消」
-            self._cancel = True
-            self.later_btn.setEnabled(False)
+        if self._busy:                  # 下载中：这个按钮是「取消」。不等下载的线程：卡在连接时它要一分钟后超时了才会停
+            self._run += 1
+            self._finished('', 'cancel')
             return
         self.finish(None)
 
@@ -301,38 +330,58 @@ class UpdateDialog(ui.Dialog):
             QDesktopServices.openUrl(QUrl(self.rel['page']))
             self.finish(None)
             return
-        self._busy, self._cancel = True, False
+        self._download(self.rel, GITHUB)
+
+    def _go_mirror(self):
+        if not self.direct:             # 窗口不关：镜像打不开时还能点「去下载页」
+            QDesktopServices.openUrl(QUrl(self.mirror))
+            self._set_status('已经在浏览器里打开镜像的下载地址。新版本刚发布的几分钟里镜像可能还没有，打不开就过一会儿再试，或者点「去下载页」。')
+            return
+        self._download(dict(self.rel, download=self.mirror), MIRROR)
+
+    def _download(self, rel, where):
+        self._busy = True
+        self._run += 1
+        self._where = where
         self.scrim_closes = False       # 下载到一半，不小心点到外面不要关
         self.skip_btn.hide()
+        self.mirror_btn.hide()
         self.go_btn.setEnabled(False)
         self.go_btn.setText('正在下载…')
         self.later_btn.setText('取消')
         self.progress.setValue(0)
         self.progress.show()
-        self._set_status('正在连接 GitHub…')
-        rel, proxy = self.rel, self.proxy
+        self._set_status(f'正在连接{where}…')
+        run, proxy, sig = self._run, self.proxy, self.sig
 
         def work():
+            path, error = '', ''
             try:
-                path = app_update.download_installer(rel, UPDATE_DIR, self.sig.progress.emit, lambda: self._cancel,
+                path = app_update.download_installer(rel, UPDATE_DIR, lambda p: sig.progress.emit(run, p), lambda: self._run != run,
                                                      proxy=proxy)
-                self.sig.done.emit(path, '')
             except InterruptedError:
-                self.sig.done.emit('', 'cancel')
+                return
             except Exception as e:  # noqa: BLE001
-                self.sig.done.emit('', str(e) or type(e).__name__)
+                error = download_error(e, where)
+            if self._run == run:
+                sig.done.emit(run, path, error)
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_progress(self, frac):
+    def _on_progress(self, run, frac):
+        if run != self._run:
+            return
         self.progress.setValue(round(frac * 1000))
         size = self.rel.get('size') or 0
         self.status.setText(f'正在下载 {frac * 100:.0f}%' + (f' · {fmt_size(size * frac) or "0 MB"} / {fmt_size(size)}'
                                                            if size else ''))
 
-    def _on_done(self, path, error):
+    def _on_done(self, run, path, error):
+        if run == self._run:
+            self._finished(path, error)
+
+    def _finished(self, path, error):
         self._busy = False
         self.scrim_closes = True
-        self.later_btn.setEnabled(True)
         self.later_btn.setText('以后再说')
         self.go_btn.setEnabled(True)
         if path:
@@ -341,12 +390,13 @@ class UpdateDialog(ui.Dialog):
             return
         self.progress.hide()
         self.skip_btn.show()
+        self.mirror_btn.setVisible(bool(self.mirror))
         if error == 'cancel':
             self.go_btn.setText('下载并安装')
             self._set_status('')
             return
         # 下载失败或者校验不通过：安装包已经删掉了，没有运行
-        self.go_btn.setText('重试')
+        self.go_btn.setText('用 GitHub 下载' if self._where == MIRROR else '重试')
         self._set_status(f'{error}', error=True)
         if not getattr(self, '_page_btn', None):
             self._page_btn = QPushButton('去下载页')
@@ -357,4 +407,4 @@ class UpdateDialog(ui.Dialog):
             self._layout()
 
     def _on_closed(self):
-        self._cancel = True             # 按 Esc 关掉的：正在下载的话停下来
+        self._run += 1                  # 按 Esc 关掉的：正在下载的话停下来

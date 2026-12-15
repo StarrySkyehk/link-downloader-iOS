@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -44,7 +45,14 @@ object CloudKeepAlive {
     /** 登录中或还有没传完的：前台服务不要停（切到浏览器授权、锁屏时 App 不会被系统冻结） */
     @Volatile var busy = false
     @Volatile var pending = 0
-    val active get() = busy || pending > 0
+    /** 正在浏览器里授权登录的网盘（PikPak）。最多等 10 分钟（引擎也只等这么久），免得界面被划掉以后前台服务停不下来 */
+    @Volatile var signIn = ""
+        private set
+    @Volatile private var signInEnd = 0L
+    fun signingIn(name: String) { signIn = name; signInEnd = SystemClock.elapsedRealtime() + 10 * 60_000 }
+    fun signedIn() { signInEnd = 0 }
+    val waitingSignIn get() = SystemClock.elapsedRealtime() < signInEnd
+    val active get() = busy || pending > 0 || waitingSignIn
     // 通知栏显示的上传进度（正在传、等待传的部分）
     @Volatile var done = 0L
     @Volatile var total = 0L
@@ -194,19 +202,32 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
 
     /** 视频下载完（开着「同时上传」时） */
     fun uploadTask(task: DownloadTask) {
-        val path = task.savedUri?.let { Storage.pathOf(app, it) } ?: return
+        val uri = task.savedUri ?: return
         enqueue("task:${task.id}", task.title, false) {
+            val (path, keep) = localPath(uri, task.title) ?: return@enqueue 0
             py.callAttr("add_video", path, task.item.platform, System.currentTimeMillis() / 1000.0, task.title,
-                "task:${task.id}", keepLocal).toInt()
+                "task:${task.id}", keep).toInt()
         }
     }
 
     /** 已下载的视频（侧边栏、历史记录里长按） */
     fun uploadRecord(h: HistoryRecord) {
-        val path = Storage.pathOf(app, Uri.parse(h.uri)) ?: run { vm.toast("找不到本地文件"); return }
+        val uri = Uri.parse(h.uri)
+        if (!vm.uriExists(h.uri)) { vm.toast("找不到本地文件"); return }
         enqueue("rec:${h.id}", h.title, true) {
-            py.callAttr("add_video", path, h.platform, h.ts, h.title, "rec:${h.id}", keepLocal).toInt()
+            val (path, keep) = localPath(uri, h.title) ?: return@enqueue 0
+            py.callAttr("add_video", path, h.platform, h.ts, h.title, "rec:${h.id}", keep).toInt()
         }
+    }
+
+    /** 上传用的本地路径和「传完留不留」。自选文件夹里的文件读不到路径：复制一份到缓存再传，传完删掉缓存（原文件留着） */
+    private fun localPath(uri: Uri, title: String): Pair<String, Boolean>? {
+        Storage.pathOf(app, uri)?.let { return it to keepLocal }
+        val name = runCatching {
+            app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull() ?: "$title.mp4"
+        return Storage.cacheCopy(app, uri, name)?.let { it to false }
     }
 
     fun uploadBatch(b: PanBatch, manual: Boolean = true) {

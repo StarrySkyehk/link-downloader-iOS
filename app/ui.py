@@ -21,9 +21,9 @@ from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap, QTransform,
 )
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QButtonGroup, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QAbstractButton, QApplication, QButtonGroup, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLayout, QMainWindow,
     QMenu, QPlainTextEdit, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate,
-    QStyleOptionSlider, QToolTip, QVBoxLayout, QWidget,
+    QStyleOptionComboBox, QStyleOptionSlider, QStylePainter, QToolTip, QVBoxLayout, QWidget,
 )
 
 from . import icons, theme
@@ -667,6 +667,14 @@ class Toggle(_HoverButton):
 
     knob = Property(float, _get, _set)
 
+    def set_now(self, on):
+        """直接换成这个状态：没有动画，也不当成用户点的"""
+        self.blockSignals(True)
+        self.setChecked(on)
+        self.blockSignals(False)
+        self._anim.stop()
+        self._set(1.0 if on else 0.0)
+
     def _animate(self, on):
         self._anim.stop()
         self._anim.setStartValue(self._pos)
@@ -788,9 +796,8 @@ class PlatformTag(QWidget):
     def __init__(self, name, parent=None):
         super().__init__(parent)
         self.name = name or '未知'
-        self.setFont(px_font(12))
-        fm = QFontMetrics(self.font())
-        self.setFixedSize(fm.horizontalAdvance(self.name) + 26, 22)
+        self._font = px_font(12)        # 自己留一份：套上样式表以后 self.font() 会变成 13px，字就顶到右边框了
+        self.setFixedSize(QFontMetrics(self._font).horizontalAdvance(self.name) + 26, 22)
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -803,7 +810,7 @@ class PlatformTag(QWidget):
         p.setBrush(QColor(PLATFORM_COLORS.get(self.name, P['text3'])))
         p.drawEllipse(QRectF(9, self.height() / 2 - 3, 6, 6))
         p.setPen(c('text2'))
-        p.setFont(self.font())
+        p.setFont(self._font)
         p.drawText(QRectF(19, 0, self.width() - 22, self.height()), int(Qt.AlignVCenter | Qt.AlignLeft), self.name)
 
 
@@ -1294,6 +1301,88 @@ class SmoothScrollArea(QScrollArea):
         self.overlay.raise_()
 
 
+class TagFlow(QLayout):
+    """卡片上的一行小标签：放不下的自动换到下一行，不会把卡片撑宽（撑宽了右边的「下载」按钮就跑到窗口外面去了）。
+    最后一个宽度策略是 Ignored 的（作者 · 时长 …）占这一行剩下的宽度，剩得太少时也换行。"""
+
+    def __init__(self, spacing=6, tail=90):
+        super().__init__()
+        self._items, self._gap, self._tail = [], spacing, tail
+        self._sizes, self._heights = None, {}       # 标签没变时不用每次都重新量（几百张卡片时拖动窗口大小才不卡）
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def invalidate(self):       # 有标签变了（文字、显示、隐藏），Qt 会调用
+        self._sizes, self._heights = None, {}
+        super().invalidate()
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Horizontal
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        if w not in self._heights:
+            self._heights[w] = self._place(QRect(0, 0, w, 0), False)
+        return self._heights[w]
+
+    def setGeometry(self, r):
+        super().setGeometry(r)
+        self._place(r, True)
+
+    def _measure(self):
+        """显示着的每一个：(布局项, 最窄, 宽, 高, 是不是占剩下宽度的那个)"""
+        if self._sizes is None:
+            self._sizes = []
+            for it in self._items:
+                if not it.isEmpty():        # 藏起来的不算
+                    w, hint = it.widget(), it.sizeHint()
+                    tail = w is not None and w.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
+                    self._sizes.append((it, it.minimumSize().width(), self._tail if tail else hint.width(), hint.height(), tail))
+        return self._sizes
+
+    def minimumSize(self):
+        s = self._measure()
+        return QSize(max((x[1] for x in s), default=0), max((x[3] for x in s), default=0))
+
+    def sizeHint(self):
+        s = self._measure()
+        return QSize(sum(x[2] for x in s) + self._gap * max(0, len(s) - 1), max((x[3] for x in s), default=0))
+
+    def _place(self, r, move):
+        """按宽度 r 排好，返回总高度；move=False 只算不动"""
+        room, lines, x = r.width(), [[]], 0
+        for it, _least, width, high, tail in self._measure():
+            width = min(width, room)
+            if lines[-1] and x + width > room:
+                lines.append([])
+                x = 0
+            if tail:
+                width = room - x
+            lines[-1].append((it, x, width, high))
+            x += width + self._gap
+        y = r.y()
+        for line in lines:
+            h = max((high for *_, high in line), default=0)
+            if move:
+                for it, x, width, high in line:
+                    it.setGeometry(QRect(r.x() + x, y + (h - high) // 2, width, high))
+            y += h + 4
+        return max(0, y - 4 - r.y())
+
+
 class IconTag(QWidget):
     """小标签：线条图标 + 文字（淡色底的圆角胶囊），比如「✓ 已下载 1080p」里的对勾。
     用图标而不是文字符号（✓ 🔒 这类字符在不同字体下大小、颜色不一致，深色模式下也不跟着主题变）。"""
@@ -1301,8 +1390,7 @@ class IconTag(QWidget):
     def __init__(self, icon, text='', role='ok', tint='tint_ok', parent=None):
         super().__init__(parent)
         self._icon, self._text, self.role, self.tint = icon, text, role, tint
-        self.setFont(px_font(12))
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)      # 放不下时可以变窄，文字用省略号
 
     def setText(self, text):
         if text != self._text:
@@ -1317,7 +1405,7 @@ class IconTag(QWidget):
         return QSize(px_metrics(12).horizontalAdvance(self._text) + 14 + 13 + 5, 22)
 
     def minimumSizeHint(self):
-        return self.sizeHint()
+        return QSize(min(90, self.sizeHint().width()), 22)
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -1327,8 +1415,10 @@ class IconTag(QWidget):
         p.drawRoundedRect(QRectF(self.rect()), 6, 6)
         icons.paint(p, self._icon, QRectF(7, (self.height() - 13) / 2, 13, 13), c(self.role), 2.2)
         p.setPen(c(self.role))
-        p.setFont(self.font())
-        p.drawText(QRectF(7 + 13 + 5, 0, self.width() - 25, self.height()), int(Qt.AlignVCenter | Qt.AlignLeft), self._text)
+        p.setFont(px_font(12))          # 不能用 self.font()：全局样式表把它改成了 13，比 sizeHint 量的宽，右边会贴边、切字
+        room = self.width() - 25 - 7
+        text = px_metrics(12).elidedText(self._text, Qt.ElideRight, room + 1)
+        p.drawText(QRectF(7 + 13 + 5, 0, room + 7, self.height()), int(Qt.AlignVCenter | Qt.AlignLeft), text)
 
 
 class Combo(QComboBox):
@@ -1340,12 +1430,48 @@ class Combo(QComboBox):
         self.setCursor(Qt.PointingHandCursor)
         self.setMaxVisibleItems(12)      # 选项多（如很多音轨）时最多显示 12 行，其余滚动
 
+    def paintEvent(self, _e):
+        # 和 Qt 自己画的一样，只是文字放不下时用省略号（Qt 是直接切掉，「1.3 Mbps」会变成「1.3 Mb」）
+        p, opt, kind = QStylePainter(self), QStyleOptionComboBox(), QStyle.ComplexControl.CC_ComboBox
+        self.initStyleOption(opt)
+        p.drawComplexControl(kind, opt)
+        room = self.style().subControlRect(kind, opt, QStyle.SubControl.SC_ComboBoxEditField, self).width()
+        if not opt.currentIcon.isNull():
+            room -= opt.iconSize.width() + 4
+        fm = self.fontMetrics()
+        # 按笔画算宽度：Qt 定宽时也不算末尾「）」右边的空白。清晰度放不下时先省掉码率，后面的大小更要紧
+        if fm.boundingRect(opt.currentText).width() > room:
+            opt.currentText = ' · '.join(x for x in opt.currentText.split(' · ') if not x.endswith('bps'))
+        if fm.boundingRect(opt.currentText).width() > room:
+            opt.currentText = fm.elidedText(opt.currentText, Qt.ElideRight, room)
+        p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
+
+    def showPopup(self):
+        # 展开的列表不比最长的一项窄（窗口窄时下拉框也窄，不然在列表里还是看不全）
+        v = self.view()
+        bar = v.verticalScrollBar().sizeHint().width() if self.count() > self.maxVisibleItems() else 0
+        v.setMinimumWidth(min(560, max(self.width() - 2, v.sizeHintForColumn(0) + 12 + bar)))
+        super().showPopup()
+
 
 # ---------------------------------------------------------------- 输入框
 
 class _Edit(QPlainTextEdit):
     submit = Signal()
     focus_changed = Signal()
+    image_pasted = Signal(object)        # 粘贴的是图片（截图）：QImage，交给二维码识别
+
+    def canInsertFromMimeData(self, source):
+        return source.hasImage() or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source):
+        # 只有图片、没有文字时（QQ / 微信 / 系统截图）：不插进输入框，去识别里面的二维码
+        if source.hasImage() and not source.text().strip():
+            img = source.imageData()
+            if img is not None:
+                self.image_pasted.emit(img)
+                return
+        super().insertFromMimeData(source)
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Return, Qt.Key_Enter) and not (e.modifiers() & Qt.ShiftModifier):

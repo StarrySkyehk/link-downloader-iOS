@@ -13,6 +13,9 @@ type Captcha struct {
 	Image    string `json:"image"`
 }
 
+// ErrCaptchaRefresh：用户看不清这张图，要换一张（不算答错）。
+var ErrCaptchaRefresh = errors.New("换一张验证码")
+
 type CaptchaHandler func(context.Context, Captcha) (string, error)
 type captchaHandlerKey struct{}
 

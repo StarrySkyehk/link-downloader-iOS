@@ -1,0 +1,203 @@
+package com.videodl.app
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.ByteArrayInputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * 用一个看不见的网页组件打开网页，拿它的源码。和电脑版的 webpage.py 同一个用处：抖音网页版要先跑一段脚本才给数据，
+ * 直接去请求只会得到验证页；这里就是让真的浏览器内核去打开，碰到要人来点的验证码就算了，返回空的。
+ * 由 Python 在后台线程里调用（android_bridge.set_page_fetcher）。
+ *
+ * [watch] 是手机版的「从网页里找视频」（电脑版是 page_sniff.sniff_dynamic）：很多网站的视频地址，播放器运行起来才会去请求，
+ * 网页源码里没有。
+ */
+class PageFetcher(private val ctx: Context) {
+    private val main = Handler(Looper.getMainLooper())
+
+    /** 打开 url（电脑版网页），等源码里 marks（一行一段）都有了就返回源码；timeoutMs 内没有返回空的。一次只开一个。 */
+    @JvmOverloads       // Python 那边只传前两个
+    @Synchronized
+    fun fetch(url: String, marks: String, timeoutMs: Long = 12_000): String {
+        val want = marks.split('\n').filter { it.isNotEmpty() }
+        val done = CountDownLatch(1)
+        var html = ""
+        var view: WebView? = null
+        val t0 = System.currentTimeMillis()
+        /** 不等整个网页加载完：数据就在源码里，边加载边看 */
+        val look = object : Runnable {
+            override fun run() {
+                view?.evaluateJavascript("document.documentElement ? document.documentElement.outerHTML : ''") { res ->
+                    val src = runCatching { JSONTokener(res).nextValue() as? String }.getOrNull().orEmpty()
+                    if (want.all { it in src }) {
+                        html = src
+                        done.countDown()
+                    } else if (view != null) main.postDelayed(this, 400)
+                }
+            }
+        }
+        main.post {
+            runCatching {
+                view = open(url)
+                main.postDelayed(look, 600)
+            }.onFailure {          // 系统没有网页组件、正在更新
+                Log.w("VideoDL", "网页组件用不了", it)
+                done.countDown()
+            }
+        }
+        done.await(timeoutMs, TimeUnit.MILLISECONDS)
+        main.post {
+            main.removeCallbacks(look)
+            val v = view
+            view = null
+            runCatching { v?.run { stopLoading(); destroy() } }
+        }
+        Log.i("VideoDL", "后台打开网页：${if (html.isEmpty()) "没有拿到" else "${html.length} 字"}，${System.currentTimeMillis() - t0} 毫秒")
+        return html
+    }
+
+    /** 后台打开网页、自动播放，看它去请求哪些视频地址。视频只记下地址、不真的下载：不费流量，也不会出声。
+     *  play：自动播放用的脚本（sniffer.AUTOPLAY_JS）。返回 {title, url, html, ua, drm, hits: [{url, referer}]}，打不开时是空的。 */
+    @JvmOverloads
+    fun watch(url: String, play: String, timeoutMs: Long = 25_000): String = synchronized(hunting) {
+        val found = Hunter()
+        val done = CountDownLatch(1)
+        var view: WebView? = null
+        var out = ""
+        val t0 = System.currentTimeMillis()
+        watching = url
+        /** 最后看一眼网页：播放器运行以后，<video> 的地址有时就写在里面 */
+        fun finish(v: WebView) = v.evaluateJavascript("JSON.stringify({title: document.title, url: location.href, html: " +
+            "(document.documentElement ? document.documentElement.outerHTML : '').slice(0, 3000000)})") { res ->
+            out = runCatching { JSONTokener(res).nextValue() as? String }.getOrNull().orEmpty()
+            done.countDown()
+        }
+        val look = object : Runnable {
+            override fun run() {
+                val v = view ?: return
+                val now = System.currentTimeMillis()
+                // 先放的常常是广告：有了以后再等 4 秒，看还有没有别的
+                if (now - t0 > timeoutMs || found.hits.isNotEmpty() && now - found.last > 4000) return finish(v)
+                v.evaluateJavascript(play, null)
+                main.postDelayed(this, 1500)
+            }
+        }
+        main.post {
+            runCatching {
+                view = web(found).also { v ->
+                    v.layout(0, 0, 1280, 800)           // 没有显示在屏幕上：给它一个窗口大小，不然有的播放器不开始
+                    v.settings.mediaPlaybackRequiresUserGesture = false
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) WebViewCompat.setAudioMuted(v, true)
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))        // 播放器常常在别的网站的框架里
+                        WebViewCompat.addDocumentStartJavaScript(v, "(() => { let n = 0; const t = setInterval(() => { $play; if (++n > 15) clearInterval(t) }, 1500) })()", setOf("*"))
+                    v.loadUrl(url)
+                }
+                main.postDelayed(look, 2500)
+            }.onFailure {
+                Log.w("VideoDL", "网页组件用不了", it)
+                done.countDown()
+            }
+        }
+        done.await(timeoutMs + 5_000, TimeUnit.MILLISECONDS)
+        val ua = CountDownLatch(1)
+        var agent = ""
+        main.post {
+            main.removeCallbacks(look)
+            val v = view
+            view = null
+            runCatching { v?.run { agent = settings.userAgentString; stopLoading(); destroy() } }
+            ua.countDown()
+        }
+        ua.await(2, TimeUnit.SECONDS)
+        watching = ""
+        val page = runCatching { JSONObject(out) }.getOrNull() ?: JSONObject()
+        Log.i("VideoDL", "后台打开网页找视频：「${page.optString("title").take(40)}」${page.optString("html").length} 字，${found.hits.size} 个地址，${System.currentTimeMillis() - t0} 毫秒")
+        page.put("ua", agent).put("drm", found.drm).put("hits", JSONArray().apply { synchronized(found.hits) { found.hits.values.forEach { put(it) } } }).toString()
+    }
+
+    /** 看网页请求了什么。在网页组件自己的线程里被叫 */
+    private class Hunter : Client() {
+        val hits: MutableMap<String, JSONObject> = java.util.Collections.synchronizedMap(LinkedHashMap())
+        @Volatile var last = 0L
+        @Volatile var drm = false
+
+        override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+            val name = r.url.path.orEmpty().lowercase().substringAfterLast('/')
+            val ext = name.substringAfterLast('.', "")
+            fun header(k: String) = r.requestHeaders.entries.firstOrNull { it.key.equals(k, true) }?.value.orEmpty()
+            if (r.method == "POST" && LICENSE.containsMatchIn(r.url.toString())) drm = true
+            if (ext in SEGMENTS) return nothing()
+            // 没有后缀的视频地址：<video> 请求时总是带着 Range
+            if (ext in VIDEOS || !r.isForMainFrame && header("Range").startsWith("bytes=") && ext !in setOf("js", "css", "json")) {
+                val key = "${r.url.host}${r.url.path}"
+                if (hits.size < 60 && key !in hits) {
+                    hits[key] = JSONObject().put("url", r.url.toString()).put("referer", header("Referer"))
+                    last = System.currentTimeMillis()
+                }
+                return nothing()
+            }
+            return super.shouldInterceptRequest(v, r)
+        }
+
+        /** 网页想打开别的 App（intent://、market://）：不理它 */
+        override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest) = r.url.scheme !in setOf("http", "https")
+    }
+
+    /** 只要网页本身，图片、视频、字体都不下 */
+    private open class Client : WebViewClient() {
+        override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+            val path = r.url.path.orEmpty().lowercase()
+            return if (!r.isForMainFrame && SKIP.any { path.endsWith(it) }) WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))) else null
+        }
+
+        override fun onRenderProcessGone(v: WebView, d: RenderProcessGoneDetail) = true     // 网页进程崩了也别把 App 带走
+    }
+
+    private fun open(url: String): WebView = web(Client()).apply {
+        // 和浏览器里的「桌面版网站」一样：手机版网页会跳到分享页，那里没有要的数据
+        val chrome = Regex("Chrome/(\\d+)").find(WebSettings.getDefaultUserAgent(ctx))?.groupValues?.get(1) ?: "120"
+        settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chrome.0.0.0 Safari/537.36"
+        loadUrl(url)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun web(client: WebViewClient): WebView = WebView(ctx).apply {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.blockNetworkImage = true
+        webViewClient = client
+    }
+
+    companion object {
+        /** 正在后台打开哪个网页找视频（卡片上说一声，要等一会儿） */
+        var watching by mutableStateOf("")
+            private set
+        private val hunting = Any()         // 一次只找一个网页；和上面的 fetch 不共用，抖音不用等它
+        private val SKIP = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".mp4", ".mp3", ".m4a", ".woff", ".woff2", ".ttf")
+        private val VIDEOS = setOf("m3u8", "mpd", "mp4", "m4v", "webm", "flv", "mov", "mkv")
+        private val SEGMENTS = setOf("ts", "m4s", "m4f", "cmfv", "cmfa", "aac", "key", "vtt")
+        private val LICENSE = Regex("widevine|playready|fairplay|/license|licen[cs]e[_-]?server|/drm[/?]|getlicense", RegexOption.IGNORE_CASE)
+
+        /** 视频不给它：播放器报个错就停了 */
+        private fun nothing() = WebResourceResponse("text/plain", "utf-8", 403, "Blocked", mapOf("Access-Control-Allow-Origin" to "*"), ByteArrayInputStream(ByteArray(0)))
+    }
+}

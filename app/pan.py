@@ -1,6 +1,6 @@
 """网盘部分：和后台的网盘下载引擎（pan-engine.exe，Go 编写，源码在 pan/）通信。
 
-引擎负责百度网盘、夸克网盘、123云盘、Mega 的分享解析、扫码登录和多连接下载（原 PanDL 网盘下载器的核心），
+引擎负责百度网盘、夸克网盘、123云盘、Mega、PikPak 的分享解析、扫码登录和多连接下载（原 PanDL 网盘下载器的核心），
 还有磁力链接 / BT 种子（打开 = 取种子信息、列文件，一个种子一个下载任务）；
 这里只把界面的操作转成请求，把引擎推来的任务变化、进度转成 Qt 信号。
 
@@ -31,25 +31,30 @@ OLD_PANDL_DIR = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'
 
 # 平台 ID → 名称（顺序就是界面里的顺序）
 PROVIDERS = {'baidu': '百度网盘', 'quark': '夸克网盘', 'pan123': '123云盘', 'mega': 'Mega',
+             'pikpak': 'PikPak',            # 2.8.0：图片、音频、短视频不用登录，别的登录后先转存再下
              'torrent': 'BT 种子',          # 磁力链接 / .torrent（2.7.0）
              'telegram': 'Telegram'}       # Telegram 频道也由这个引擎解析和下载（界面在 tg_ui.py）
-LOGIN_PROVIDERS = ('baidu', 'quark', 'pan123')       # Mega 不需要登录
+LOGIN_PROVIDERS = ('baidu', 'quark', 'pan123', 'pikpak')        # Mega 不需要登录
+BROWSER_LOGIN = ('pikpak',)                 # 在浏览器里授权登录的，别的都是手机扫码
 PROVIDER_BY_NAME = {v: k for k, v in PROVIDERS.items()}
 
 # 网盘分享链接的网址（和 pan/internal/share/detect.go 一致）：这些链接交给网盘引擎，不交给视频解析
 _PAN_URL_RE = re.compile(
-    r'^(?:https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|share/|wap/)|pan\.quark\.cn/s/'
+    r'^(?:https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|p/s/|share/|wap/)|pan\.quark\.cn/s/'      # p/s/：二维码、新版 App
     r'|(?:www\.)?(?:123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com)/s/'
-    r'|\d+\.share\.123pan\.cn/|mega\.(?:nz|co\.nz|io)/)'
+    r'|\d+\.share\.123pan\.cn/|mega\.(?:nz|co\.nz|io)/|(?:www\.)?mypikpak\.(?:com|net)/s/)'
     r'|magnet:\?|https?://[^?#\s]+\.torrent(?:[?#]|$))', re.I)
 _PAN_TEXT_RE = re.compile(
     r'(?:pan|yun)\.baidu\.com/|pan\.quark\.cn/s/|123pan\.c(?:om|n)|123684\.com|123865\.com|123912\.com|123592\.com'
-    r'|mega\.(?:nz|co\.nz|io)/|magnet:\?|\.torrent\b', re.I)
+    r'|mega\.(?:nz|co\.nz|io)/|mypikpak\.(?:com|net)/s/|magnet:\?|\.torrent\b', re.I)
 # 磁力链接（剪贴板提示用；识别和提取码这些都交给引擎）
 _MAGNET_RE = re.compile(r'magnet:\?[^\s"\'<>，。；！？、（）【】《》「」]+', re.I)
 
 # 任务状态（和引擎一致）
 QUEUED, RUNNING, PAUSED, COMPLETED, FAILED = 'queued', 'running', 'paused', 'completed', 'failed'
+
+# 发这些请求之前先看一眼系统代理有没有变（刚打开 VPN 就来点「重试」的很常见）
+_NET_METHODS = {'openShare', 'addShareTasks', 'resume', 'resumeMany', 'resumeAll', 'retryFailed', 'refreshAccount'}
 
 
 def is_pan_url(url):
@@ -130,6 +135,7 @@ class Engine(QObject):
         self._stopping = False
         self._restarts = 0
         self._download_dir = ''
+        self.before_net = None       # 见 _NET_METHODS：窗口把「代理变了就告诉引擎」的函数放在这里
         self._message.connect(self._dispatch)
 
     # ---------------------------------------------------------------- 启动 / 停止
@@ -179,6 +185,8 @@ class Engine(QObject):
     # ---------------------------------------------------------------- 请求
     def call(self, method, params=None, callback=None):
         """发请求，返回请求编号（可用 cancel 取消）。callback(result, error) 在界面线程里调用。"""
+        if method in _NET_METHODS and self.before_net is not None:
+            self.before_net()
         rid = next(self._ids)
         if callback is not None:
             self._callbacks[rid] = callback

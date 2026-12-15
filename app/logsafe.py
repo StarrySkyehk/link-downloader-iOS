@@ -18,6 +18,7 @@ _NAMES = (
     'sessdata', 'bili_jct', 'dedeuserid', 'dedeuserid__ckmd5', 'buvid3', 'buvid4', 'sid',
     'sessionid', 'sessionid_ss', 'sid_tt', 'sid_guard', 'ttwid', 'passport_csrf_token', 'ct0', 'kuaishou.web.cp.api_st',
     'sapisid', 'apisid', 'hsid', 'ssid', 'login_info', 'bduss', 'bduss_bfess', 'stoken', '__puus', '__pus',
+    'bdstoken', 'sekey', 'randsk', 'st', 'uniid',       # 网盘接口的网址里带的（百度、夸克、123云盘）
 )
 _PARAM = re.compile(r'(?i)(?<![\w.\-])(' + '|'.join(re.escape(n) for n in sorted(_NAMES, key=len, reverse=True))
                     + r'|__secure-[\w\-]+)=([^&;\s\'"<>#]+)')

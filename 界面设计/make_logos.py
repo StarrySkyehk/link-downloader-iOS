@@ -10,6 +10,8 @@
 - 夸克网盘：pan.quark.cn 页脚的官方单色矢量 logo（quark_footer.svg，取左边的云朵图标，不要文字；
   和页头彩色 logo quark_header.png 是同一个形状）
 - Mega：mega.io 官网的 logo（mega_logo.svg：红色圆 + 白色 M，单色版里 M 镂空）
+- PikPak：分享页（mypikpak.com/s/…）脚本里的官方矢量 logo（pikpak_logo.svg，只取左边的盒子脸，不要文字；眼睛和嘴镂空）
+- 视频号：分享链接的网页预览页（channels.weixin.qq.com/finder-preview）的官方矢量图标 favicon.svg（weixin_channels.svg）
 - 百度网盘、123云盘：官网只有位图（baidupan_logo.png 三个交错的圆环、pan123_favicon.ico 圆角方块里的「123」），
   这里按位图量好尺寸，用几何图形重画成矢量（三个圆环 + 连接带；圆角方块镂空出「123」）
 logo 是各平台的商标，这里只用来标识对应平台的分区。
@@ -115,6 +117,16 @@ def mega_logo():
     return re.findall(r'<path[^>]*\sd="([^"]+)"', svg)[:2], True, 'mega.io 官网 logo（mega.svg，M 镂空）'
 
 
+def pikpak_logo():
+    svg = read('pikpak_logo.svg')
+    return re.findall(r'<path[^>]*\sd="([^"]+)"', svg)[:1], True, 'mypikpak.com 分享页的官方矢量 logo（盒子脸，眼睛和嘴镂空）'
+
+
+def channels_logo():
+    svg = read('weixin_channels.svg')
+    return re.findall(r'<path[^>]*\sd="([^"]+)"', svg)[:1], True, 'channels.weixin.qq.com 网页预览页的官方图标（favicon.svg）'
+
+
 def path_d(path):
     """QPainterPath → SVG 路径字符串。"""
     out, i, n = [], 0, path.elementCount()
@@ -181,10 +193,12 @@ LOGOS = {
     'brand_youtube': youtube_logo,
     'brand_douyin': lambda: simple_icon('tiktok', 'TikTok / 抖音'),
     'brand_kuaishou': kuaishou_logo,
+    'brand_channels': channels_logo,
     'brand_baidupan': baidupan_logo,
     'brand_quark': quark_logo,
     'brand_123pan': pan123_logo,
     'brand_mega': mega_logo,
+    'brand_pikpak': pikpak_logo,
     'brand_telegram': lambda: simple_icon('telegram', 'Telegram'),
 }
 

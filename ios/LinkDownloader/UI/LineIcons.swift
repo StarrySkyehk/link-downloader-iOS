@@ -27,6 +27,8 @@ enum LineIcons {
     static let x = "x"
     static let pause = "pause"
     static let play = "play"
+    static let stop = "stop"
+    static let record = "record"
     static let trash = "trash"
     static let more = "more"
     static let sun = "sun"
@@ -37,6 +39,7 @@ enum LineIcons {
     static let scissors = "scissors"
     static let image = "image"
     static let danmaku = "danmaku"
+    static let qr = "qr"
     static let subtitles = "subtitles"
     static let fileText = "file_text"
     static let logOut = "log_out"
@@ -46,11 +49,13 @@ enum LineIcons {
     static let checkCircle = "check_circle"
     static let playCircle = "play_circle"
     static let refresh = "refresh"
+    static let grid = "grid"
     static let list = "list"
     static let magnet = "magnet"
     static let clipboard = "clipboard"
     static let copy = "copy"
     static let globe = "globe"
+    static let signal = "signal"
     static let bell = "bell"
     static let cube = "cube"
     static let user = "user"
@@ -98,16 +103,18 @@ enum LineIcons {
     static let brandYoutube = "brand_youtube"
     static let brandDouyin = "brand_douyin"
     static let brandKuaishou = "brand_kuaishou"
+    static let brandChannels = "brand_channels"
     static let brandBaidupan = "brand_baidupan"
     static let brandQuark = "brand_quark"
     static let brand123pan = "brand_123pan"
     static let brandMega = "brand_mega"
+    static let brandPikpak = "brand_pikpak"
     static let brandTelegram = "brand_telegram"
 
     /// 新建分区时可以选的图标（和电脑版同一个图标库）
     static let sectionIcons: [String] = ["folder", "star", "heart", "bookmark", "music", "film", "tv", "game", "camera", "mic", "book", "cap", "news", "code", "palette", "sparkle", "trophy", "gift", "smile", "paw", "leaf", "flame", "coffee", "food", "dumbbell", "plane", "car", "home", "globe", "moon_star"]
 
-    static let knownNames: Set<String> = ["plus", "menu", "arrow_left", "arrow_up", "arrow_down", "folder", "clock", "eye_off", "download", "cloud", "cloud_up", "settings", "search", "zoom_in", "zoom_out", "rotate", "chevron_down", "chevron_up", "chevron_right", "chevron_left", "check", "x", "pause", "play", "trash", "more", "sun", "moon", "monitor", "sidebar", "external", "scissors", "image", "danmaku", "subtitles", "file_text", "log_out", "help", "info", "alert", "check_circle", "play_circle", "refresh", "list", "magnet", "clipboard", "copy", "globe", "bell", "cube", "user", "lock", "link", "film", "tv", "keyboard", "type", "chat", "heart", "github", "edit", "folder_move", "folder_plus", "star", "music", "game", "book", "camera", "cap", "bookmark", "coffee", "plane", "dumbbell", "food", "paw", "palette", "code", "mic", "leaf", "flame", "gift", "home", "car", "smile", "sparkle", "trophy", "news", "moon_star", "brand_bilibili", "brand_x", "brand_youtube", "brand_douyin", "brand_kuaishou", "brand_baidupan", "brand_quark", "brand_123pan", "brand_mega", "brand_telegram"]
+    static let knownNames: Set<String> = ["plus", "menu", "arrow_left", "arrow_up", "arrow_down", "folder", "clock", "eye_off", "download", "cloud", "cloud_up", "settings", "search", "zoom_in", "zoom_out", "rotate", "chevron_down", "chevron_up", "chevron_right", "chevron_left", "check", "x", "pause", "play", "stop", "record", "trash", "more", "sun", "moon", "monitor", "sidebar", "external", "scissors", "image", "danmaku", "qr", "subtitles", "file_text", "log_out", "help", "info", "alert", "check_circle", "play_circle", "refresh", "grid", "list", "magnet", "clipboard", "copy", "globe", "signal", "bell", "cube", "user", "lock", "link", "film", "tv", "keyboard", "type", "chat", "heart", "github", "edit", "folder_move", "folder_plus", "star", "music", "game", "book", "camera", "cap", "bookmark", "coffee", "plane", "dumbbell", "food", "paw", "palette", "code", "mic", "leaf", "flame", "gift", "home", "car", "smile", "sparkle", "trophy", "news", "moon_star", "brand_bilibili", "brand_x", "brand_youtube", "brand_douyin", "brand_kuaishou", "brand_channels", "brand_baidupan", "brand_quark", "brand_123pan", "brand_mega", "brand_pikpak", "brand_telegram"]
 
     static func named(_ name: String?) -> String {
         guard let name, knownNames.contains(name) else { return folder }

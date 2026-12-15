@@ -33,21 +33,23 @@ import kotlin.concurrent.thread
 /** files：任务里有几个文件（BT 种子把勾选的文件合成一个任务）；0 = 就是一个文件 */
 data class PanTask(val id: String, val provider: String, val name: String, val saveDir: String, val filePath: String,
                    val size: Long, val downloaded: Long, val status: String, val phase: String, val error: String,
-                   val speed: Long, val eta: Long, val verified: String, val files: Int = 0) {
+                   val speed: Long, val eta: Long, val verified: String, val files: Int = 0,
+                   val needLogin: Boolean = false,          // 失败是因为没登录、登录失效
+                   val retryAt: Long = 0) {                 // 失败了，引擎到这个时间自己再试（0 = 不会再试）
     val active get() = status == "running" || status == "queued"
 
     companion object {
         fun from(o: JSONObject) = PanTask(o.optString("id"), o.optString("provider"), o.optString("name"),
             o.optString("saveDir"), o.optString("filePath"), o.optLong("size", -1), o.optLong("downloaded"),
             o.optString("status"), o.optString("phase"), o.optString("error"), o.optLong("speed"), o.optLong("eta", -1),
-            o.optString("verified"), o.optInt("files"))
+            o.optString("verified"), o.optInt("files"), o.optBoolean("needLogin"), o.optLong("retryAt"))
     }
 }
 
 /**
  * 网盘下载引擎：和电脑版是同一个 Go 程序（源码在项目根目录的 pan/），编译成 libpanengine.so 随 App 安装。
  * App 启动它，通过标准输入 / 输出一行一个 JSON 通信（协议见 pan/cmd/pan-engine/main.go）。
- * 负责百度网盘、夸克网盘、123云盘、Mega 的分享解析、扫码登录和多连接下载；文件直接写进「下载/链接解析下载器/网盘」。
+ * 负责百度网盘、夸克网盘、123云盘、Mega、PikPak 的分享解析、扫码登录和多连接下载；文件直接写进「下载/链接解析下载器/网盘」。
  * 数据（任务列表、加密的账号）在 App 私有目录 files/pan，加密密钥由 Android Keystore 保管。
  */
 object PanEngine {
@@ -77,6 +79,8 @@ object PanEngine {
     var onReady: (() -> Unit)? = null
 
     val activeCount get() = tasks.values.count { it.active }
+    /** 断网、服务器忙失败了的，引擎等几秒到一分钟自己再试（一共 3 次） */
+    val retrying get() = tasks.values.any { it.status == "failed" && it.retryAt > 0 }
 
     fun updateSettings(o: JSONObject) { settings = o }
 

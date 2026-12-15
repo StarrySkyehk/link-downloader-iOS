@@ -17,6 +17,7 @@ import (
 	"pandl/internal/account"
 	"pandl/internal/config"
 	"pandl/internal/core"
+	"pandl/internal/engine"
 	"pandl/internal/provider/telegram"
 	"pandl/internal/queue"
 	"pandl/internal/share"
@@ -178,9 +179,12 @@ type params struct {
 	ID         string           `json:"id"`
 	IDs        []string         `json:"ids"`
 	DeleteFile bool             `json:"deleteFile"`
+	Force      bool             `json:"force"`
 	Code       string           `json:"code"`
 	Settings   *config.Settings `json:"settings"`
 	Request    int64            `json:"request"`
+	Sizes      []int64          `json:"sizes"`
+	Folders    int              `json:"folders"`
 	// Telegram
 	URL      string `json:"url"`
 	Kind     string `json:"kind"`
@@ -208,7 +212,7 @@ var inline = map[string]bool{
 	"ping": true, "cancel": true, "detect": true, "closeShare": true, "accounts": true, "logout": true,
 	"listTasks": true, "pause": true, "resume": true, "pauseMany": true, "resumeMany": true,
 	"pauseAll": true, "resumeAll": true, "clearCompleted": true, "retryFailed": true,
-	"getSettings": true, "saveSettings": true, "pendingCaptchas": true, "submitCaptcha": true, "cancelCaptcha": true,
+	"getSettings": true, "saveSettings": true, "pendingCaptchas": true, "submitCaptcha": true, "cancelCaptcha": true, "refreshCaptcha": true,
 	"debugStacks": true, "tgStatus": true, "tgConfig": true, "tgLoginState": true, "tgCancelLogin": true, "tgDetect": true, "tgClose": true,
 }
 
@@ -253,7 +257,11 @@ func (s *server) reply(id int64, res any, err error) {
 		return
 	}
 	if err != nil {
-		msg := err.Error()
+		shown := engine.Friendly(err)
+		if shown != err {
+			log.Printf("网络出错：%v", err)
+		}
+		msg := shown.Error()
 		if errors.Is(err, context.Canceled) {
 			msg = "已取消"
 		}
@@ -297,6 +305,8 @@ func (s *server) dispatch(ctx context.Context, method string, p params) (any, er
 		return nil, nil
 	case "downloadNote":
 		return c.ShareDownloadNote(p.SessionID)
+	case "stageNote":
+		return c.ShareStageNote(ctx, p.SessionID, p.Sizes, p.Folders)
 
 	// 账号
 	case "accounts":
@@ -307,8 +317,8 @@ func (s *server) dispatch(ctx context.Context, method string, p params) (any, er
 		return c.PollQRLogin(ctx, p.Provider, p.QRID)
 	case "loginToken":
 		return c.LoginWithToken(ctx, p.Provider, p.Token)
-	case "refreshAccount":
-		return c.RefreshAccount(ctx, p.Provider)
+	case "refreshAccount": // 问网盘登录还有没有效（expired）；10 分钟内问过的不再问，force 除外
+		return c.RefreshAccount(ctx, p.Provider, p.Force)
 	case "logout":
 		return nil, c.Logout(p.Provider)
 
@@ -351,6 +361,8 @@ func (s *server) dispatch(ctx context.Context, method string, p params) (any, er
 		return nil, c.SubmitCaptcha(p.ID, p.Code)
 	case "cancelCaptcha":
 		return nil, c.CancelCaptcha(p.ID)
+	case "refreshCaptcha":
+		return nil, c.RefreshCaptcha(p.ID)
 	}
 	if strings.HasPrefix(method, "tg") {
 		return s.telegram(ctx, method, p)
@@ -364,9 +376,9 @@ func (s *server) telegram(ctx context.Context, method string, p params) (any, er
 	switch method {
 	case "tgStatus":
 		return t.Status(), nil
-	case "tgConfig": // 连接 Telegram 用的代理（界面算好的：自己填的代理，或者系统代理）
+	case "tgConfig": // 连接 Telegram 和国外网盘（Mega、PikPak）用的代理（界面算好的：自己填的代理，或者系统代理）
 		t.SetProxy(p.Proxy)
-		return nil, nil
+		return nil, engine.SetAbroadProxy(p.Proxy)
 	case "tgSetApi":
 		if err := t.SetAPI(ctx, p.APIID, p.APIHash); err != nil {
 			return nil, err

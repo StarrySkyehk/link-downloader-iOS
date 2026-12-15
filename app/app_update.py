@@ -4,7 +4,7 @@
 所以不看发布的标签，而是看附件文件名里的版本号：
   LinkDownloader-2.1.1-android.apk / LinkDownloader-2.1.0-windows-setup.exe / LinkDownloader-2.1.0-windows.zip
 
-发布说明的格式约定（README「发布流程」里也写了）：
+发布说明的格式约定（使用文档/开发说明.md「发布流程」里也写了）：
 
     ## 更新内容
     ### 新功能
@@ -19,15 +19,22 @@
 更新窗口按「新功能 / 改进 / 修复」分组显示，各端只显示自己的和通用的条目。格式不符时退回显示普通列表。
 """
 import hashlib
+import http.client
 import json
 import os
 import re
+import ssl
+import time
+import urllib.error
 import urllib.request
 
 from . import APP_VERSION
 
 REPO = 'MoyerZhang-Claude/link-downloader'
 RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
+# 下载镜像：发布正式版时 GitHub 会自动把安装包同步过去（.github/workflows/r2-release.yml），文件名一样。
+# 只有完整的文件地址能打开；刚发布的几分钟里可能还没有新版本
+MIRROR = 'https://dl.moyerzhang.com/'
 _API = f'https://api.github.com/repos/{REPO}/releases/latest'
 
 _ASSET = {
@@ -104,12 +111,15 @@ def parse_notes(body, platform):
 
 def parse_release(data, platform, current=APP_VERSION):
     """从 GitHub API 返回的发布信息里找这个平台比 current 新的版本。没有新版返回 None。
-    返回 {'version', 'page', 'download', 'notes', 'sections', 'published', 'size', 'digest', 'name'}：
+    返回 {'version', 'page', 'download', 'notes', 'sections', 'published', 'size', 'digest', 'name', 'mirror', 'mirror_zip'}：
     sections 是分好组的更新内容（见 parse_notes），published 发布时间（ISO 格式），
-    size 安装包字节数，digest 安装包的 sha256（GitHub 给的，没有就是空），name 安装包文件名。"""
+    size 安装包字节数，digest 安装包的 sha256（GitHub 给的，没有就是空），name 安装包文件名，
+    mirror 镜像上同一个安装包的地址，mirror_zip 镜像上免安装版的地址（这次发布没有免安装版就是空）。"""
     rx = _ASSET[platform]
     best, asset = None, None
+    names = set()
     for a in data.get('assets') or []:
+        names.add(a.get('name') or '')
         m = rx.match(a.get('name') or '')
         if not m:
             continue
@@ -121,11 +131,13 @@ def parse_release(data, platform, current=APP_VERSION):
         return None
     digest = asset.get('digest') or ''
     body = data.get('body') or ''
+    zip_name = f'LinkDownloader-{best}-windows.zip'
     return {'version': best, 'page': data.get('html_url') or RELEASES_PAGE,
             'download': asset.get('browser_download_url') or '', 'notes': body[:4000],
             'sections': parse_notes(body, platform), 'published': data.get('published_at') or '',
             'size': int(asset.get('size') or 0), 'digest': digest[7:].lower() if digest.startswith('sha256:') else '',
-            'name': asset.get('name') or ''}
+            'name': asset['name'], 'mirror': MIRROR + asset['name'],
+            'mirror_zip': MIRROR + zip_name if platform == 'windows' and zip_name in names else ''}
 
 
 def _opener(proxy=''):
@@ -143,6 +155,10 @@ def check(platform, current=APP_VERSION, timeout=10, proxy='', repo=REPO):
     with _opener(proxy).open(req, timeout=timeout) as r:
         data = json.load(r)
     return parse_release(data, platform, current)
+
+
+class BadPackage(RuntimeError):
+    """下载的安装包和 GitHub 给的校验值对不上"""
 
 
 def _sha256(path):
@@ -170,29 +186,119 @@ def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, p
             return path
     except OSError:
         pass
-    part = path + '.part'
-    h = hashlib.sha256()
+    # 每次下载各写各的文件：取消以后线程可能还卡在连接那一步，这时换个地方重新下，两次不能互相清空、互相删掉
+    part = f'{path}.{time.time_ns()}.part'
     req = urllib.request.Request(rel['download'], headers={'User-Agent': 'LinkDownloader-update'})
+
+    def check_cancel():
+        if cancelled and cancelled():
+            raise InterruptedError('已取消')
     try:
-        with _opener(proxy).open(req, timeout=timeout) as r, open(part, 'wb') as f:
-            total = int(r.headers.get('Content-Length') or 0) or rel.get('size') or 0
-            done = 0
-            while chunk := r.read(256 * 1024):
-                if cancelled and cancelled():
-                    raise InterruptedError('已取消')
-                f.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                if progress and total:
-                    progress(min(1.0, done / total))
-        if h.hexdigest().lower() != rel['digest']:
+        with _opener(proxy).open(req, timeout=timeout) as r:
+            check_cancel()
+            with open(part, 'wb') as f:
+                total = int(r.headers.get('Content-Length') or 0) or rel.get('size') or 0
+                done = shown = 0
+                while chunk := r.read1(256 * 1024):     # read1：来了多少先给多少，网速很慢时取消也能马上停
+                    check_cancel()
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress and total and (done - shown >= total / 1000 or done >= total):
+                        shown = done
+                        progress(min(1.0, done / total))
+        if _sha256(part) != rel['digest']:              # 从磁盘上读回来核对：要运行的就是这个文件
             raise RuntimeError('下载的安装包校验不通过（可能没下完整，或者被改动过），已经删除、没有运行。可以重试，或到下载页下载')
         os.replace(part, path)
     except BaseException:
-        for x in (part, path):
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+RETRY_WAITS = (3, 6, 12, 20)       # 网络断了：隔这么多秒接着下；连着这几次都没有进展，才算失败
+RETRY_GOT = 256 * 1024             # 两次之间又下到这么多，就算有进展
+
+
+def _offline(e):
+    """是不是没连上、断了（等一下再试有用）。地址不对、存储空间不够这些，等多久都一样"""
+    from . import fastdl
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    return isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError, http.client.HTTPException, fastdl.Broken))
+
+
+def download_package(rel, folder, progress=None, cancelled=None, note=None, mirror=True, proxy='', timeout=20, connections=4):
+    """安卓版应用内更新：把安装包下载到 folder，核对 GitHub 给出的 sha256，返回文件路径。没有校验值的不下。
+
+    GitHub 和镜像先测一下速，从快的那个下；下着下着慢了、断了就换另一个，从断的地方接着下。上次没下完的（点了取消、
+    断网、软件被系统关掉）也接着下；已经下好、校验也对得上的直接用。校验不通过抛 BadPackage，文件删掉，重试时从头下。
+    progress(已下, 总共, 每秒)；note(话)：现在在做什么；mirror=False：只从 GitHub 下。取消时抛 InterruptedError。"""
+    from . import fastdl
+    name = rel.get('name') or ''
+    if not rel.get('download') or not name.endswith(('.apk', '.ipa')):
+        raise RuntimeError('这个版本没有可以直接下载的安装包，请到 GitHub 上看看')
+    if not rel.get('digest'):
+        raise RuntimeError('GitHub 没有给出这个安装包的校验值，没法核对有没有下坏，请用浏览器下载')
+    say = note or (lambda text: None)
+    report = progress or (lambda done, total, speed: None)
+    stop = cancelled or (lambda: False)
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, re.sub(r'[^\w.\-]', '_', name))
+    part, state = path + '.part', path + '.part.vdstate'
+    try:
+        if os.path.exists(path) and _sha256(path) == rel['digest']:
+            report(os.path.getsize(path), os.path.getsize(path), 0)
+            return path
+    except OSError:
+        pass
+    done, total = fastdl.saved_progress(part, state)
+    if done:
+        report(done, total, 0)          # 接着下：还没连上之前，进度也从原来的地方开始显示
+    opener = _opener(proxy)
+
+    def urlopen(url, headers):
+        return opener.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+    headers = {'User-Agent': 'LinkDownloader-update', 'Accept-Encoding': 'identity'}
+    urls = [rel['download']] + ([rel['mirror']] if mirror and rel.get('mirror') else [])
+    waits = list(RETRY_WAITS)
+    while True:
+        had = fastdl.saved_progress(part, state)[0]
+        try:
+            if len(urls) > 1:
+                say('正在挑快的下载地址')
+                urls = fastdl.rank_urls(urls, headers, urlopen, is_cancelled=stop)
+                if stop():
+                    raise InterruptedError('已取消')
+            say('正在连接')
+            fastdl.FastDownloader(list(urls), headers, part, urlopen, on_progress=report, is_cancelled=stop,
+                                  connections=connections, total_hint=rel.get('size') or 0, state_path=state, spread=1,
+                                  on_stall=lambda: say('网络没有反应，正在重新连接')).run()
+            break
+        except fastdl.Cancelled:
+            raise InterruptedError('已取消') from None
+        except Exception as e:  # noqa: BLE001
+            moved = fastdl.saved_progress(part, state)[0] - had >= RETRY_GOT
+            if moved:
+                waits = list(RETRY_WAITS)       # 有进展：次数重新算（一路上断断续续的也能下完）
+            # 下到了东西以后才说 403、404：多半是 GitHub 跳转过去的临时地址过期了，重新要一个就能接着下
+            if not waits or not (_offline(e) or moved and isinstance(e, urllib.error.HTTPError)):
+                raise
+        say('网络断了，等一下接着下')
+        until = time.monotonic() + waits.pop(0)
+        while time.monotonic() < until:
+            if stop():
+                raise InterruptedError('已取消')
+            time.sleep(0.1)
+    say('正在核对')
+    if _sha256(part) != rel['digest']:          # 从磁盘上读回来核对：要安装的就是这个文件
+        for p in (part, state):
             try:
-                os.remove(x)
+                os.remove(p)
             except OSError:
                 pass
-        raise
+        raise BadPackage('下载的安装包核对不通过（没下完整，或者中途被改动过），已经删掉。请重试，会从头下载')
+    os.replace(part, path)
     return path

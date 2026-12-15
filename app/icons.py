@@ -59,6 +59,8 @@ BODIES = {
     'x': '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
     'pause': '<path d="M9 6.5v11M15 6.5v11"/>',
     'play': '<path d="M8.5 6v12l9.5-6z"/>',
+    'stop': '<rect x="7" y="7" width="10" height="10" rx="2" fill="{c}"/>',
+    'record': '<circle cx="12" cy="12" r="8.5"/>' + _dots((12, 12), r=3.6),
     'trash': '<path d="M4.5 7h15M10 11v5.5M14 11v5.5M6.5 7l.8 11.3a1.8 1.8 0 0 0 1.8 1.7h5.8a1.8 1.8 0 0 0 1.8-1.7'
              'L17.5 7M9 7V5.5A1.5 1.5 0 0 1 10.5 4h3A1.5 1.5 0 0 1 15 5.5V7"/>',
     'more': _dots((6, 12), (12, 12), (18, 12), r=1.4),
@@ -74,6 +76,8 @@ BODIES = {
     'image': '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.7"/>'
              '<path d="m20.5 15.5-4.8-4.8L5.5 19.5"/>',
     'danmaku': '<path d="M4 6.5h8.5M15.5 6.5h4.5M7.5 12h12.5M4 17.5h6M13 17.5h4"/>',
+    'qr': '<rect x="4" y="4" width="6" height="6" rx="1.2"/><rect x="14" y="4" width="6" height="6" rx="1.2"/>'
+          '<rect x="4" y="14" width="6" height="6" rx="1.2"/><path d="M14 14h2.5v2.5M20 14v2.5M14 20h2.5M19.5 19.5h.5"/>',
     'subtitles': '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 15h3.5M13 15h4M7 11.5h6.5M16 11.5h1"/>',
     'file_text': '<path d="M13.5 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8.5z"/>'
                  '<path d="M13.5 3.5v5h5M9 13h6M9 16.5h4"/>',
@@ -85,6 +89,8 @@ BODIES = {
     'check_circle': '<circle cx="12" cy="12" r="8.5"/><path d="m8.4 12.3 2.5 2.5 4.8-5"/>',
     'play_circle': '<circle cx="12" cy="12" r="8.5"/><path d="M10.2 8.8v6.4l5-3.2z"/>',
     'refresh': '<path d="M19.5 12a7.5 7.5 0 1 1-2.3-5.4M19.5 4.5v4.2h-4.2"/>',
+    'grid': '<rect x="4" y="5" width="7" height="6" rx="1.5"/><rect x="13" y="5" width="7" height="6" rx="1.5"/>'
+            '<rect x="4" y="13.5" width="7" height="6" rx="1.5"/><rect x="13" y="13.5" width="7" height="6" rx="1.5"/>',
     'list': '<path d="M9 6.5h11M9 12h11M9 17.5h11"/>' + _dots((4.8, 6.5), (4.8, 12), (4.8, 17.5), r=1.1),
     # 磁铁（磁力链接 / BT 种子）：开口朝上的马蹄形，两极各一道横线
     'magnet': '<path d="M5 3.5h4.5v7.5a2.5 2.5 0 0 0 5 0V3.5H19V11a7 7 0 0 1-14 0z"/><path d="M5 7.5h4.5M14.5 7.5H19"/>',
@@ -94,6 +100,7 @@ BODIES = {
             '<path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
     'globe': '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.5 3.4 5.3 3.4 8.5s-1 6-3.4 8.5'
              'c-2.4-2.5-3.4-5.3-3.4-8.5s1-6 3.4-8.5z"/>',
+    'signal': '<path d="M5 19v-3.5M9.7 19v-6.5M14.3 19V9M19 19V5"/>',
     'bell': '<path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5zM10.2 20.5a2 2 0 0 0 3.6 0"/>',
     'cube': '<path d="M12 3.5 19.5 7.5v9L12 20.5 4.5 16.5v-9z"/><path d="M4.5 7.5 12 11.5l7.5-4M12 11.5v9"/>',
     'user': '<circle cx="12" cy="8.5" r="3.5"/><path d="M5.5 19.5a6.5 6.5 0 0 1 13 0"/>',

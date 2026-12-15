@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, pan, theme, ui
 from .config import (
-    BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
+    BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
 )
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
@@ -47,6 +47,16 @@ def _clear():
     w = QWidget()
     w.setObjectName('clear')
     return w
+
+
+def _empty(box):
+    """拿掉布局里的全部控件。deleteLater 要等事件循环才真的删：先藏起来，不会和新加的叠在一起"""
+    while box.count():
+        w = box.takeAt(0).widget()
+        if w:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
 
 
 class _Desc(QLabel):
@@ -131,6 +141,7 @@ class SettingsPanel(ui.Overlay):
         self.navs = {}
         self._page_list = list(PAGES)
         self._page_list.insert(len(self._page_list) - 1, ('cloud', '谷歌云盘', 'cloud'))
+        self._page_list.insert(len(self._page_list) - 1, ('help', '新手帮助', 'help'))
         for key, name, icon in self._page_list:
             n = NavItem(name, icon, height=36)
             n.clicked.connect(lambda _=False, k=key: self.show_page(k))
@@ -145,6 +156,7 @@ class SettingsPanel(ui.Overlay):
         body.addWidget(self.stack, 1)
         v.addLayout(body, 1)
         self.pages = {}
+        self._toggles = {}
         for key, _, _ in self._page_list:
             col = _clear()
             lay = QVBoxLayout(col)
@@ -167,23 +179,30 @@ class SettingsPanel(ui.Overlay):
 
     # ------------------------------------------------------------ 框架
     def open_at(self, page=None):
+        # 有的设置在别处也能改（输入框下面的「弹幕」「字幕」开关、保存位置，下载卡片上的提示）：换成现在的
+        for key, t in self._toggles.items():
+            if t.isChecked() != bool(getattr(self.s, key)):
+                t.set_now(bool(getattr(self.s, key)))
+        self.dir_desc.setText(self.s.download_dir)
         self.refresh_account()
         self.refresh_avatar()
         self.refresh_pan_accounts()
         self.refresh_tg_account()
         self.win.tg_refresh_status()
         self.refresh_pan_settings()
-        self.refresh_sites()
+        self.refresh_sites(check=False)
         self._refresh_cookie_hint()
         self._refresh_core_version()
-        if page:
-            self.show_page(page)
+        self.show_page(page or next(k for k, w in self.pages.items() if w is self.stack.currentWidget()))
         self.open()
 
     def show_page(self, key):
         for k, n in self.navs.items():
             n.setChecked(k == key)
         self.stack.setCurrentWidget(self.pages[key])
+        if key == 'network':
+            self._check_sites()
+            self._check_pans()
 
     def _section(self, lay, title, first=False):
         if not first:
@@ -208,12 +227,15 @@ class SettingsPanel(ui.Overlay):
         left = QVBoxLayout()
         left.setSpacing(3)
         t = _label(title, 'rowLabel')
+        # 上下各留一份弹性空间：小字隐藏后，标题和右边的控件对齐在一行的中间。
+        # 不能用 setAlignment(AlignVCenter)：那样按估计的高度排，小字超过两行时上下会被截掉
+        left.addStretch(1)
         left.addWidget(t)
         d = _Desc(desc if tip else '', status or ('' if tip else desc))
         d.title = t
         left.addWidget(d)
+        left.addStretch(1)
         h.addLayout(left, 1)
-        h.setAlignment(left, Qt.AlignVCenter)       # 小字隐藏后，标题和右边的控件对齐在一行的中间
         if control is not None:
             if isinstance(control, QWidget):
                 h.addWidget(control, 0, Qt.AlignVCenter)
@@ -226,7 +248,7 @@ class SettingsPanel(ui.Overlay):
         return d
 
     def _toggle(self, key, on_change=None):
-        t = Toggle(getattr(self.s, key))
+        t = self._toggles[key] = Toggle(getattr(self.s, key))
 
         def changed(on):
             setattr(self.s, key, on)
@@ -425,14 +447,19 @@ class SettingsPanel(ui.Overlay):
         self._row(lay, '每个文件的连接数', '直链格式（B站、抖音、YouTube、快手等大部分视频）一个文件同时用几条连接下载：'
                   '空闲的连接会分走别的连接剩下的部分、慢的连接自动被换下，能跑满带宽。1 = 只用一条连接',
                   self._spin('connections', 1, 32))
-        self._row(lay, '分片下载线程', '分片格式（HLS / DASH，如 X、部分 YouTube 格式）每个任务的并发连接数',
+        self._row(lay, '分片下载线程', '分片格式（HLS / DASH：很多小网站、网页里嗅探到的视频）每个任务同时下几片',
                   self._spin('fragment_threads', 1, 16))
         self._section(lay, '格式与封面')
-        self._row(lay, '编码偏好', '同一清晰度有多种编码时优先选哪种（YouTube、B站常见）',
+        self._row(lay, '编码偏好', '同一清晰度有多种编码时优先选哪种（YouTube、B站常见）。编码、码率、大小都写在清晰度选项里。\n'
+                  '· 画质优先：只比码率，选最高的，不管是什么编码\n'
+                  '· 指定某种编码：这个清晰度有它就选它，没有的按「兼容优先」选',
                   self._combo('codec_preference', CODEC_PREFERENCES.items(), 340))
         self._row(lay, '显示 HDR / 杜比视界版本', '打开后，清晰度列表里会多出 HDR、杜比视界版本（任何电脑都能下载；在支持 HDR 的'
                   '屏幕上看颜色更鲜艳，普通屏幕上可能偏灰）。关闭则只列普通版本。输入框下方的「HDR」开关也能切换',
                   self._toggle('show_hdr'))
+        self._row(lay, '抖音实况图', '图文帖里会动的图（实况），下载时每张另存一段同名的短视频。抖音只在网页版给这一部分，'
+                  '所以解析抖音图文时会在后台用 Edge / Chrome 打开一下那个帖子（没有窗口，不用登录），慢 2～5 秒；用不着就关掉',
+                  self._toggle('douyin_live'))
         self._row(lay, '同时保存封面', '下载视频时另存一张与视频同名的 JPG（也可以在输入框下方的「封面」开关切换）',
                   self._toggle('save_cover'))
         self._row(lay, '把封面写进视频文件', '资源管理器缩略图、播放器里直接显示封面', self._toggle('embed_cover'))
@@ -441,7 +468,7 @@ class SettingsPanel(ui.Overlay):
         self._row(lay, '同时下载的文件数', '网盘分享里的文件同时下载几个', self._pan_spin('maxConcurrent', 1, 20))
         self._row(lay, '每个文件的连接数', '多条连接一起下，能跑满带宽（百度网盘非会员会自动只用 1 条，避免被限速）',
                   self._pan_spin('connsPerTask', 1, 64))
-        self._row(lay, '限速', '所有网盘下载加起来的速度上限', self._pan_spin('speedLimitKB', 0, 1_000_000, 130, ' KB/s'),
+        self._row(lay, '限速', '网盘、种子、Telegram 下载加起来的速度上限（视频不算在内）', self._pan_spin('speedLimitKB', 0, 1_000_000, 130, ' KB/s'),
                   status='0 = 不限速')
         self._row(lay, '失败后自动重试', '网络断了、下载地址过期等情况自动重试的次数', self._pan_spin('maxAutoRetries', 0, 20))
 
@@ -485,10 +512,13 @@ class SettingsPanel(ui.Overlay):
     # ------------------------------------------------------------ 字幕与弹幕
     def _page_danmaku(self, lay):
         self._section(lay, 'B站弹幕', first=True)
-        self._row(lay, '下载弹幕', '转成与视频同名的 .danmaku.ass，PotPlayer / VLC 等播放器自动加载',
+        self._row(lay, '下载弹幕', '关着时下到的是没有弹幕的原视频；打开后下成什么样，由下面几项决定。和输入框下面的「弹幕」是同一个开关',
                   self._toggle('save_danmaku'))
-        self._row(lay, '生成「弹幕版」视频', '把弹幕按高帧率画进视频，任何播放器都和网页一样顺滑',
+        self._row(lay, '生成「弹幕版」视频', '把弹幕按高帧率画进视频，任何播放器都和网页一样顺滑。关掉后另存一份 .danmaku.ass 弹幕文件，'
+                  'PotPlayer、VLC 打开视频时自动显示，可以在播放器里关',
                   self._toggle('burn_danmaku'))
+        self._row(lay, '弹幕显示范围', '弹幕挡画面就调小：滚动和顶部的弹幕只出现在画面上方这么大的范围里，底部弹幕还在最下面、行数一样变少；'
+                  '放不下的不显示。只影响以后下载的视频', self._combo('danmaku_area', DANMAKU_AREAS.items(), 300))
         fps = Combo()
         fps.addItem('60 帧', 60)
         fps.addItem('120 帧（高刷屏更顺，文件更大）', 120)
@@ -502,11 +532,13 @@ class SettingsPanel(ui.Overlay):
         self._row(lay, '弹幕版帧率', '', fps)
         self._row(lay, '4K 视频的弹幕版最高 60 帧', '4K 120 帧要用软件逐帧编码，非常慢；生成的文件（H.264 Level 6）很多手机、电视也硬件解码不了。'
                   '关闭后 4K 视频也按上面选的帧率生成', self._toggle('danmaku_4k_60'))
-        self._row(lay, '生成弹幕版后保留原视频', '默认只留流畅的弹幕版，省空间；打开后同时保留原视频和外挂弹幕文件',
+        self._row(lay, '生成弹幕版后保留原视频', '关着时只留弹幕版，省空间；打开后同时保留原视频和外挂弹幕文件',
                   self._toggle('keep_original'))
         self._section(lay, '字幕')
         self._row(lay, '下载字幕', 'B站 CC 字幕、YouTube 字幕等，保存为与视频同名的 SRT', self._toggle('save_subs'))
-        self._row(lay, '字幕语言', '', self._combo('sub_langs', SUB_LANG_MODES.items(), 380))
+        self._row(lay, '字幕语言', '「中文 + 原语言」：外语视频同时得到中文和原文两份字幕', self._combo('sub_langs', SUB_LANG_MODES.items(), 300))
+        self._row(lay, '把字幕嵌入视频', '字幕放进视频文件里，不再另存 .srt：PotPlayer、VLC 等打开就有字幕，在播放器的字幕菜单里'
+                  '可以关掉、换语言。只影响以后下载的视频', self._toggle('embed_subs'))
 
     # ------------------------------------------------------------ 通知
     def _page_notify(self, lay):
@@ -528,8 +560,15 @@ class SettingsPanel(ui.Overlay):
                 self.win.setting_changed('proxy')
         proxy.editingFinished.connect(set_proxy)
         proxy.setToolTip('例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080')
-        self._row(lay, '代理', '网盘下载重启软件后生效，Telegram 马上生效', proxy, tip=False)
+        self._row(lay, '代理', '百度、夸克、123 云盘不跟随系统代理，只走这里填的（重启软件后生效）；其它的马上生效', proxy, tip=False)
         self._section(lay, '网站登录')
+        from . import browser
+        have = [n for n, _ in browser.installed()]
+        items = [('', f'自动（{have[0]}）' if have else '自动')] + [(n, n) for n in have]
+        if self.s.login_browser and self.s.login_browser not in have:
+            items.append((self.s.login_browser, f'{self.s.login_browser}（没有找到，用{have[0] if have else "不了"}）'))
+        self._row(lay, '登录用的浏览器', '点下面的「登录」时打开哪个浏览器。支持 Edge、Chrome、Brave；软件用的是单独的配置，'
+                  '和你平时用的互不影响。换了以后，已经登录的网站不用重新登录', self._combo('login_browser', items, 220))
         # 每个网站一行（登录过的其它网站也列在这里）：内容会变，放在单独的容器里，refresh_sites() 重画
         wrap = _clear()
         self.sites_box = QVBoxLayout(wrap)
@@ -552,12 +591,13 @@ class SettingsPanel(ui.Overlay):
         self.bili_box.setSpacing(6)
         self.bili_desc = self._row(lay, '扫码登录', '', self.bili_box)
         self._section(lay, '网盘账号')
-        self.pan_rows = {}
+        self.pan_rows, self.pan_accounts = {}, {}       # 网盘 → 那一行的控件；网盘 → 引擎给的账号信息
+        self.pan_busy = False                           # 正开着网盘的登录窗口
         for prov in pan.LOGIN_PROVIDERS:
             box = QHBoxLayout()
             box.setSpacing(6)
             self.pan_rows[prov] = (self._row(lay, pan.PROVIDERS[prov], '', box), box)
-        self._row(lay, 'Mega', 'Mega 的分享链接不需要登录就能下载')
+        self._row(lay, 'Mega', '分享链接不需要登录就能下载')
         self._section(lay, 'Telegram 账号')
         self.tg_box = QHBoxLayout()
         self.tg_box.setSpacing(6)
@@ -591,19 +631,14 @@ class SettingsPanel(ui.Overlay):
         self._sync_cookie_widgets()
 
     # 网站登录（内置浏览器） ---------------------------------------------
-    def refresh_sites(self):
+    def refresh_sites(self, check=True):
         from . import browser, site_login
-        from .gui import fmt_ago
         box = self.sites_box
-        while box.count():
-            w = box.takeAt(0).widget()
-            if w:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
+        _empty(box)
         have, name = browser.available(), browser.find_browser()[1]
         st = site_login.status()
-        self._fresh_section = True
+        self.site_rows = {}
+        self._fresh_section = False         # 上面是「登录用的浏览器」那一行：隔一条线
         for site in site_login.listed():
             info = st.get(site.key)
             btns = QHBoxLayout()
@@ -613,26 +648,65 @@ class SettingsPanel(ui.Overlay):
                 relogin.setEnabled(have)
                 btns.addWidget(relogin)
                 btns.addWidget(_btn('退出登录', lambda _=False, x=site: self._site_logout(x), 'danger'))
-                desc = f'已登录 · {fmt_ago(info.get("saved") or 0)}读取（用之前会自动刷新）'
+                desc = self.CHECKING
             else:
                 b = _btn('登录', lambda _=False, x=site: self._site_login(x), 'primary')
                 b.setEnabled(have)
                 btns.addWidget(b)
                 desc = '未登录'
-            self._row(box, site.name, desc, btns, tip=False)
+            self.site_rows[site.key] = self._row(box, site.name + (f'（{site.use}）' if site.use else ''), desc, btns, tip=False)
+        if st:
+            self._row(box, '登录检查', '打开这一页时，软件会带着保存的登录信息问一下每个网站认不认：写着「登录有效」就不用再登录。'
+                      '下面的网盘也一样', _btn('重新检查', self._recheck_logins))
+            if check and self.stack.currentWidget() is self.pages['network']:
+                self._check_sites()
         self._fresh_section = False
         self.site_other.setEnabled(have)
         self.site_other_btn.setEnabled(have)
         self.site_other_desc.set_tip(f'需要登录才能看的其它网站：填网址，在打开的 {name} 窗口里登录' if have else '')
         self.site_other_desc.set_status(
             '登录信息加密保存在本机' if have else
-            '没有找到 Edge 或 Chrome，网站登录用不了：可以用下面「高级」里的 cookies 文件夹导入 cookies.txt')
+            '没有找到 Edge、Chrome 或 Brave，网站登录用不了：可以用下面「高级」里的 cookies 文件夹导入 cookies.txt')
+
+    CHECKING = '有登录信息，正在问网站认不认…'
+
+    def _check_sites(self, force=False):
+        """在后台问每个登录过的网站：登录还有没有效（以前只要保存过就写「已登录」，早就失效了也看不出来）。10 分钟内问过的不再问"""
+        from . import login_check, site_login
+        from .core import login_saved
+        keys = [k for k in site_login.status() if k in self.site_rows]
+        if force:
+            for key in keys:
+                self.site_rows[key].set_status(self.CHECKING)
+        emit, log = self.win.bridge.ui_call.emit, self.win.bridge.log.emit
+
+        def work():
+            try:
+                login_check.check_all(keys, self.s, login_saved, force, log, lambda res: emit(lambda: self._show_site(res)))
+            except Exception as e:  # noqa: BLE001 - 解析内核没加载起来之类
+                log('warning', f'检查网站登录失败：{e}')
+        threading.Thread(target=work, daemon=True, name='login-check').start()
+
+    def _recheck_logins(self):
+        self._check_sites(force=True)
+        self._check_pans(force=True)
+
+    def _show_site(self, res):
+        from . import browser, login_check, site_login
+        desc = self.site_rows.get(res.key) if shiboken6.isValid(self) else None
+        if desc is None or not shiboken6.isValid(desc) or res.state == login_check.NONE:
+            return
+        by = site_login.browser_of(res.key)
+        by = ' · 来自导入的 cookies' if not by else f' · 用 {by} 登录的' if by != browser.find_browser()[1] else ''
+        more = '。解析一个要登录才能看的视频就知道了' if res.state == login_check.SAVED and not res.offline else ''
+        desc.set_status(res.text + more + by, error=res.state == login_check.BAD)
 
     def _site_login(self, site):
         from . import login_ui
         if login_ui.login(self.win, site):
-            self.win._after_site_login(site)
-        self.refresh_sites()
+            self.win._after_site_login(site)            # 里面会刷新这一页
+        else:
+            self.refresh_sites()
 
     def _site_logout(self, site):
         from . import login_ui
@@ -648,10 +722,7 @@ class SettingsPanel(ui.Overlay):
         self._site_login(site)
 
     def refresh_account(self):
-        while self.bili_box.count():
-            w = self.bili_box.takeAt(0).widget()
-            if w:
-                w.deleteLater()
+        _empty(self.bili_box)
         info = self.win.bili_account
         logged = info and not info.get('expired')
         if logged:
@@ -671,48 +742,86 @@ class SettingsPanel(ui.Overlay):
 
     def refresh_pan_accounts(self):
         eng = self.win.pan
-        for prov, (desc, box) in self.pan_rows.items():
-            while box.count():
-                w = box.takeAt(0).widget()
-                if w:
-                    w.deleteLater()
-            if not eng.alive:
+        if not eng.alive:
+            for desc, box in self.pan_rows.values():
+                _empty(box)
                 desc.setText(eng.error or '网盘解析组件正在启动…')
                 desc.show()
-        if not eng.alive:
             return
 
         def done(res, err):
-            if err or not res:
+            if err or not res or not shiboken6.isValid(self):
                 return
+            self.pan_accounts = {a.get('provider'): a for a in res}
             for a in res:
-                row = self.pan_rows.get(a.get('provider'))
-                if not row:
-                    continue
-                desc, box = row
-                prov = a['provider']
-                if a.get('loggedIn'):
-                    bits = [a.get('nickname') or '已登录', a.get('vip') or '']
-                    if a.get('expiresAt'):
-                        bits.append(f'有效期至 {datetime.datetime.fromtimestamp(a["expiresAt"]):%Y-%m-%d}')
-                    desc.set_tip('')
-                    desc.set_status('已登录：' + ' · '.join(b for b in bits if b))
-                    box.addWidget(_btn('重新扫码', lambda p=prov: self._pan_login(p)))
-                    box.addWidget(_btn('退出登录', lambda p=prov: self._pan_logout(p), 'danger'))
-                else:
-                    desc.set_tip(a.get('note') or '')
-                    desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）')
-                    box.addWidget(_btn('扫码登录', lambda p=prov: self._pan_login(p), 'primary'))
-                desc.show()
+                self._show_pan_account(a)
+            if self.stack.currentWidget() is self.pages['network']:
+                self._check_pans()
         eng.call('accounts', None, done)
 
+    def _show_pan_account(self, a, offline=False):
+        """网盘账号一行。offline：刚去问过网盘，没连上。"""
+        prov = a.get('provider')
+        row = self.pan_rows.get(prov)
+        if not row:
+            return
+        if self.pan_busy:       # 登录窗口开着：现在重画会把正在响应点击的按钮删掉。窗口关了会重新刷新
+            return
+        desc, box = row
+        web, name = prov in pan.BROWSER_LOGIN, pan.PROVIDERS.get(prov, prov)
+        if a.get('loggedIn'):
+            gone = bool(a.get('expired'))
+            who = a.get('nickname') or ''
+            bits = [who, a.get('vip') or '']
+            if a.get('expiresAt') and not gone:
+                bits.append(f'有效期至 {datetime.datetime.fromtimestamp(a["expiresAt"]):%Y-%m-%d}')
+            if offline:
+                bits.append(f'没连上{" " if web else ""}{name}，不知道登录还有没有效')
+            more = ' · '.join(b for b in bits if b)
+            again = '重新登录' if web else '重新扫码'
+            desc.set_tip('')
+            if gone:
+                desc.set_status('登录已经失效' + (f'（{who}）' if who else '') + f'：点右边的「{again}」再登一次', error=True)
+            else:
+                desc.set_status(('登录有效' if a.get('checked') and not offline else '已登录') + (f'：{more}' if more else ''))
+            want = [(again, 'primary' if gone else '', self._pan_login), ('退出登录', 'danger', self._pan_logout)]
+        else:
+            desc.set_tip(a.get('note') or '')
+            desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）')
+            want = [('登录' if web else '扫码登录', 'primary', self._pan_login)]
+        desc.show()
+        have = [box.itemAt(i).widget() for i in range(box.count())]
+        if [(b.text(), b.objectName()) for b in have] != [w[:2] for w in want]:
+            # 一次换掉：在这里登录完会连着刷新两次，先清空、再等结果的话，两次加的按钮都会留下（#31）
+            _empty(box)
+            for text, style, slot in want:
+                box.addWidget(_btn(text, lambda p=prov, f=slot: f(p), style))
+
+    def _check_pans(self, force=False):
+        """去问每个登录过的网盘：登录还有没有效（以前只看本机存没存，123云盘早就失效了也写着「已登录」）。
+        10 分钟内问过的引擎不再问，直接给结果（上次说失效了的，隔半分钟就再问）。"""
+        if not self.win.pan.alive:
+            return
+
+        def done(prov, res, err):
+            if not shiboken6.isValid(self):
+                return
+            was = self.pan_accounts.get(prov) or {}
+            if res:
+                self.pan_accounts[prov] = res
+                if was.get('expired') and not res.get('expired'):   # 原来以为失效了，其实是好的（网盘一时说错了）
+                    self.win.pan_recheck_cards(prov)
+            a = self.pan_accounts.get(prov) or {}
+            if a.get('loggedIn'):       # 问的时候退出了登录：那边已经重画过了
+                self._show_pan_account(a, offline=bool(err))
+        for prov, a in list(self.pan_accounts.items()):
+            if a.get('loggedIn') and prov in self.pan_rows:
+                self.win.pan.call('refreshAccount', {'provider': prov, 'force': force}, lambda r, e, p=prov: done(p, r, e))
+
     def refresh_tg_account(self):
-        """Telegram 账号一行：登录状态 + 登录 / 我的频道 / 退出登录。"""
+        """Telegram 账号一行：登录状态 + 登录 / 我的对话 / 退出登录。"""
         box, desc = self.tg_box, self.tg_desc
-        while box.count():
-            w = box.takeAt(0).widget()
-            if w:
-                w.deleteLater()
+        _empty(box)
         if not self.win.pan.alive:
             desc.setText(self.win.pan.error or '解析组件正在启动…')
             desc.show()
@@ -722,9 +831,9 @@ class SettingsPanel(ui.Overlay):
             u = st.get('user') or {}
             bits = [u.get('name') or '已登录', '@' + u['username'] if u.get('username') else '', u.get('phone') or '',
                     'Premium 会员' if u.get('premium') else '']
-            desc.set_tip('用来读取频道 / 群组（包括你加入的私有频道）和下载里面的视频、音频')
+            desc.set_tip('用来读取频道、群组（包括你加入的私有频道）、机器人和收藏夹，下载里面的视频、音频和文件')
             desc.set_status('已登录：' + ' · '.join(b for b in bits if b))
-            box.addWidget(_btn('我加入的频道…', self.win.tg_pick_channel))
+            box.addWidget(_btn('我的对话…', self.win.tg_pick_channel))
             box.addWidget(_btn('退出登录', self.win.tg_logout, 'danger'))
         else:
             desc.set_tip('解析 Telegram 频道、群组里的视频和音频要先登录（公开频道也要）。可以扫码，也可以用手机号 + 验证码')
@@ -734,12 +843,19 @@ class SettingsPanel(ui.Overlay):
         desc.show()
 
     def _pan_login(self, provider):
-        if self.win.pan_login(provider):
-            self.refresh_pan_accounts()
+        self.pan_busy = True
+        try:
+            self.win.pan_login(provider)
+        finally:
+            self.pan_busy = False
+        self.refresh_pan_accounts()
 
     def _pan_logout(self, provider):
         name = pan.PROVIDERS.get(provider, provider)
-        if not ui.confirm(self.win, f'退出{name}登录？', '本机保存的登录信息会被删除。', ok='退出登录', danger=True):
+        web = provider in pan.BROWSER_LOGIN
+        if not ui.confirm(self.win, f'退出 {name} 登录？' if web else f'退出{name}登录？', '本机保存的登录信息会被删除。' +
+                          (f'想把给本软件的授权也收回，到 {name} 网页版的「账号与安全 → 已连接的应用」里移除。' if web else ''),
+                          ok='退出登录', danger=True):
             return
         self.win.pan.call('logout', {'provider': provider}, lambda r, e: self.refresh_pan_accounts())
 
@@ -1003,6 +1119,10 @@ class SettingsPanel(ui.Overlay):
         self.win.cloud_login(done)
 
     # ------------------------------------------------------------ 关于
+    def _page_help(self, lay):
+        from .help_ui import HelpPage
+        self.help_page = HelpPage(self, lay)
+
     def _page_about(self, lay):
         lay.addSpacing(10)
         top = QHBoxLayout()
@@ -1020,8 +1140,8 @@ class SettingsPanel(ui.Overlay):
         top.addLayout(tv, 1)
         lay.addLayout(top)
         lay.addSpacing(20)
-        text = _label('粘贴分享链接就能下载：视频支持 抖音、快手、B站、YouTube、X、TikTok 等上千个网站；'
-                      '网盘支持 百度网盘、夸克网盘、123云盘、Mega 的分享。\n\n'
+        text = _label('粘贴分享链接就能下载：视频支持 抖音、快手、视频号、B站、YouTube、X、TikTok 等上千个网站；'
+                      '网盘支持 百度网盘、夸克网盘、123云盘、Mega、PikPak 的分享。\n\n'
                       '这个软件的代码几乎全部由 Claude 编写。图标「星芒落点」和界面风格都是向 Claude 应用致敬的原创设计，'
                       '不是 Anthropic 的官方作品，本项目与 Anthropic 没有任何官方关系。', 'rowDesc', wrap=True)
         text.setStyleSheet(f'font-size: {theme.fs(13)}px;')
@@ -1029,16 +1149,22 @@ class SettingsPanel(ui.Overlay):
         self._section(lay, '致谢')
         for name, desc in (('yt-dlp', '视频解析核心（Unlicense）'), ('FFmpeg', '音视频合并与转换（GPL）'),
                            ('PanDL 网盘下载器', '网盘解析与下载核心（同一作者的项目，Go 编写，已合并进本软件）'),
-                           ('Qt / PySide6', '界面框架（LGPL）'),
+                           ('Qt / PySide6', '界面框架（LGPL）'), ('zxing-cpp', '识别二维码（Apache 2.0）'),
                            ('Hanken Grotesk、Source Serif 4', '界面英文字体，截取拉丁字母后改名 VDSans / VDSerif'
                                                               '（SIL Open Font License 1.1）'),
-                           ('各平台 logo', 'B站、X、YouTube、抖音、快手、百度网盘、夸克网盘、123云盘、Mega 的 logo '
+                           ('各平台 logo', 'B站、X、YouTube、抖音、快手、视频号、百度网盘、夸克网盘、123云盘、Mega、PikPak 的 logo '
                                           '是各自的商标，只用来标识对应的分区')):
             self._row(lay, name, desc)
+        self._section(lay, '交流与反馈')
+        from . import help_guide
+        from .help_ui import copy_qq
+        self._row(lay, f'QQ 交流群 {help_guide.QQ_GROUP}', '和其他用户、作者一起交流；遇到问题也可以在群里问',
+                  _btn('复制群号', lambda: copy_qq(self.win.notify)), tip=False)
+        self._row(lay, '新手帮助', '每个功能怎么用、常见问题', _btn('打开', lambda: self.show_page('help')))
         self._section(lay, '软件更新')
         self.app_check_btn = _btn('检查更新', self._check_app)
         self.app_update_row = self._row(lay, f'当前版本 {APP_VERSION}', '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；'
-                                        '便携版下载新的压缩包解压覆盖。设置和历史记录都会保留',
+                                        '免安装版下载新的压缩包，解压成一个新的文件夹来用。设置和历史记录都会保留',
                                         self.app_check_btn)
         self._row(lay, '启动时检查软件新版本', '有新版本时在侧边栏左下角提示，可以选择跳过某个版本', self._toggle('check_app_update'))
         self._section(lay, '数据')

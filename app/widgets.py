@@ -28,17 +28,18 @@ class ElidedLabel(QLabel):
             self.setObjectName(object_name)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setMinimumWidth(10)
-        self._full = ''
+        self._full = self._extra = ''
         self.set_full_text(text)
 
-    def set_full_text(self, text, tooltip=None):
+    def set_full_text(self, text, tooltip=None, extra=''):
+        """extra：接在最后、可有可无的一句，整句放得下才显示（提示里总有）"""
         text = text or ''
-        tip = tooltip if tooltip is not None else text
+        tip = tooltip if tooltip is not None else text + extra
         if '\n' in text or '\r' in text:
             text = ' '.join(text.split())       # 单行显示：带换行的文字（抖音文案）会把卡片撑高、排版错乱
-        if text == self._full and tip == self.toolTip():      # 没变就不动（状态栏每秒会设好几次同样的文字）
+        if (text, extra) == (self._full, self._extra) and tip == self.toolTip():      # 没变就不动（状态栏每秒会设好几次同样的文字）
             return
-        self._full = text
+        self._full, self._extra = text, extra
         self.setText(text)
         self.setToolTip(tip)
 
@@ -46,8 +47,19 @@ class ElidedLabel(QLabel):
         p = QPainter(self)
         p.setPen(self.palette().color(self.foregroundRole()))
         p.setFont(self.font())
-        text = self.fontMetrics().elidedText(self._full, Qt.ElideRight, self.width())
+        fm, text = self.fontMetrics(), self._full
+        if self._extra and fm.horizontalAdvance(text + self._extra) <= self.width():
+            text += self._extra
+        text = fm.elidedText(text, Qt.ElideRight, self.width())
         p.drawText(self.rect(), int(Qt.AlignLeft | Qt.AlignVCenter), text)
+
+
+class ShrinkLabel(ElidedLabel):
+    """平时和文字一样宽；一行放不下时可以变窄（末尾省略号，提示里有全文），不会把卡片撑宽。"""
+
+    def __init__(self, text='', object_name=None, parent=None):
+        super().__init__(text, object_name, parent)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
 
 
 # ---------------------------------------------------------------- 封面

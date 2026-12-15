@@ -62,7 +62,8 @@ class TgScan {
 }
 
 /** 首页里的一个 Telegram 频道（或其中的一条消息）。state：opening / login 要先登录 / error / list */
-class TgShare(val seq: Long, val link: JSONObject) {
+class TgShare(val seq: Long, val link: JSONObject, override val batch: Int) : ResultCard {
+    override val cardKey get() = "t$seq"
     val url: String = link.optString("url")
     var state by mutableStateOf("opening")
     var error by mutableStateOf("")
@@ -100,8 +101,13 @@ class TgShare(val seq: Long, val link: JSONObject) {
         return out.values.toList()
     }
 
+    /** 收藏夹没有链接（res 还没拿到时按链接本身判断） */
+    val isSaved get() = url == TgModel.SAVED_URL
+
+    /** 消息的链接；和机器人的私聊、收藏夹里的消息没有链接，返回空的 */
     fun messageUrl(it: TgItem): String {
         val r = res ?: return ""
+        if (r.optString("kind") in TgModel.PRIVATE_KINDS) return ""
         val user = r.optString("username")
         return if (user.isNotEmpty()) "https://t.me/$user/${it.msgId}" else "https://t.me/c/${r.optLong("peerId")}/${it.msgId}"
     }
@@ -124,7 +130,7 @@ class TgLogin(mode: String) {
     var busy by mutableStateOf(false)
 }
 
-/** 「我加入的频道和群组」窗口 */
+/** 「我的 Telegram 对话」窗口 */
 class TgPicker {
     var dialogs by mutableStateOf<List<JSONObject>?>(null)
     var error by mutableStateOf("")
@@ -133,7 +139,7 @@ class TgPicker {
 }
 
 /**
- * Telegram 频道 / 群组：解析（打开频道、分类扫描）、登录、下载。和网盘共用后台引擎（PanEngine，Telegram 部分见
+ * Telegram 频道 / 群组 / 机器人 / 收藏夹：解析（打开、分类扫描）、登录、下载。和网盘共用后台引擎（PanEngine，Telegram 部分见
  * pan/internal/provider/telegram）；每点一次「下载」是一批任务，和网盘的批次放在一起（PanModel.batches）。
  * 文件存到「下载/链接解析下载器/Telegram/频道名」。
  */
@@ -152,13 +158,18 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
         private const val RESERVED = "addstickers|addemoji|addtheme|addlist|share|proxy|socks|login|iv|setlanguage|bg|" +
             "confirmphone|invoice|m|boost|giftcode|contact|nft|auth|web|k|a|z|dl|apps|blog|faq|privacy|tos|api|addstickerset|stickers|emoji"
         private val TG_URL = Regex("^$HOST(?!(?:$RESERVED)(?:[/?#]|$))[A-Za-z0-9_+]", RegexOption.IGNORE_CASE)
-        private val TG_TEXT = Regex("$HOST[A-Za-z0-9_+]|tg://(?:resolve|privatepost|join)\\?", RegexOption.IGNORE_CASE)
+        /** 收藏夹（本软件自己定的写法，Telegram 没有收藏夹的链接） */
+        const val SAVED_URL = "tg://saved"
+        /** 和机器人的私聊、自己的收藏夹：里面的消息没有链接 */
+        val PRIVATE_KINDS = setOf("bot", "saved")
+        private val TG_TEXT = Regex("$HOST[A-Za-z0-9_+]|tg://(?:resolve|privatepost|join)\\?|$SAVED_URL\\b", RegexOption.IGNORE_CASE)
 
-        fun isTgUrl(url: String) = TG_URL.containsMatchIn(url.trim())
+        fun isTgUrl(url: String) = url.trim().let { it == SAVED_URL || TG_URL.containsMatchIn(it) }
         fun hasTgLink(text: String) = TG_TEXT.containsMatchIn(text)
 
         fun linkKey(l: JSONObject): String {
             val base = when {
+                l.optBoolean("saved") || l.optString("url") == SAVED_URL -> "saved"
                 l.optString("username").isNotEmpty() -> "u:" + l.optString("username").lowercase()
                 l.optLong("channel") != 0L -> "c:" + l.optLong("channel")
                 else -> "i:" + l.optString("invite").ifEmpty { l.optString("url") }
@@ -202,20 +213,22 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
     fun fallbackLinks(urls: List<String>): List<JSONObject> =
         if (PanEngine.alive) emptyList() else urls.filter { isTgUrl(it) }.map { JSONObject().put("url", it) }
 
-    fun addLinks(links: List<JSONObject>): Int {
+    /** 返回开始打开的个数（上次没打开的又粘贴一次：再打开一次） */
+    fun addLinks(links: List<JSONObject>, batch: Int): Int {
         var n = 0
+        var again = 0
         for (link in links) {
             val old = shares.firstOrNull { it.key == linkKey(link) }
             if (old != null) {
-                if (old.state == "error" || old.state == "login") open(old)
+                if (old.state == "error" || old.state == "login") { open(old); again++ }
                 continue
             }
-            val s = TgShare(seq++, link)
+            val s = TgShare(seq++, link, batch)
             shares.add(n, s)
             open(s)
             n++
         }
-        return n
+        return n + again
     }
 
     fun open(s: TgShare) {
@@ -310,7 +323,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
             s.scanNote = ""
             if (s !in shares) return@call
             if (e.isNotEmpty()) {
-                if ("过期" in e) { vm.toast("频道打开太久了，已重新打开"); open(s) }
+                if ("过期" in e) { vm.toast("打开太久了，已重新打开"); open(s) }
                 else if (e != "已取消") vm.toast("扫描失败：$e")
                 return@call
             }
@@ -388,7 +401,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
             s.req = 0
             s.adding = false
             if (e.isNotEmpty()) {
-                if ("过期" in e) { vm.toast("频道打开太久了，已重新打开，请重新勾选后再点下载"); open(s) }
+                if ("过期" in e) { vm.toast("打开太久了，已重新打开，请重新勾选后再点下载"); open(s) }
                 else vm.toast("添加失败：$e")
                 return@call
             }
@@ -401,7 +414,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
             }
             val taskIds = List(added.length()) { added.getJSONObject(it).optString("id") }
             for (i in 0 until added.length()) PanTask.from(added.getJSONObject(i)).let { PanEngine.tasks.putIfAbsent(it.id, it) }
-            val b = PanBatch(System.currentTimeMillis(), TG_PROVIDER, title, s.url, dir.path, taskIds, System.currentTimeMillis(), "active")
+            val b = PanBatch(vm.pan.newBatchId(), TG_PROVIDER, title, s.url, dir.path, taskIds, System.currentTimeMillis(), "active")
             if (vm.cloud.wanted) vm.cloud.flagBatch(b.id)
             vm.pan.addBatch(b)
             s.batchIds.add(b.id)
@@ -581,7 +594,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
         }
     }
 
-    // ---------------------------------------------------------------- 我加入的频道和群组
+    // ---------------------------------------------------------------- 我的 Telegram 对话
     fun openPicker() {
         if (!PanEngine.alive) { vm.toast(PanEngine.error.ifEmpty { "解析组件还没启动好，请稍后再试" }); return }
         refreshStatus { st ->
