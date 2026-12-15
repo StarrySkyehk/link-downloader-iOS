@@ -396,7 +396,7 @@ struct AppUpdateModalView: View {
     private var downloadSection: some View {
         if vm.appDlActive {
             VStack(alignment: .leading, spacing: 8) {
-                ProgressLine(progress: vm.appDlProgress, indeterminate: vm.appDlProgress <= 0)
+                ProgressLine(progress: vm.appDlProgress > 0 ? vm.appDlProgress : -1)
                 HStack {
                     Text(vm.appDlStage.isEmpty ? "正在下载安装包…" : vm.appDlStage)
                         .font(typo.sans(12.5))
