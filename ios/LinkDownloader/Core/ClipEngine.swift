@@ -131,7 +131,7 @@ enum ClipEngine {
                     var srcURL = URL(fileURLWithPath: path)
                     if MediaMuxer.isMpegTs(srcURL) {
                         let remuxURL = URL(fileURLWithPath: path + ".remux.mp4")
-                        try await MediaMuxer.remuxTs(input: srcURL, output: remuxURL, audioOnly: kind == "audio") {
+                        try MediaMuxer.remuxTsToMp4(input: srcURL, output: remuxURL) {
                             callback.cancelled
                         }
                         srcURL = remuxURL
@@ -219,12 +219,12 @@ enum ClipEngine {
                 var aURL = URL(fileURLWithPath: files[1])
                 if MediaMuxer.isMpegTs(vURL) {
                     let remuxV = URL(fileURLWithPath: files[0] + ".remux.mp4")
-                    try await MediaMuxer.remuxTs(input: vURL, output: remuxV, audioOnly: false) { callback.cancelled }
+                    try MediaMuxer.remuxTsToMp4(input: vURL, output: remuxV) { callback.cancelled }
                     vURL = remuxV
                 }
                 if MediaMuxer.isMpegTs(aURL) {
-                    let remuxA = URL(fileURLWithPath: files[1] + ".remux.m4a")
-                    try await MediaMuxer.remuxTs(input: aURL, output: remuxA, audioOnly: true) { callback.cancelled }
+                    let remuxA = URL(fileURLWithPath: files[1] + ".remux.mp4")
+                    try MediaMuxer.remuxTsToMp4(input: aURL, output: remuxA) { callback.cancelled }
                     aURL = remuxA
                 }
                 try await MediaMuxer.merge(video: vURL, audio: aURL, output: merged) { callback.cancelled }
@@ -233,7 +233,7 @@ enum ClipEngine {
                 sourceURL = URL(fileURLWithPath: first)
                 if MediaMuxer.isMpegTs(sourceURL) {
                     let remuxed = URL(fileURLWithPath: first + ".remux.mp4")
-                    try await MediaMuxer.remuxTs(input: sourceURL, output: remuxed, audioOnly: false) { callback.cancelled }
+                    try MediaMuxer.remuxTsToMp4(input: sourceURL, output: remuxed) { callback.cancelled }
                     sourceURL = remuxed
                 }
             } else {

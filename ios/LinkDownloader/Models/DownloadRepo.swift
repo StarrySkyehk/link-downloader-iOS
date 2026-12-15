@@ -491,7 +491,7 @@ final class DownloadRepo: ObservableObject {
                     callback: cb
                 )
             } else {
-                dlRes = await withCheckedThrowingContinuation { cont in
+                dlRes = await withCheckedContinuation { cont in
                     DispatchQueue.global(qos: .userInitiated).async {
                         let res = PyBridge.shared.download(
                             key: key,

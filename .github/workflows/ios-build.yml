@@ -33,8 +33,9 @@ jobs:
           cache-dependency-path: pan/go.sum
 
       - name: Python 语法与单元测试
+        shell: bash
         run: |
-          python -m pip install -q requests
+          python -m pip install -q requests $(tr -d '\r' < requirements.txt | grep -oE '^yt-dlp[^ ]+')
           python -m compileall -q app android/app/src/main/python ios/python tools
           python tools/test_app_update.py
           python tools/test_core_offline.py
