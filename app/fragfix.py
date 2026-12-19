@@ -12,12 +12,12 @@ yt-dlp 的两个毛病（都只在几个线程一起下分片时出现）：
 - 下每一片之前先清掉复制来的文件名；断点文件里写真正合并到的那一片（修掉上面两个毛病，不管有没有传 vd_frag）；
 - 第一轮：哪一片重试完还下不下来就停下，不悄悄跳过——yt-dlp 默认会跳过，断网几分钟就会跳过一堆，
   「下载完成」的视频中间缺一大段，用户还不知道。服务器明确说没有的（404 / 410）试 3 次就停，不用等一分多钟；
-  连上了却一直不给数据的试 5 次（每次要等 20 秒）。有一片停下了，还没开始的片就不再下；
+  连上了却一直不给数据的试 5 次（超时从 10 秒到 20 秒，再到 30 秒）。有一片停下了，还没开始的片就不再下；
 - 下载地址可能过期了（403 / 404 / 410）：先拿新地址再试。几片一起被拒绝、中间一片都没下成，就是过期了，不用等 10 次试完；
 - 再来一轮（next_round）：前面记下的那几片再试几次，还是不行就跳过它们，把别的都下完。
-  最多跳过 max(3, 1%) 片，再多就是地址过期之类的毛病，报错。第一片从来不跳（里面有整个视频的头部信息）；
+  最多跳过 max(3, 1%) 片，再多就是地址过期之类的毛病，报错。首尾两片从来不跳；
 - 断网、地址过期都不能怪这一片：跳过之前先把最近下成过的那一片再要一次（net）。连不上，就是断网、服务器整个出了毛病，
-  记成 offline、停下来，哪一片都不跳过：手机版等网络好了接着下，电脑版报「网络连接失败」，点重试接着下。也被拒绝，就是地址过期了。
+  记成 offline、停下来，哪一片都不跳过：电脑版和手机版等网络好了接着下。也被拒绝，就是地址过期了。
   以前只要别的片「下成了」就当网络是通的，可是已经在磁盘上、等着合并的片不用联网也算下成了：
   断网一分多钟，正在下的 8 片全被跳过，视频少了半分钟还显示「下载完成」（2026-12-12 复查发现，DASH 一定会碰到）；
 - 跳过了多少记在 missing 里，下完后在卡片上告诉用户（note）。暂停、关掉软件再接着下也要记得（dump / load）；
@@ -26,6 +26,7 @@ yt-dlp 的两个毛病（都只在几个线程一起下分片时出现）：
 - 断点文件（.ytdl）没了、半成品（.part）还在：yt-dlp 从第 1 片重新下、接在后面，也是整个重复一遍。最常见的是下完改名时
   文件被杀毒软件占着：它先删了断点文件才改名，改名失败再来一次就重复了。出错时把断点补写回去；真的没有断点就清空了从头写。
 """
+import logging
 import math
 import mmap
 import os
@@ -37,7 +38,7 @@ from . import fastdl
 
 GONE_STATUS = (404, 410)
 GONE_TRIES = 3              # 服务器说没有的片：试几次就停
-STALL_RETRIES = 4           # 连上了却不给数据：再试几次（每次要等满 20 秒超时）
+STALL_RETRIES = 4           # 连上了却不给数据：再试几次（超时见 core/session.py 的 _FRAG_TIMEOUTS）
 KNOWN_RETRIES = 2           # 上一轮已经下不下来的片：再试几次
 KNOWN_DROPS = 4             # 同上，连接断开的：信号不稳时好的片也会断，多试两次才跳过
 ASK_TIMEOUT = 10            # 看网络通不通时最多等几秒
@@ -59,6 +60,7 @@ class FragState:
         self.known = {}         # 前几轮下不下来的片：这一轮再不行就跳过
         self.dead = {}          # 这一轮下不下来的片
         self.over = False       # 要跳过的太多，不再试
+        self.reconnect = None   # 只有探测也连不上才保存，内存中临时使用
         self.offline = False    # 这一轮是因为断网停下的，不怪哪一片
         self._tries = {}
         self._denied = set()    # 正在被服务器拒绝的片（有一片下成了就清空）
@@ -75,6 +77,7 @@ class FragState:
                 self.known.update(self.dead)
             self.dead, self._tries, self._denied, self._alive, self._fresh = {}, {}, set(), set(), set()
             self.over = self.offline = False
+            self.reconnect = None
 
     def can_skip(self):
         """刚才失败是不是因为某几片下不下来、而且还没试过跳过它们：是的话再来一轮就能下完"""
@@ -161,6 +164,11 @@ class FragState:
                 return 'ok'             # 服务器有回应，这一轮别的片也下成了
             good, again = self._good.get(stream), stream in self._alive
         r = ask(*good) if good else 'down'
+        if r == 'disconnected':
+            if not status:      # 服务器明确答复过 4xx 时，不能当成断网一直等
+                with self._lock:
+                    self.reconnect = good
+            return 'down'
         # 刚重新拿到的 m3u8 里还有这一片、服务器说没有：真的没有。旧地址不给很正常（每次拿 m3u8 地址都会变的网站）
         return 'ok' if r == 'refused' and status in GONE_STATUS and again else r
 
@@ -194,7 +202,7 @@ class FragState:
 
     def _skip(self, key, why):
         stream, n = key
-        if n <= 1:
+        if n <= 1 or n >= self.total.get(stream, 0):
             self.dead[key] = why
             return 'stop'
         self.missing[key] = why
@@ -205,6 +213,10 @@ class FragState:
 
 
 _now = threading.local()        # 这个线程正在下哪一片：(FragState, (哪一路, 第几片))
+
+
+def requesting_fragment():
+    return getattr(_now, 'frag', None) is not None
 
 
 def strip_id3(path):
@@ -247,32 +259,57 @@ def strip_id3(path):
     return count
 
 
-def install():
-    """给 yt-dlp 的分片下载器打补丁（整个程序只打一次；更新过的 yt-dlp 内核也一样）"""
-    from yt_dlp.downloader.fragment import FragmentFD, HttpQuietDownloader
-    from yt_dlp.downloader.hls import HlsFD
+def probe(ydl, url, headers):
+    """再要一次原来能拿到的分片。网站忙或返回网页时也不跳片，但不能算作断网。"""
     from yt_dlp.networking import Request
+    from yt_dlp.networking.exceptions import HTTPError, ProxyError, SSLError, TransportError
+    try:
+        with ydl.urlopen(Request(url, headers=dict(headers or {}), extensions={'timeout': ASK_TIMEOUT})) as r:
+            got = r.read(512)
+            return 'ok' if got and not fastdl.is_page(got) else 'down'
+    except HTTPError as exc:
+        return 'refused' if exc.status < 500 and exc.status != 429 else 'down'
+    except (SSLError, ProxyError) as exc:
+        logging.getLogger(__name__).info('分片网络探测失败：%s', type(exc).__name__)
+    except (TransportError, ConnectionError, TimeoutError):
+        return 'disconnected'
+    except Exception as exc:
+        logging.getLogger(__name__).info('分片网络探测失败：%s', type(exc).__name__)
+    return 'down'
+
+
+PRIVATE_KEY = 'This video is DRM protected (EXT-X-KEY without METHOD)'
+
+
+def private_key(manifest):
+    """播放列表里的密钥行不是标准写法（#EXT-X-KEY 里没有 METHOD=）：网站自己的加密，按通用办法解不开。
+    yt-dlp 读到这种行直接出错（KeyError: 'METHOD'），界面上只剩一句「失败：'METHOD'」"""
+    return any(not re.search(r'(?:^|[:,\s])METHOD=', line[10:]) for line in (manifest or '').splitlines()
+               if line.startswith('#EXT-X-KEY'))
+
+
+def install(target):
+    """给 yt-dlp 的分片下载器打补丁（整个程序只打一次；更新过的 yt-dlp 内核也一样）"""
+    from yt_dlp.downloader import fragment
+    from yt_dlp.downloader.fragment import FragmentFD
     from yt_dlp.networking.exceptions import HTTPError
     from yt_dlp.utils import DownloadError
-    if getattr(FragmentFD, '_vd_fragfix', False):
-        return
-    one, whole = FragmentFD._download_fragment, FragmentFD.download_and_append_fragments
-    report_retry, write_ytdl = HttpQuietDownloader.report_retry, FragmentFD._write_ytdl_file
+    # 每次仅安装一个入口，不能因为另一个被新版内核改名而一起失效。
+    if target == 'part':
+        one = FragmentFD._download_fragment
+    elif target == 'append':
+        whole = FragmentFD.download_and_append_fragments
+    elif target == 'retry':
+        report_retry = fragment.HttpQuietDownloader.report_retry
+    elif target == 'marker':
+        write_ytdl = FragmentFD._write_ytdl_file
+    elif target == 'manifest':
+        from yt_dlp.downloader.hls import HlsFD
+        readable = HlsFD.can_download
 
     def state_of(fd, info_dict):
         s = (getattr(fd, 'params', None) or {}).get('vd_frag')
         return s if isinstance(s, FragState) and not (info_dict or {}).get('is_live') else None    # 直播缺片很正常，照旧
-
-    def ask(fd, url, headers):
-        """把以前下成过的这一片再要一次，见 FragState.net"""
-        try:
-            with fd.ydl.urlopen(Request(url, headers=dict(headers or {}), extensions={'timeout': ASK_TIMEOUT})) as r:
-                got = r.read(512)
-                return 'ok' if got and not fastdl.is_page(got) else 'down'
-        except HTTPError as e:
-            return 'refused' if e.status < 500 and e.status != 429 else 'down'       # 服务器整个忙不过来：也等一等
-        except Exception:  # noqa: BLE001
-            return 'down'
 
     def is_page(name):
         try:
@@ -301,7 +338,7 @@ def install():
         _now.frag = (state, key)
 
         def others(status=0):
-            return state.net(key[0], lambda *good: ask(self, *good), status)
+            return state.net(key[0], lambda *good: probe(self.ydl, *good), status)
         try:
             ok = one(self, ctx, frag_url, info_dict, headers, request_data)
         except HTTPError as e:
@@ -382,26 +419,31 @@ def install():
                 ctx['dest_stream'].close()
                 if ctx.get('vd_merged') and os.path.isfile(ctx['tmpfilename']) and not os.path.isfile(self.ytdl_filename(ctx['filename'])):
                     self._write_ytdl_file(ctx)      # 下完了、改名失败（文件被占着）：断点文件已经删了，补上，再来一次直接改名
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as fallback:  # noqa: BLE001
+                logging.getLogger(__name__).info('改名失败后补存分片进度失败：%s', type(fallback).__name__)
             raise
 
-    readable = HlsFD.can_download
 
     def can_download(manifest, *args, **kw):
         """拿到的不是 m3u8，是公共 Wi-Fi 的登录网页、地址过期后给的网页：yt-dlp 把网页的每一行当成一片；
         已经下了几十片、接着下的时候，它觉得后面没有了，把半截视频当成下完了"""
         if '#EXT' not in manifest:
             raise DownloadError(f'unable to download video data: {fastdl.PAGE_TEXT}') from fastdl.DownloadFailed(fastdl.PAGE_TEXT)
+        if private_key(manifest):
+            raise DownloadError(PRIVATE_KEY)
         return readable(manifest, *args, **kw)
 
     def _write_ytdl_file(self, ctx):
         n = ctx.get('vd_merged')            # ctx['fragment_index'] 会被别的线程的进度回调改成「下完了几片」
         return write_ytdl(self, ctx if n is None else dict(ctx, fragment_index=n))
 
-    HlsFD.can_download = staticmethod(can_download)
-    FragmentFD._write_ytdl_file = _write_ytdl_file
-    HttpQuietDownloader.report_retry = _report_retry
-    FragmentFD._download_fragment = _download_fragment
-    FragmentFD.download_and_append_fragments = download_and_append_fragments
-    FragmentFD._vd_fragfix = True
+    if target == 'manifest':
+        HlsFD.can_download = staticmethod(can_download)
+    elif target == 'marker':
+        FragmentFD._write_ytdl_file = _write_ytdl_file
+    elif target == 'retry':
+        fragment.HttpQuietDownloader.report_retry = _report_retry
+    elif target == 'part':
+        FragmentFD._download_fragment = _download_fragment
+    elif target == 'append':
+        FragmentFD.download_and_append_fragments = download_and_append_fragments

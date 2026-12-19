@@ -43,6 +43,7 @@ local.properties
 *.dll
 *.bak
 .gradle/
+/android/.kotlin/
 /android/build/
 /android/app/build/
 /test.txt

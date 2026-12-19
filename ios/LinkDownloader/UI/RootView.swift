@@ -272,5 +272,21 @@ struct RootView: View {
                 Text("「\(pair.0.title)」(\(pair.1.quality)) 已于 \(fmtDateShort(pair.1.ts)) 下载过。")
             }
         }
+        // Duplicate pan / Telegram batch confirmation
+        .alert(
+            vm.pan.duplicatePrompt?.title ?? "这批文件已在下载列表中",
+            isPresented: Binding(get: { vm.pan.duplicatePrompt != nil }, set: { if !$0 { vm.pan.duplicatePrompt = nil } })
+        ) {
+            Button("再下一份") {
+                let prompt = vm.pan.duplicatePrompt
+                vm.pan.duplicatePrompt = nil
+                prompt?.onConfirm()
+            }
+            Button("取消", role: .cancel) {
+                vm.pan.duplicatePrompt = nil
+            }
+        } message: {
+            Text(vm.pan.duplicatePrompt?.message ?? "")
+        }
     }
 }

@@ -78,7 +78,19 @@ class PageFetcher(private val ctx: Context) {
     /** 后台打开网页、自动播放，看它去请求哪些视频地址。视频只记下地址、不真的下载：不费流量，也不会出声。
      *  play：自动播放用的脚本（sniffer.AUTOPLAY_JS）。返回 {title, url, html, ua, drm, hits: [{url, referer}]}，打不开时是空的。 */
     @JvmOverloads
-    fun watch(url: String, play: String, timeoutMs: Long = 25_000): String = synchronized(hunting) {
+    fun watch(url: String, play: String, timeoutMs: Long = 25_000, note: ParseNote? = null): String {
+        fun stopped() = note?.show("正在从网页里找视频…") == false
+        while (!hunting.tryLock(200, TimeUnit.MILLISECONDS)) if (stopped()) return "{}"
+        try {
+            if (stopped()) return "{}"
+            return watchPage(url, play, timeoutMs, ::stopped)
+        } finally {
+            watching = ""
+            hunting.unlock()
+        }
+    }
+
+    private fun watchPage(url: String, play: String, timeoutMs: Long, stopped: () -> Boolean): String {
         val found = Hunter()
         val done = CountDownLatch(1)
         var view: WebView? = null
@@ -95,8 +107,8 @@ class PageFetcher(private val ctx: Context) {
             override fun run() {
                 val v = view ?: return
                 val now = System.currentTimeMillis()
-                // 先放的常常是广告：有了以后再等 4 秒，看还有没有别的
-                if (now - t0 > timeoutMs || found.hits.isNotEmpty() && now - found.last > 4000) return finish(v)
+                // 广告、预览和音频不能让查找提前结束。正片出现后再等一会儿，收齐其他清晰度。
+                if (now - t0 >= timeoutMs || found.hasVideo && now - t0 >= 8000 && now - found.last >= 6000) return finish(v)
                 v.evaluateJavascript(play, null)
                 main.postDelayed(this, 1500)
             }
@@ -117,7 +129,14 @@ class PageFetcher(private val ctx: Context) {
                 done.countDown()
             }
         }
-        done.await(timeoutMs + 5_000, TimeUnit.MILLISECONDS)
+        var cancelled = false
+        while (!done.await(200, TimeUnit.MILLISECONDS)) {
+            if (stopped()) {
+                cancelled = true
+                break
+            }
+            if (System.currentTimeMillis() - t0 >= timeoutMs + 2_000) break
+        }
         val ua = CountDownLatch(1)
         var agent = ""
         main.post {
@@ -128,15 +147,16 @@ class PageFetcher(private val ctx: Context) {
             ua.countDown()
         }
         ua.await(2, TimeUnit.SECONDS)
-        watching = ""
+        if (cancelled) return "{}"
         val page = runCatching { JSONObject(out) }.getOrNull() ?: JSONObject()
         Log.i("VideoDL", "后台打开网页找视频：「${page.optString("title").take(40)}」${page.optString("html").length} 字，${found.hits.size} 个地址，${System.currentTimeMillis() - t0} 毫秒")
-        page.put("ua", agent).put("drm", found.drm).put("hits", JSONArray().apply { synchronized(found.hits) { found.hits.values.forEach { put(it) } } }).toString()
+        return page.put("ua", agent).put("drm", found.drm).put("hits", JSONArray().apply { synchronized(found.hits) { found.hits.values.forEach { put(it) } } }).toString()
     }
 
     /** 看网页请求了什么。在网页组件自己的线程里被叫 */
     private class Hunter : Client() {
         val hits: MutableMap<String, JSONObject> = java.util.Collections.synchronizedMap(LinkedHashMap())
+        @Volatile var hasVideo = false
         @Volatile var last = 0L
         @Volatile var drm = false
 
@@ -147,11 +167,19 @@ class PageFetcher(private val ctx: Context) {
             if (r.method == "POST" && LICENSE.containsMatchIn(r.url.toString())) drm = true
             if (ext in SEGMENTS) return nothing()
             // 没有后缀的视频地址：<video> 请求时总是带着 Range
-            if (ext in VIDEOS || !r.isForMainFrame && header("Range").startsWith("bytes=") && ext !in setOf("js", "css", "json")) {
-                val key = "${r.url.host}${r.url.path}"
-                if (hits.size < 60 && key !in hits) {
-                    hits[key] = JSONObject().put("url", r.url.toString()).put("referer", header("Referer"))
-                    last = System.currentTimeMillis()
+            if (ext in VIDEOS || ext in AUDIO || !r.isForMainFrame && header("Range").startsWith("bytes=") && ext !in setOf("js", "css", "json")) {
+                val path = r.url.path.orEmpty()
+                val quality = r.url.queryParameterNames.filter { it.lowercase() in MEDIA_FIELDS }.sorted()
+                    .map { it.lowercase() to r.url.getQueryParameter(it) }
+                val key = "${r.url.host}$path$quality"
+                synchronized(hits) {
+                    if (hits.size < 60 && key !in hits) {
+                        hits[key] = JSONObject().put("url", r.url.toString()).put("referer", header("Referer"))
+                        if (ext !in AUDIO && !PREVIEW.containsMatchIn(path)) {
+                            last = System.currentTimeMillis()
+                            hasVideo = true
+                        }
+                    }
                 }
                 return nothing()
             }
@@ -191,7 +219,11 @@ class PageFetcher(private val ctx: Context) {
         /** 正在后台打开哪个网页找视频（卡片上说一声，要等一会儿） */
         var watching by mutableStateOf("")
             private set
-        private val hunting = Any()         // 一次只找一个网页；和上面的 fetch 不共用，抖音不用等它
+        private val AUDIO = setOf("mp3", "m4a", "ogg", "wav", "opus")
+        private val MEDIA_FIELDS = setOf("quality", "resolution", "height", "width", "bitrate", "br", "definition", "qn", "res", "codec",
+            "id", "v", "vid", "video_id", "videoid", "file_id", "media_id", "episode", "asset")
+        private val PREVIEW = Regex("(?:^|[/._-])(?:ads?|advert|promo|preroll|pre-roll|trailer|preview|teaser|sample|thumb)(?:[/._-]|$)", RegexOption.IGNORE_CASE)
+        private val hunting = java.util.concurrent.locks.ReentrantLock()         // 一次只找一个网页；和上面的 fetch 不共用，抖音不用等它
         private val SKIP = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".mp4", ".mp3", ".m4a", ".woff", ".woff2", ".ttf")
         private val VIDEOS = setOf("m3u8", "mpd", "mp4", "m4v", "webm", "flv", "mov", "mkv")
         private val SEGMENTS = setOf("ts", "m4s", "m4f", "cmfv", "cmfa", "aac", "key", "vtt")

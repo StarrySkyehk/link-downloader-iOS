@@ -83,8 +83,9 @@ type Options struct {
 
 // Manager 管理 Telegram 登录、打开频道、扫描媒体和下载。所有方法都可以并发调用。
 type Manager struct {
-	opts  Options
-	store *store
+	LoginWarning string
+	opts         Options
+	store        *store
 
 	mu       sync.Mutex
 	proxy    string
@@ -117,6 +118,9 @@ func New(opts Options) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{opts: opts, store: st, sessions: map[string]*chanSession{}, stop: make(chan struct{})}
+	if err != nil {
+		m.LoginWarning = err.Error()
+	}
 	go m.gcLoop()
 	return m, nil
 }

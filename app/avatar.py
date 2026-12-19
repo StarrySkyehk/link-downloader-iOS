@@ -60,10 +60,6 @@ def _source_path():
     return None
 
 
-def has_source():
-    return _source_path() is not None
-
-
 def load_image(path):
     """读图片（手机照片按 EXIF 方向转正，太大的先缩小）。返回 (QImage 或 None, 错误说明)。"""
     r = QImageReader(path)

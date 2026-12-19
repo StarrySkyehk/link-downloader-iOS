@@ -17,13 +17,17 @@
 import hashlib
 import importlib.machinery
 import json
+import logging
 import os
 import re
 import shutil
 import sys
+import time
 import urllib.request
+import uuid
 import zipfile
 
+from . import fsutil
 from .config import DATA, ROOT
 
 OVERRIDE_DIR = os.path.join(DATA, 'core_update')
@@ -57,7 +61,7 @@ def _read_version(path):
         with open(path, encoding='utf-8') as f:
             m = re.search(r"__version__\s*=\s*'([^']+)'", f.read())
         return m.group(1) if m else None
-    except OSError:
+    except (OSError, UnicodeError):
         return None
 
 
@@ -102,21 +106,54 @@ def _remove_finder():
     sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _OverrideFinder)]
 
 
+def _retire(folder):
+    """仅清理和安装清单完全相符的旧副本。若夹了别的文件，整份另存。"""
+    try:
+        with open(os.path.join(folder, 'versions.json'), encoding='utf-8') as f:
+            hashes = json.load(f)['files']
+        names = {os.path.relpath(os.path.join(d, name), folder).replace(os.sep, '/')
+                 for d, _, files in os.walk(folder) for name in files
+                 if not (os.path.basename(d) == '__pycache__' and name.endswith('.pyc'))}
+        if hashes and names == set(hashes) | {'versions.json'} and _file_hashes(folder) == hashes:
+            shutil.rmtree(folder)
+            return
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    os.rename(folder, folder + '.saved-' + uuid.uuid4().hex)
+
+
+def _rename(src, dest):
+    # Windows 上扫描刚解压的文件时整个目录可能暂时不能改名。
+    for delay in (0.05, 0.15, 0.3):
+        try:
+            os.rename(src, dest)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.rename(src, dest)
+
+
 def install_override():
     """程序最开始调用（在导入 yt_dlp 之前）。返回是否使用了在线更新的版本。"""
+    global _verify_result
+    _verify_result = None
     if os.path.exists(RESET_MARK):               # 上次点了「恢复为内置版本」
         shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
         try:
             os.remove(RESET_MARK)
         except OSError:
             pass
-    if os.path.isfile(os.path.join(PENDING_DIR, 'versions.json')):      # 上次下载好的新内核：现在换上
-        shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
+    if os.path.isfile(os.path.join(PENDING_DIR, 'versions.json')):
+        prev = OVERRIDE_DIR + '.prev'
         try:
-            os.replace(PENDING_DIR, OVERRIDE_DIR)
+            if os.path.isdir(OVERRIDE_DIR):
+                if os.path.lexists(prev):
+                    _retire(prev)
+                _rename(OVERRIDE_DIR, prev)
+            _rename(PENDING_DIR, OVERRIDE_DIR)
         except OSError:
-            pass
-    shutil.rmtree(PENDING_DIR, ignore_errors=True)        # 没下完的残留
+            logging.getLogger(__name__).exception('未能换上新内核，保留更新包')
+            return False
     if not os.path.isfile(os.path.join(OVERRIDE_DIR, 'yt_dlp', '__init__.py')):
         return False
     ov, bv = _dir_version(OVERRIDE_DIR), bundled_version()
@@ -139,11 +176,7 @@ def _file_hashes(root):
             dirs[:] = [d for d in dirs if d != '__pycache__']
             for name in files:
                 path = os.path.join(folder, name)
-                h = hashlib.sha256()
-                with open(path, 'rb') as f:
-                    while chunk := f.read(256 * 1024):
-                        h.update(chunk)
-                out[os.path.relpath(path, root).replace('\\', '/')] = h.hexdigest()
+                out[os.path.relpath(path, root).replace('\\', '/')] = fsutil.sha256(path, 256 * 1024)
     return out
 
 
@@ -160,9 +193,15 @@ def verify_override(log=None):
         _verify_result = True
         return True
     problem = ''
+    attempted = False
     try:
         with open(os.path.join(OVERRIDE_DIR, 'versions.json'), encoding='utf-8') as f:
-            want = (json.load(f) or {}).get('files')
+            manifest = json.load(f)
+            if not isinstance(manifest, dict):
+                raise ValueError('校验信息格式不对')
+            want = manifest.get('files')
+            if want is not None and not isinstance(want, dict):
+                raise ValueError('文件清单格式不对')
         if want is None:
             # 2.5 之前下载的更新包没有记哈希：补记一次（之后才能发现改动）
             _write_manifest(OVERRIDE_DIR)
@@ -171,15 +210,46 @@ def verify_override(log=None):
             bad = [k for k in want if have.get(k) != want[k]] + [k for k in have if k not in want]
             if bad:
                 problem = f'{len(bad)} 个文件和安装时不一致（如 {bad[0]}）'
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         problem = f'读不出校验信息（{e}）'
+    if not problem:
+        attempted = True
+        try:
+            _smoke()
+        except (Exception, SystemExit) as exc:
+            problem = f'内核加载或试运行失败（{exc}）'
     if problem:
         _remove_finder()
-        shutil.rmtree(OVERRIDE_DIR, ignore_errors=True)
+        # 候选包可能只导入了一半。连同已继承候选 InfoExtractor 的自定义类一起卸下。
+        if attempted:
+            for name in list(sys.modules):
+                if name.split('.')[0] in _PACKAGES or name == __package__ + '.extractors':
+                    sys.modules.pop(name, None)
+            vars(sys.modules[__package__]).pop('extractors', None)
+        try:
+            _retire(OVERRIDE_DIR)
+        except OSError:
+            logging.getLogger(__name__).exception('无法移走损坏的更新包')
+        msg = f'在线更新的解析内核没有通过自检：{problem}。这次使用软件内置的版本'
         if log:
-            log('warning', f'在线更新的解析内核没有通过自检：{problem}。已删除，这次使用软件内置的版本')
+            log('warning', msg)
+        else:
+            logging.getLogger(__name__).warning(msg)
     _verify_result = not problem
     return _verify_result
+
+
+def _smoke():
+    """只在本次首次加载更新包时做，不请求网站。可选补丁允许各自降级。"""
+    import yt_dlp
+    from yt_dlp import utils
+    from . import extractors
+    if not all(callable(x) for x in (utils.DownloadCancelled, utils.DownloadError, extractors.register)):
+        raise TypeError('缺少下载接口')
+    with yt_dlp.YoutubeDL({'quiet': True, 'cachedir': False, 'outtmpl': '%(id)s.%(ext)s'}, auto_init=False) as ydl:
+        ydl.add_default_info_extractors()
+        if not ydl.get_info_extractor('Generic') or ydl.prepare_filename({'id': 'vd', 'ext': 'mp4'}) != 'vd.mp4':
+            raise RuntimeError('内核无法选择提取器或生成文件名')
 
 
 def _write_manifest(root, extra=None):
@@ -206,8 +276,8 @@ def _version_from_file():
                 v = _read_version(path)
                 if v:
                     return v
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as fallback:  # noqa: BLE001
+        logging.getLogger(__name__).info('读取内核版本失败：%s', type(fallback).__name__)
     return None
 
 
@@ -218,12 +288,17 @@ def current_version(block=True):
     v = _version_from_file()
     if v:
         return v
+    if _verify_result is None and override_active():
+        # 更新包缺失或读不出 version.py 时，不能为了查版本提前执行它的 __init__.py。
+        # 交给解析器在首次加载时统一自检，设置页和后台检查都不抢先导入。
+        return '（加载中）'
     if not block and 'yt_dlp' in sys.modules:      # 别的线程正在导入，不要在这里等
         return '（加载中）'
     try:
         from yt_dlp.version import __version__
         return __version__
-    except Exception:  # noqa: BLE001
+    except Exception as fallback:  # noqa: BLE001
+        logging.getLogger(__name__).info('获取当前版本失败：%s', type(fallback).__name__)
         return '未知'
 
 
@@ -311,8 +386,8 @@ def installed_version(dist):
     try:
         from importlib import metadata
         return metadata.version(dist)
-    except Exception:  # noqa: BLE001 - 打包版里没有元数据
-        pass
+    except Exception as fallback:  # noqa: BLE001 - 打包版里没有元数据
+        logging.getLogger(__name__).info('无法从安装信息读取依赖版本：%s', type(fallback).__name__)
     try:        # 打包时记下的版本（build.spec 写的 bundled_deps.json）
         with open(os.path.join(getattr(sys, '_MEIPASS', ROOT), 'bundled_deps.json'), encoding='utf-8') as f:
             v = (json.load(f) or {}).get(dist)

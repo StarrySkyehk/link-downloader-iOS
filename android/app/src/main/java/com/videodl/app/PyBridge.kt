@@ -12,13 +12,16 @@ fun interface ParseNote {
 
 /** 调用 Python 端（android_bridge.py → 复用电脑版的解析核心）。 */
 object PyBridge {
-    private val module by lazy { Python.getInstance().getModule("android_bridge") }
-    @Volatile private var initialized = false
+    private val bridge by lazy { Python.getInstance().getModule("android_bridge") }
+    @Volatile var initialized = false
+        private set
+    private val module get() = if (initialized) bridge else error(AppInit.ERROR)
 
     fun init(ctx: Context) {
         if (initialized) return
         synchronized(this) {
             if (!initialized) {
+                val module = bridge
                 // SecureStore：登录信息（B站、网站 cookies）用 Android Keystore 里的密钥加密保存
                 module.callAttr("init", ctx.filesDir.absolutePath, ctx.cacheDir.absolutePath, SecureStore)
                 JsEngine.attach(ctx)
@@ -38,12 +41,33 @@ object PyBridge {
     fun needsQueue(url: String): Boolean = module.callAttr("needs_queue", url).toBoolean()
 
     /** probe=false：从选集加入的视频，不用再查一遍所属合集。 */
-    fun parse(url: String, probe: Boolean, note: ParseNote): JSONObject =
-        JSONObject(module.callAttr("parse", url, probe, note).toString())
+    fun parse(url: String, probe: Boolean, playlet: String, note: ParseNote): JSONObject =
+        JSONObject(module.callAttr("parse", url, probe, note, playlet).toString())
+
+    fun directMedia(key: String, choice: String): String = module.callAttr("direct_media_url", key, choice).toString()
+
+    fun retain(key: String) = key.isNotEmpty() &&
+        bridgeResult { module.callAttr("retain_result", key).toBoolean() }.getOrDefault(false)
+
+    fun release(key: String) {
+        if (key.isNotEmpty()) bridgeResult { module.callAttr("release_result", key) }
+    }
+
+    /** 归还解析调用本身持有的份额，包括界面关掉、去重后没显示的那些。 */
+    fun releaseParsed(r: JSONObject) {
+        release(r.optString("key"))
+        r.optJSONObject("playlist")?.let { release(it.optString("key")) }
+        r.optJSONArray("videos")?.let { a ->
+            for (i in 0 until a.length()) release(a.getJSONObject(i).optString("key"))
+        }
+    }
 
     fun collectionEntries(key: String): JSONObject = JSONObject(module.callAttr("collection_entries", key).toString())
 
     /** B站 列表（UP 主主页 / 收藏夹…）的选集面板换来源：{entries, source} 或 {error} */
+    fun collectionMore(key: String, source: String, cursor: String, urls: String): JSONObject =
+        JSONObject(module.callAttr("collection_more", key, source, cursor, urls).toString())
+
     fun collectionSwitch(key: String, source: String): JSONObject =
         JSONObject(module.callAttr("collection_switch", key, source).toString())
 
@@ -54,12 +78,18 @@ object PyBridge {
     fun helpJson(): JSONObject = JSONObject(module.callAttr("help_json").toString())
 
     /** pick：图文帖只下这几张（「1,3,7」）；空 = 全部 */
-    fun download(key: String, index: Int, outDir: String, cb: DownloadCallback, wantSubs: Boolean, pick: String = ""): JSONObject =
-        JSONObject(module.callAttr("download", key, index, outDir, cb, wantSubs, pick).toString())
+    fun download(key: String, choice: String, outDir: String, cb: DownloadCallback, wantSubs: Boolean, pick: String = ""): JSONObject =
+        JSONObject(module.callAttr("download", key, choice, outDir, cb, wantSubs, pick).toString())
+
+    fun videoResumeToken(key: String, choice: String): String =
+        module.callAttr("video_resume_token", key, choice).toString()
+
+    fun videoResume(token: String, outDir: String, cb: DownloadCallback): JSONObject =
+        JSONObject(module.callAttr("video_resume", token, outDir, cb).toString())
 
     /** 只下载其中一段的准备（见 android_bridge.clip_prepare、Clip.kt） */
-    fun clipPrepare(key: String, index: Int, start: Double, end: Double, outDir: String, cb: DownloadCallback): JSONObject =
-        JSONObject(module.callAttr("clip_prepare", key, index, start, end, outDir, cb).toString())
+    fun clipPrepare(key: String, choice: String, start: Double, end: Double, outDir: String, cb: DownloadCallback): JSONObject =
+        JSONObject(module.callAttr("clip_prepare", key, choice, start, end, outDir, cb).toString())
 
     /** 网上文件的 [start, end) 这一块 */
     fun clipRead(id: Int, start: Long, end: Long): ByteArray =
@@ -75,20 +105,33 @@ object PyBridge {
         JSONObject(module.callAttr("comments_fetch", url, opts, outRoot, cb, ytKey).toString())
 
     /** 下载封面原图到 outDir：{path, ext} 或 {error} */
-    fun cover(key: String, outDir: String): JSONObject = JSONObject(module.callAttr("cover", key, outDir).toString())
+    fun cover(key: String, outDir: String, cb: DownloadCallback? = null): JSONObject =
+        JSONObject(module.callAttr("cover", key, outDir, cb).toString())
 
     /** 弹幕版（start、end：只要其中一段的弹幕，时间从 0 开始；area：显示范围，画面高度的百分之几）：下载弹幕并排好位置：{xml, layout, count} 或 {error} */
-    fun danmakuPrepare(key: String, index: Int, outDir: String, start: Double, end: Double, area: Int): JSONObject =
-        JSONObject(module.callAttr("danmaku_prepare", key, index, outDir, start, end, area).toString())
+    fun danmakuPrepare(key: String, choice: String, outDir: String, start: Double, end: Double, area: Int,
+                       cb: DownloadCallback?): JSONObject =
+        JSONObject(module.callAttr("danmaku_prepare", key, choice, outDir, start, end, area, cb).toString())
 
     // ---------------------------------------------------------- 下载历史
-    fun historyAdd(key: String, index: Int, uri: String, size: Long, suffix: String = "") {
-        module.callAttr("history_add", key, index, uri, size, suffix)
+    fun historyAdd(key: String, choice: String, uri: String, size: Long, outputs: List<SavedOutput>, suffix: String = "") =
+        module.callAttr("history_add", key, choice, uri, size, suffix, JSONArray(outputs.map { it.json() }).toString()).toLong()
+
+    fun historyItem(id: Long) = module.callAttr("history_item", id).toString()
+        .takeUnless { it.isEmpty() || it == "null" }?.let { JSONObject(it) }
+
+    fun outputIdentity(path: String): String = module.callAttr("output_identity", path).toString()
+
+    fun historyOutputs(rowId: Long): List<SavedOutput>? {
+        val raw = module.callAttr("history_outputs", rowId).toString()
+        if (raw == "null") return null
+        val rows = JSONArray(raw)
+        return List(rows.length()) { SavedOutput.from(rows.getJSONObject(it)) }
     }
 
     /** section：-1 = 全部，其它 = 某个分区 */
-    fun historyList(search: String = "", section: Long = -1): JSONArray =
-        JSONArray(module.callAttr("history_list", search, section).toString())
+    fun historyList(search: String = "", section: Long = -1, limit: Int = 500): JSONArray =
+        JSONArray(module.callAttr("history_list", search, section, limit).toString())
     fun historyDelete(id: Long) { module.callAttr("history_delete", id) }
     /** 详细信息：[[名称, 内容, 种类]]。media：从文件里读出来的；where：文件在哪（给人看的） */
     fun historyDetails(id: Long, media: String, where: String): JSONArray =
@@ -120,6 +163,8 @@ object PyBridge {
     fun historyRename(id: Long, title: String) { module.callAttr("history_rename", id, title) }
 
     // ---------------------------------------------------------- 网站登录信息（导入的 cookies）
+    fun cookiesPreview(text: String) = JSONObject(module.callAttr("cookies_preview", text).toString())
+    fun cookiesAccept(text: String, chosen: String) = JSONObject(module.callAttr("cookies_accept", text, chosen).toString())
     fun cookiesImport(path: String): JSONObject = JSONObject(module.callAttr("cookies_import", path).toString())
     fun cookiesStatus(): JSONObject = JSONObject(module.callAttr("cookies_status").toString())
     fun cookiesClear(site: String = ""): JSONObject = JSONObject(module.callAttr("cookies_clear", site).toString())

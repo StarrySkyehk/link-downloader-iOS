@@ -248,6 +248,9 @@ struct HomeView: View {
                             .background(Capsule().fill(P.subtle))
                         }
 
+                        optionChip(icon: "music", title: "仅音频", on: vm.audioOnly) {
+                            vm.toggleAudioOnly(!vm.audioOnly)
+                        }
                         optionChip(icon: "danmaku", title: "弹幕版", on: vm.wantDanmaku) {
                             vm.toggleDanmaku(!vm.wantDanmaku)
                         }

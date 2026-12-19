@@ -11,6 +11,12 @@ import (
 	"pandl/internal/share"
 )
 
+// 保留旧提示，同时让调用方能从错误链识别取消。
+type walkCancelled struct{ cause error }
+
+func (walkCancelled) Error() string   { return "已取消" }
+func (e walkCancelled) Unwrap() error { return e.cause }
+
 // 文件夹最多展开多少层。
 const maxWalkDepth = 64
 
@@ -103,7 +109,7 @@ func (c *Core) collectFiles(ctx context.Context, sid string, sess share.Session,
 	wg.Wait()
 	if err := context.Cause(ctx); err != nil {
 		if errors.Is(err, context.Canceled) {
-			return nil, errors.New("已取消")
+			return nil, walkCancelled{err}
 		}
 		return nil, err
 	}
@@ -239,7 +245,7 @@ func (c *Core) listTree(ctx context.Context, sid string, sess share.Session, dir
 	}
 	wg.Wait()
 	if parent.Err() != nil { // 界面取消了（关掉了这个分享）
-		return TreeResult{}, errors.New("已取消")
+		return TreeResult{}, walkCancelled{parent.Err()}
 	}
 	report(true)
 	return res, nil

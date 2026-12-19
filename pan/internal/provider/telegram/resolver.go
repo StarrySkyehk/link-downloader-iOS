@@ -15,6 +15,7 @@ import (
 	"github.com/gotd/td/tgerr"
 
 	"pandl/internal/engine"
+	"pandl/internal/problem"
 	"pandl/internal/queue"
 )
 
@@ -84,7 +85,7 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 	_, api, err := m.api(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNotLoggedIn) || errors.Is(err, ErrNoAPI) {
-			return nil, engine.Permanent(errors.New("Telegram 没有登录：登录后点「继续」"))
+			return nil, engine.Permanent(&friendlyError{msg: "Telegram 没有登录：登录后点「继续」", err: err})
 		}
 		return nil, err
 	}
@@ -96,7 +97,7 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 			if telegram.IsAuthLost(err) {
 				_ = m.store.clearLogin()
 				m.dropClientAsync()
-				return nil, engine.Permanent(errors.New("Telegram 登录已失效：重新登录后点「继续」"))
+				return nil, engine.Permanent(problem.With(problem.LoginExpired, errors.New("Telegram 登录已失效：重新登录后点「继续」")))
 			}
 			if tgerr.Is(err, "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID", "USER_ID_INVALID") {
 				return nil, engine.Permanent(friendly(err))
@@ -255,7 +256,7 @@ func (r *fileReader) mapErr(err error) error {
 	if telegram.IsAuthLost(err) {
 		_ = r.m.store.clearLogin()
 		r.m.dropClientAsync()
-		return engine.Permanent(errors.New("Telegram 登录已失效：重新登录后点「继续」"))
+		return engine.Permanent(problem.With(problem.LoginExpired, errors.New("Telegram 登录已失效：重新登录后点「继续」")))
 	}
 	return friendly(err) // 网络问题等：引擎会自动重试
 }

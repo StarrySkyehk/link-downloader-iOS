@@ -246,4 +246,43 @@ final class LinkDownloaderTests: XCTestCase {
             ng.changeMode(orig)
         }
     }
+
+    func testVersion292Features() async throws {
+        // MediaMuxer ETA helper
+        let eta = MediaMuxer.etaText(progress: 0.5, elapsed: 10.0)
+        XCTAssertFalse(eta.isEmpty, "Expected ETA text at 50% / 10s")
+        XCTAssertEqual(MediaMuxer.etaText(progress: 0.0, elapsed: 10.0), "")
+
+        // FormatOption default preview flag
+        let opt = FormatOption(
+            index: 0,
+            label: "1080P",
+            tag: "1080P",
+            res: 1080,
+            kind: "video",
+            ext: "mp4",
+            size: 0,
+            sizeText: "",
+            locked: false,
+            hdr: false,
+            vcodec: "avc1",
+            fps: 30,
+            save: ""
+        )
+        XCTAssertFalse(opt.preview)
+
+        // PanEngine startupWarning starts empty
+        XCTAssertEqual(PanEngine.shared.startupWarning, "")
+
+        // Refactored app/core package still initializes cleanly
+        try await Task.detached(priority: .userInitiated) {
+            try PyBridge.shared.ensureInitialized()
+        }.value
+        let info = await Task.detached { PyBridge.shared.coreInfo() }.value
+        XCTAssertFalse(((info["version"] as? String) ?? "").isEmpty)
+        let help = await Task.detached { PyBridge.shared.helpJSON() }.value
+        let guide = AppViewModel.parseHelpGuide(help)
+        XCTAssertFalse(guide.steps.isEmpty)
+        XCTAssertFalse(guide.faq.isEmpty)
+    }
 }

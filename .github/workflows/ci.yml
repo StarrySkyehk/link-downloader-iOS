@@ -1,4 +1,6 @@
-# 自动检查：每次推送到 main、每个 Pull Request 都跑一遍（不联网解析真实网站，几分钟内出结果）
+# 自动检查：每次推送到 main、每个 Pull Request 都跑一遍（不联网解析真实网站）。
+# 每一项具体跑什么写在 tools/release_check.py 的 checks() 里，和发布前在自己电脑上跑的是同一份；
+# 那里加了新的检查，这里也要写上。跑了几个测试、跳过几个，看每次运行首页最下面的表
 name: 检查
 
 on:
@@ -6,50 +8,120 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '17 10 * * 1'
 
 permissions:
   contents: read
 
 jobs:
-  python:
-    name: Python 核心（${{ matrix.os }}）
+  windows:
+    name: 电脑版（Windows，依赖装齐）
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: 校验并准备测试用的 FFmpeg 和 ffprobe
+        run: python -X utf8 tools/ci_ffmpeg.py
+      - name: 安装依赖
+        run: python -X utf8 -m pip install -c constraints.txt -r requirements.txt pyflakes==4.1.0
+      - name: 检查
+        run: python -X utf8 tools/release_check.py 两端一致性 没用到的变量和拼错的名字 核心离线测试 软件更新测试 审计用例 内核接口 主窗口冒烟测试
+
+  linux:
+    name: 解析核心（Linux，只装几样）
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      # 只装解析用的（requirements.txt 里锁的版本）；PySide6 这些没装，用到它们的测试会跳过
+      - name: 安装依赖
+        run: python -m pip install $(tr -d '\r' < requirements.txt | grep -oE '^(yt-dlp|curl_cffi|requests)[^ ]+')
+      - name: 语法检查（电脑版、安卓版和 iOS 版的 Python 代码）
+        run: python -m compileall -q app android/app/src/main/python ios/python tools
+      - name: 检查
+        run: python -X utf8 tools/release_check.py --bare 两端一致性 核心离线测试 软件更新测试 审计用例 内核接口
+
+  go:
+    name: 网盘引擎（Go，${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            what: '"Go vet" "Go 测试"'
+          # 全部，测试加上竞争检查（几个线程抢着改同一份数据）。格式、安卓的 vet 在哪边跑都一样，只在这边跑
+          - os: ubuntu-latest
+            what: go --race
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      # 解析内核按 requirements.txt 里锁的版本装；PySide6 这些没装，用到它们的测试会自动跳过
-      - name: 安装测试依赖
-        shell: bash
-        run: python -m pip install requests $(tr -d '\r' < requirements.txt | grep -oE '^yt-dlp[^ ]+')
-      - name: 语法检查（电脑版、安卓版和 iOS 版的 Python 代码）
-        run: python -m compileall -q app android/app/src/main/python ios/python tools
-      - name: 软件更新测试
-        run: python tools/test_app_update.py
-      - name: 核心离线回归测试
-        run: python tools/test_core_offline.py
-
-  go:
-    name: 网盘引擎（Go）
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: pan
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: pan/go.mod
           cache-dependency-path: pan/go.sum
-      - name: 格式检查
-        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
-      # 和正式编译一样的标签：BT 不带 WebRTC（nowebtorrent）、uTP 用纯 Go 实现（purego_utp，手机交叉编译开着 cgo 也不用 C++）
-      - name: go vet
-        run: go vet -tags nowebtorrent,purego_utp ./...
-      - name: go test
-        run: go test -tags nowebtorrent,purego_utp ./...
+      - name: 检查
+        run: python -X utf8 tools/release_check.py ${{ matrix.what }}
+
+  android:
+    name: 手机版（编译、代码检查、单元测试）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'    # Chaquopy 装手机里的 Python 依赖要用同一个版本
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'        # 和打包用的（Android Studio 自带的）一样
+          cache: gradle
+      - name: 安装编译引擎指定的 NDK
+        run: |
+          ndk=$(awk -F'"' '/^    ndkVersion = "/ { print $2 }' android/app/build.gradle.kts)
+          test -n "$ndk"
+          test -d "$ANDROID_HOME/ndk/$ndk" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"
+      - name: 检查
+        run: python -X utf8 tools/release_check.py 安卓编译
+
+  kernel:
+    name: 每周内核检查（${{ matrix.channel }}）
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [bundled, stable, nightly]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: 只换本次检查用的内核和配套脚本
+        run: |
+          python -m pip install $(tr -d '\r' < requirements.txt | grep -oE '^(yt-dlp|curl_cffi|requests)[^ ]+')
+          if [ "${{ matrix.channel }}" = stable ]; then
+            python -m pip install -U 'yt-dlp[default]'
+          elif [ "${{ matrix.channel }}" = nightly ]; then
+            python -m pip install -U --pre 'yt-dlp[default]'
+          fi
+          python -m yt_dlp --version
+      - name: 同一组补丁、直链、分片、片段、直播停止和离线测试
+        run: python -X utf8 tools/release_check.py --bare 内核接口 核心离线测试

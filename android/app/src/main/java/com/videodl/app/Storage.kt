@@ -11,6 +11,8 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.MediaStore
+import android.system.Os
+import android.system.OsConstants
 import java.io.File
 
 /**
@@ -75,41 +77,84 @@ object Storage {
     /** 图文帖的图片存在哪（给用户看） */
     fun describePictures(ctx: Context): String = tree(ctx)?.let { treeLabel(it) } ?: "相册「$FOLDER」"
 
-    /** 「不让相册显示」：自选文件夹里放（或删掉）.nomedia。「.」开头的隐藏文件夹本来就不显示 */
+    // 同一个文档地址可以换成另一份文件。只认本软件创建且没有变过的空文件。
+    private fun markerIdentity(r: ContentResolver, uri: Uri): String? =
+        r.openFileDescriptor(uri, "r")?.use {
+            val s = Os.fstat(it.fileDescriptor)
+            if (!OsConstants.S_ISREG(s.st_mode) || s.st_ino == 0L || s.st_size != 0L) null
+            else "$uri/${s.st_dev}/${s.st_ino}/${s.st_ctim.tv_sec}/${s.st_ctim.tv_nsec}"
+        }
+
+    internal fun syncMarker(hide: Boolean, mine: String?, exists: Boolean, create: () -> String?,
+                            current: () -> String?, remove: () -> Boolean): String? {
+        if (!exists) return if (hide) create() else null
+        if (mine == null || current() != mine) return null
+        return if (!hide && remove()) null else mine
+    }
+
+    /** 「不让相册显示」只管理本软件在这个文件夹新建的 .nomedia。 */
+    @Synchronized
     fun applyHide(ctx: Context) {
         val tree = tree(ctx) ?: return
-        val hide = prefs(ctx).getBoolean("save_hide", false)
+        val p = prefs(ctx)
+        val key = "created_nomedia:$tree"
         runCatching {
             val r = ctx.contentResolver
             val root = DocumentsContract.getTreeDocumentId(tree)
-            val existing = findChild(r, tree, root, ".nomedia")
-            if (hide && existing == null) {
-                DocumentsContract.createDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, root),
-                    "application/octet-stream", ".nomedia")
-            } else if (!hide && existing != null) {
-                DocumentsContract.deleteDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, existing.first))
+            fun find() = findChild(r, tree, root, ".nomedia")?.let {
+                DocumentsContract.buildDocumentUriUsingTree(tree, it.first)
             }
+            val existing = find()
+            val mine = syncMarker(p.getBoolean("save_hide", false), p.getString(key, null), existing != null,
+                create = {
+                    val created = DocumentsContract.createDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, root),
+                        "application/octet-stream", ".nomedia")
+                    created?.takeIf { it == find() }?.let { markerIdentity(r, it) }
+                },
+                current = { markerIdentity(r, checkNotNull(existing)) },
+                remove = { DocumentsContract.deleteDocument(r, checkNotNull(existing)) })
+            p.edit().putString(key, mine).apply()
         }.onFailure { android.util.Log.w("videodl", "设置 .nomedia 失败", it) }
     }
 
+    /** 自选文件夹可能来自远程网盘。写出时顺便计算摘要，不为备份再下载一遍。 */
+    data class Written(val uri: Uri, val digest: String = "")
+
+    internal fun writeAndHash(out: java.io.OutputStream, write: (java.io.OutputStream) -> Unit): String {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        java.security.DigestOutputStream(out, hash).use(write)
+        return sha256(hash)
+    }
+
+    private fun sha256(hash: java.security.MessageDigest) =
+        "sha256:" + hash.digest().joinToString("") { "%02x".format(it) }
+
     /** 下载好的视频、音频（主文件）：按保存位置存；GIF 是图片，存到相册（「图片/链接解析下载器」） */
-    fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, isCancelled: () -> Boolean = { false }): Uri {
-        if (mime.startsWith("image/")) return saveToPictures(ctx, src, "", displayName, mime, isCancelled)
-        tree(ctx)?.let { return writeToTree(ctx, it, "", displayName, mime) { out -> copy(src, out, isCancelled) } }
+    fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, tree: Uri?, isCancelled: () -> Boolean): Written {
+        if (mime.startsWith("image/")) return saveToPictures(ctx, src, "", displayName, mime, tree, isCancelled)
+        tree?.let { return writeToTree(ctx, it, "", displayName, mime) { out -> copy(src, out, isCancelled) } }
         if (location(ctx) == "movies" && mime.startsWith("video/")) {
-            return save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_MOVIES}/$FOLDER",
-                displayName, mime) { out -> copy(src, out, isCancelled) }
+            return Written(save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_MOVIES}/$FOLDER",
+                displayName, mime) { out -> copy(src, out, isCancelled) })
         }
-        return saveToDownloads(ctx, src, displayName, mime, isCancelled = isCancelled)
+        return Written(saveToDownloads(ctx, src, displayName, mime, isCancelled = isCancelled))
+    }
+
+    // 写入前才判断实际目标。未获授权而回落到本机的文件不需要访问云端。
+    private fun extraTree(ctx: Context, allowWrite: (Boolean) -> Boolean): Uri? {
+        val target = tree(ctx)
+        if (!allowWrite(target != null)) throw java.util.concurrent.CancellationException("已跳过附件")
+        return target
     }
 
     /** 字幕、弹幕数据这些附属文件：自选文件夹时放在它里面的子文件夹，否则在「下载/链接解析下载器/<子文件夹>」 */
-    fun saveExtra(ctx: Context, src: File, displayName: String, mime: String, subfolder: String): Uri {
-        tree(ctx)?.let { return writeToTree(ctx, it, subfolder, displayName, mime) { out -> copy(src, out) { false } } }
-        return saveToDownloads(ctx, src, displayName, mime, subfolder)
+    fun saveExtra(ctx: Context, src: File, displayName: String, mime: String, subfolder: String,
+                  isCancelled: () -> Boolean, allowWrite: (Boolean) -> Boolean): Written {
+        extraTree(ctx, allowWrite)?.let { return writeToTree(ctx, it, subfolder, displayName, mime) { out -> copy(src, out, isCancelled) } }
+        return Written(saveToDownloads(ctx, src, displayName, mime, subfolder, isCancelled))
     }
 
-    private fun copy(src: File, out: java.io.OutputStream, isCancelled: () -> Boolean) {
+    internal fun copy(src: File, out: java.io.OutputStream, isCancelled: () -> Boolean) {
         src.inputStream().use { input ->
             val buf = ByteArray(1 shl 20)
             while (true) {
@@ -123,7 +168,7 @@ object Storage {
 
     /** 在自选文件夹（下面的 subPath 子文件夹，没有就建）里新建文件并写入；同名时系统会自动加「 (1)」 */
     private fun writeToTree(ctx: Context, tree: Uri, subPath: String, displayName: String, mime: String,
-                            write: (java.io.OutputStream) -> Unit): Uri {
+                            write: (java.io.OutputStream) -> Unit): Written {
         val r = ctx.contentResolver
         var dirId = DocumentsContract.getTreeDocumentId(tree)
         for (part in subPath.split('/').filter { it.isNotEmpty() }) {
@@ -135,12 +180,11 @@ object Storage {
         val uri = DocumentsContract.createDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, dirId), mime, displayName)
             ?: error("没法在保存位置「${treeLabel(tree)}」新建文件")
         try {
-            r.openOutputStream(uri, "w")!!.use(write)
+            return Written(uri, writeAndHash(checkNotNull(r.openOutputStream(uri, "w")), write))
         } catch (e: Exception) {
             runCatching { DocumentsContract.deleteDocument(r, uri) }
             throw e
         }
-        return uri
     }
 
     /** 文件夹里叫 name 的文件：(documentId, mime)；没有返回 null */
@@ -154,12 +198,58 @@ object Storage {
     }
 
     /** 自选文件夹里的文件读不到真实路径（云盘上传要路径）：复制一份到缓存，传完删掉 */
-    fun cacheCopy(ctx: Context, uri: Uri, name: String): String? = runCatching {
-        val dir = File(ctx.cacheDir, "cloud_upload").apply { mkdirs() }
-        val f = File(dir, safeName(name, 120))
-        ctx.contentResolver.openInputStream(uri)!!.use { input -> f.outputStream().use { input.copyTo(it, 1 shl 20) } }
-        f.path
+    suspend fun cacheCopy(ctx: Context, uri: Uri, name: String, beforeRead: suspend () -> Unit): String? = runCatching {
+        beforeRead()
+        ctx.contentResolver.openInputStream(uri)!!.use { input ->
+            copyUpload(ctx.cacheDir, input, name) { beforeRead() }.path
+        }
     }.getOrNull()
+
+    internal inline fun copyUpload(cache: File, input: java.io.InputStream, name: String,
+                                  beforeRead: () -> Unit = {}): File {
+        // 单独目录保留原文件名。创建不成功就停，不能复用同名的旧文件。
+        val dir = File(File(cache, "cloud_upload"), java.util.UUID.randomUUID().toString())
+        check(dir.mkdirs())
+        val f = File(dir, safeName(name, 120))
+        check(f.createNewFile())
+        try {
+            f.outputStream().use { out ->
+                val buf = ByteArray(1 shl 20)
+                while (true) {
+                    beforeRead()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                }
+            }
+            return f
+        } catch (e: Exception) {
+            f.delete()
+            dir.delete()
+            throw e
+        }
+    }
+
+    internal inline fun digest(input: java.io.InputStream, beforeRead: () -> Unit = {}): String {
+        val hasher = java.security.MessageDigest.getInstance("SHA-256")
+        val bytes = ByteArray(65536)
+        while (true) {
+            beforeRead()
+            val n = input.read(bytes)
+            if (n < 0) break
+            hasher.update(bytes, 0, n)
+        }
+        return sha256(hasher)
+    }
+
+    internal fun dropUpload(cache: File, file: File): Boolean {
+        val dir = file.parentFile ?: return false
+        if (dir.parentFile != File(cache, "cloud_upload") || dir.canonicalFile != dir.absoluteFile ||
+            runCatching { java.util.UUID.fromString(dir.name) }.isFailure) return false
+        if (!file.delete()) return false
+        dir.delete()              // 仅空目录
+        return true
+    }
 
     fun safeName(name: String, limit: Int = 80): String =
         name.replace('|', '｜').replace(':', '：').replace('?', '？')      // 和电脑版一致：换成全角
@@ -190,29 +280,36 @@ object Storage {
 
     /** 图文帖的图片（和实况视频）存到相册：「图片/链接解析下载器/<标题>/」。视频走视频库（同一个文件夹，相册里一起显示）。 */
     fun saveToPictures(ctx: Context, src: File, folder: String, displayName: String, mime: String,
-                       isCancelled: () -> Boolean = { false }): Uri {
-        tree(ctx)?.let { return writeToTree(ctx, it, folder, displayName, mime) { out -> copy(src, out, isCancelled) } }
+                       tree: Uri?, isCancelled: () -> Boolean): Written {
+        tree?.let { return writeToTree(ctx, it, folder, displayName, mime) { out -> copy(src, out, isCancelled) } }
         val dir = "${Environment.DIRECTORY_PICTURES}/$FOLDER" + if (folder.isNotEmpty()) "/$folder" else ""
         val collection = if (mime.startsWith("video/")) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                          else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        return save(ctx, collection, dir, displayName, mime) { out -> copy(src, out, isCancelled) }
+        return Written(save(ctx, collection, dir, displayName, mime) { out -> copy(src, out, isCancelled) })
     }
 
     /** 封面存到相册（「图片/链接解析下载器」），统一转成 JPG，相册和各种 App 都能直接看。 */
-    fun saveCover(ctx: Context, src: File, displayName: String): Uri {
+    fun saveCover(ctx: Context, src: File, displayName: String, allowWrite: (Boolean) -> Boolean,
+                  isCancelled: () -> Boolean): Written {
+        if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
         val dir = "${Environment.DIRECTORY_PICTURES}/$FOLDER"
         val isJpeg = src.extension.lowercase() in setOf("jpg", "jpeg")
         val bmp = if (isJpeg) null else BitmapFactory.decodeFile(src.absolutePath)
         val write: (java.io.OutputStream) -> Unit = { out ->
             if (bmp != null) {
-                bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                bmp.recycle()
+                if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
+                check(bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)) { "封面转换失败" }
+                if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
             } else {
-                src.inputStream().use { it.copyTo(out) }
+                copy(src, out, isCancelled)
             }
         }
-        tree(ctx)?.let { return writeToTree(ctx, it, "", "$displayName.jpg", "image/jpeg", write) }   // 自选文件夹：封面也放这里
-        return save(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, dir, "$displayName.jpg", "image/jpeg", write)
+        try {
+            extraTree(ctx, allowWrite)?.let { return writeToTree(ctx, it, "", "$displayName.jpg", "image/jpeg", write) }
+            return Written(save(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, dir, "$displayName.jpg", "image/jpeg", write))
+        } finally {
+            bmp?.recycle()
+        }
     }
 
     private fun save(ctx: Context, collection: Uri, relativePath: String, displayName: String, mime: String,
@@ -225,16 +322,26 @@ object Storage {
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = resolver.insert(collection, values) ?: error("无法在「$relativePath」创建文件")
+        publishPending(
+            write = { resolver.openOutputStream(uri)!!.use(write) },
+            publish = {
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            },
+            discard = { resolver.delete(uri, "${MediaStore.MediaColumns.IS_PENDING} = 1", null) })
+        return uri
+    }
+
+    internal fun publishPending(write: () -> Unit, publish: () -> Int, discard: () -> Unit) {
         try {
-            resolver.openOutputStream(uri)!!.use(write)
+            write()
+            check(publish() == 1) { "未能完成文件保存" }
         } catch (e: Exception) {
-            resolver.delete(uri, null, null)
+            // 只清本次新建、且尚未发布的那一行。清理失败也要把原来的错误报给用户。
+            runCatching(discard)
             throw e
         }
-        values.clear()
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
-        return uri
     }
 
     fun mimeOf(ext: String): String = when (ext.lowercase()) {

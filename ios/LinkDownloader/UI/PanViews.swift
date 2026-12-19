@@ -828,9 +828,18 @@ struct PanAccountRows: View {
                     }
                 }
             ) {
-                Text(actionLabel)
-                    .font(.system(size: 13.5))
-                    .foregroundColor(acc?.loggedIn == true && acc?.expired == false ? P.text3 : P.accent)
+                HStack(spacing: 10) {
+                    if let acc, acc.loggedIn {
+                        Button("检测") {
+                            vm.pan.checkAccount(p, force: true, manual: true)
+                        }
+                        .font(.system(size: 13))
+                        .foregroundColor(P.accent)
+                    }
+                    Text(actionLabel)
+                        .font(.system(size: 13.5))
+                        .foregroundColor(acc?.loggedIn == true && acc?.expired == false ? P.text3 : P.accent)
+                }
             }
         }
         SettingsRow(

@@ -318,6 +318,12 @@ struct SettingsView: View {
                     .tint(P.brand)
             }
 
+            SettingsRow(icon: "music", title: "仅下载音频", subtitle: "优先选择纯音频轨道，或自动导出为 M4A", subtitleIsTip: true) {
+                Toggle("", isOn: Binding(get: { vm.audioOnly }, set: { vm.toggleAudioOnly($0) }))
+                    .labelsHidden()
+                    .tint(P.brand)
+            }
+
             SettingsRow(icon: "subtitles", title: "同时下载字幕 (.srt)", subtitle: "自动下载B站/YouTube中文及原文字幕", subtitleIsTip: true) {
                 Toggle("", isOn: Binding(get: { vm.wantSubs }, set: { vm.toggleSubs($0) }))
                     .labelsHidden()
@@ -446,7 +452,8 @@ struct SettingsView: View {
             SettingsRow(
                 icon: "code",
                 title: "当前内核：\(ver)\(ejs)",
-                subtitle: "引擎：嵌入式 CPython 3.13 + JavaScriptCore + Go PanEngine \(srcTag)"
+                subtitle: vm.core.note.isEmpty ? "引擎：嵌入式 CPython 3.13 + JavaScriptCore + Go PanEngine \(srcTag)" : vm.core.note,
+                subtitleColor: vm.core.note.isEmpty ? nil : P.accent
             ) {
                 if vm.core.updating {
                     ProgressView().tint(P.brand)

@@ -6,15 +6,19 @@
 - Card / ProgressLine / Toggle / Segmented / Avatar / PlatformTag / Overlay
 - 窗口外观：Win11 标题栏配色、菜单圆角
 """
+import logging
+import html
 import ctypes
 import math
+import os
 import sys
+import tempfile
 import time
 import weakref
 
 import shiboken6
 from PySide6.QtCore import (
-    Property, QAbstractAnimation, QEasingCurve, QEvent, QEventLoop, QObject, QPointF, QPropertyAnimation, QRect, QRectF,
+    Property, QAbstractAnimation, QEasingCurve, QEvent, QEventLoop, QObject, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
     QSize, Qt, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
@@ -26,9 +30,16 @@ from PySide6.QtWidgets import (
     QStyleOptionComboBox, QStyleOptionSlider, QStylePainter, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import icons, theme
+from . import config, icons, theme
 from .theme import PLATFORM_COLORS, P, c
 from .titlebar import TITLE_H
+
+
+def plain_tip(text):
+    """Qt 自动识别提示里的 HTML。只有需要转义时才用显式的富文本容器。"""
+    if '<' not in text:
+        return text
+    return '<qt>' + html.escape(text).replace('\n', '<br>') + '</qt>'
 
 
 _font_cache = {}
@@ -458,13 +469,13 @@ class NavItem(_HoverButton):
 
     def set_collapsed(self, on):
         self.collapsed = on
-        self.setToolTip(self.text() if on else '')
+        self.setToolTip(plain_tip(self.text()) if on else '')
         self.update()
 
     def event(self, e):
         if e.type() == QEvent.ToolTip and not self.toolTip():
             if self._elided:
-                QToolTip.showText(e.globalPos(), self.text(), self)
+                QToolTip.showText(e.globalPos(), plain_tip(self.text()), self)
             else:
                 QToolTip.hideText()
             return True
@@ -1305,9 +1316,10 @@ class TagFlow(QLayout):
     """卡片上的一行小标签：放不下的自动换到下一行，不会把卡片撑宽（撑宽了右边的「下载」按钮就跑到窗口外面去了）。
     最后一个宽度策略是 Ignored 的（作者 · 时长 …）占这一行剩下的宽度，剩得太少时也换行。"""
 
-    def __init__(self, spacing=6, tail=90):
+    def __init__(self, spacing=6, tail=90, *, right_from=None):
         super().__init__()
         self._items, self._gap, self._tail = [], spacing, tail
+        self._right_from = right_from
         self._sizes, self._heights = None, {}       # 标签没变时不用每次都重新量（几百张卡片时拖动窗口大小才不卡）
         self.setContentsMargins(0, 0, 0, 0)
 
@@ -1373,12 +1385,17 @@ class TagFlow(QLayout):
                 width = room - x
             lines[-1].append((it, x, width, high))
             x += width + self._gap
-        y = r.y()
+        y, index = r.y(), 0
         for line in lines:
             h = max((high for *_, high in line), default=0)
-            if move:
+            if move and line:
+                # 失败卡片的帮助靠左，其余按钮在各自一行靠右。
+                spare = room - line[-1][1] - line[-1][2]
                 for it, x, width, high in line:
+                    if self._right_from is not None and index >= self._right_from:
+                        x += spare
                     it.setGeometry(QRect(r.x() + x, y + (h - high) // 2, width, high))
+                    index += 1
             y += h + 4
         return max(0, y - 4 - r.y())
 
@@ -1787,12 +1804,16 @@ class Dialog(Overlay):
         v.setSpacing(0)
         self.head = QHBoxLayout()
         self.head.setSpacing(12)
-        self.title = QLabel(title)
+        self.title = QLabel()
+        self.title.setTextFormat(Qt.PlainText)
+        self.title.setText(title)
         self.title.setObjectName('dialogTitle')
         self.title.setWordWrap(True)
         self.head.addWidget(self.title, 1)
         v.addLayout(self.head)
-        self.text = QLabel(text)
+        self.text = QLabel()
+        self.text.setTextFormat(Qt.PlainText)
+        self.text.setText(text)
         self.text.setObjectName('dialogText')
         self.text.setWordWrap(True)
         self.text.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -1915,8 +1936,8 @@ def style_window(w, caption_role='bg'):
         _dwm(hwnd, 35, _colorref(caption_role))        # 标题栏背景
         _dwm(hwnd, 36, _colorref('text'))               # 标题文字
         _dwm(hwnd, 34, _colorref('border_strong'))      # 窗口边框
-    except Exception:  # noqa: BLE001 - 旧系统不支持
-        pass
+    except Exception as fallback:  # noqa: BLE001 - 旧系统不支持
+        logging.getLogger(__name__).info('设置窗口样式失败：%s', type(fallback).__name__)
 
 
 def round_popup(w):
@@ -1926,8 +1947,8 @@ def round_popup(w):
         hwnd = int(w.winId())
         _dwm(hwnd, 33, 3)                               # 小圆角
         _dwm(hwnd, 34, _colorref('border_strong'))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as fallback:  # noqa: BLE001
+        logging.getLogger(__name__).info('更新窗口边框失败：%s', type(fallback).__name__)
 
 
 class ChromeFilter(QObject):
@@ -1953,3 +1974,80 @@ def popup_menu(parent=None):
     m = QMenu(parent)
     m.setFont(px_font(13))
     return m
+
+
+def _save_folders(win, paths, default=None):
+    s = win.settings
+    previous = s.download_dir, s.recent_dirs
+    if default is not None:
+        s.download_dir = default
+    s.recent_dirs = paths
+    try:
+        s.save()
+        return True
+    except OSError as e:
+        s.download_dir, s.recent_dirs = previous
+        alert(win, '保存设置失败', str(e))
+        return False
+
+
+def use_folder(win, path, *, default=False):
+    """只有用户选中时才检查目录。卡片的选择不改全局设置里的下载目录。"""
+    try:
+        if not os.path.isabs(path) or not os.path.isdir(path):
+            raise OSError('文件夹不存在或设备已断开，请检查后重试。')
+        # Windows 上只看读写标志不能判断当前用户能否创建文件。
+        with tempfile.TemporaryFile(dir=path):
+            pass
+    except OSError as e:
+        alert(win, '无法使用这个文件夹', f'{path}\n{e}\n仍使用原来的保存位置。')
+        return False
+    paths = config.recent_folders([path, *win.settings.recent_dirs])
+    return _save_folders(win, paths, path if default else None)
+
+
+def folder_menu(win, button, current, open_dir, choose_dir, switch):
+    """视频、网盘和 Telegram 共用最近记录，切换交给各自的入口。"""
+    m = popup_menu(win)
+    m.setStyleSheet('QMenu { menu-scrollable: 1; }')
+    m.setToolTipsVisible(True)
+    available = min(win.width(), button.screen().availableGeometry().width())
+    width = min(520, max(100, available - 108 - m.fontMetrics().horizontalAdvance('10　')))
+
+    def label(path):
+        return m.fontMetrics().elidedText(path, Qt.ElideMiddle, width).replace('&', '&&')
+
+    def remove(path):
+        _save_folders(win, [p for p in win.settings.recent_dirs if p != path])
+
+    def clear():
+        if confirm(win, '清空最近位置记录？', '只清空记录，当前保存位置、文件夹和文件都不变。', ok='清空记录'):
+            _save_folders(win, [])
+
+    head = m.addAction(label(current))
+    head.setEnabled(False)
+    head.setToolTip(current)
+    m.addSeparator()
+    m.addAction(icons.icon('folder', c('text2')), '打开文件夹', open_dir)
+    m.addAction(icons.icon('settings', c('text2')), '更改保存位置…', choose_dir)
+    paths = win.settings.recent_dirs
+    if paths:
+        m.addSeparator()
+        m.addAction('最近位置').setEnabled(False)
+        forget = QMenu('移除单条记录', m)
+        forget.setFont(m.font())
+        forget.setToolTipsVisible(True)
+        for n, path in enumerate(paths, 1):
+            name = f'{n}　{label(path)}'
+            action = m.addAction(name, lambda _=False, p=path: switch(p))
+            action.setCheckable(True)
+            action.setChecked(os.path.normcase(os.path.normpath(current)) == os.path.normcase(path))
+            action.setData(path)
+            action.setToolTip(path)
+            item = forget.addAction(name, lambda _=False, p=path: remove(p))
+            item.setToolTip(f'只移除记录，不删除文件夹\n{path}')
+        m.addSeparator()
+        m.addMenu(forget)
+        m.addAction('清空最近位置记录', clear)
+    m.exec(button.mapToGlobal(QPoint(0, button.height() + 4)))
+    m.deleteLater()

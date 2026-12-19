@@ -7,7 +7,7 @@ B站 合集里有分P的那几集（entries 带 'group'）：先放一行组名�
 import threading
 from collections import Counter
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
@@ -29,12 +29,17 @@ GROUP = Qt.UserRole + 1         # 分P属于第几集（组名那一行也有）
 
 
 class EpisodeDialog(QDialog):
-    _loaded = Signal(str, object, str)          # 来源 key, entries, 错误
+    _loaded = Signal(object, object, str)
+    _page = Signal(object, object, str)
 
-    def __init__(self, col, existing_urls=(), parent=None, loader=None):
+    def __init__(self, col, existing_urls=(), parent=None, loader=None, post_loader=None):
         super().__init__(parent)
         self.col = col
         self.loader = loader
+        self._post_loader = post_loader
+        self._reading = None
+        self._page.connect(self._on_page)
+        self.finished.connect(self._dismiss)
         self.auto_download = False
         self.selected = []
         self.picked = {}                # url → (第几个列表, 在列表里第几个, entry)：勾选过的（跨列表累积）
@@ -50,6 +55,7 @@ class EpisodeDialog(QDialog):
         self.head = QLabel()
         self.head.setObjectName('sectionTitle')
         self.head.setWordWrap(True)
+        self.head.setTextFormat(Qt.PlainText)
         v.addWidget(self.head)
         self.sources = None
         if len(col.get('sources') or []) > 1:
@@ -62,6 +68,23 @@ class EpisodeDialog(QDialog):
             self.sources.setToolTip('换一个列表：在不同列表里勾选的视频会一起加入解析')
             self.sources.currentIndexChanged.connect(self._switch)
             v.addWidget(self.sources)
+        self.posts = None
+        if col.get('posts'):
+            bar = QHBoxLayout()
+            self.posts = QLabel()
+            self.posts.setWordWrap(True)
+            self.posts.setTextFormat(Qt.PlainText)
+            bar.addWidget(self.posts, 1)
+            self.more = QPushButton('继续读')
+            self.all_posts = QPushButton('读取剩余全部')
+            self.stop = QPushButton('停止读取')
+            self.more.clicked.connect(lambda: self._read_posts(False))
+            self.all_posts.clicked.connect(lambda: self._read_posts(True))
+            self.stop.clicked.connect(self._stop)
+            for b in (self.more, self.all_posts, self.stop):
+                b.setObjectName('small')
+                bar.addWidget(b)
+            v.addLayout(bar)
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜索标题…')
         self.search.setClearButtonEnabled(True)
@@ -96,6 +119,10 @@ class EpisodeDialog(QDialog):
 
         foot = QHBoxLayout()
         self.auto = QCheckBox('解析完自动下载（按输入框下方「清晰度」的设置）')
+        if self.posts is not None:
+            self.auto.setToolTip(self.auto.text())
+            self.auto.setText('解析完自动下载')
+            self.after_btn.hide()  # 主页没有当前正在看的那一集
         self.auto.setChecked(True)
         foot.addWidget(self.auto)
         foot.addStretch(1)
@@ -122,6 +149,12 @@ class EpisodeDialog(QDialog):
             text = f'{col["kind"]}：{col.get("title") or "未命名"}　·　{src["label"]}'
         else:
             text = f'{col["kind"]}：{col.get("title") or "未命名"}'
+        if self._is_posts():
+            self._post_status()
+            self.head.setText(text[:100])
+            return
+        if self.posts is not None:
+            self._post_status()
         if loading:
             text += '　（正在读取…）'
         else:
@@ -133,16 +166,17 @@ class EpisodeDialog(QDialog):
                 text += f'　（共 {len(self.entries)} 个视频' + (f'，{bad} 个已失效' if bad else '') + '）'
         self.head.setText(text)
 
-    def _fill(self, entries, cur=-1):
+    def _fill(self, entries, cur=-1, start=0):
         self.entries = entries
         self.list.blockSignals(True)
-        self.list.clear()
+        if not start:
+            self.list.clear()
         width = len(str(max([len(entries)] + [e.get('no') or 0 for e in entries])))
         rows = {}
         parts = Counter(e.get('no') for e in entries if e.get('group'))        # 第几集 → 几个分P
         bold = QFont(self.list.font())
         bold.setBold(True)
-        for i, e in enumerate(entries):
+        for i, e in enumerate(entries[start:], start):
             group = e.get('group')
             if group and (i == 0 or entries[i - 1].get('group') != group or entries[i - 1].get('no') != e.get('no')):
                 head = QListWidgetItem(f'{e.get("no") or 0:0{width}d}　{group}　（{parts[e.get("no")]} 个分P，点这里整集勾选）')
@@ -154,6 +188,8 @@ class EpisodeDialog(QDialog):
             mark = '　·　当前' if i == cur else ''
             bad = e.get('invalid')
             num = '　　' if group else f'{e.get("no") or i + 1:0{width}d}　'
+            if self.col['kind'] == '短剧':
+                num = ''  # 有可靠集号时标题已包含，缺集号时不能拿列表位置代替
             text = f'{num}{e["title"]}' + (f'　·　{_dur(e.get("duration"))}' if e.get('duration') else '') \
                 + ('　·　已失效' if bad else '') + mark
             item = QListWidgetItem(text)
@@ -175,42 +211,116 @@ class EpisodeDialog(QDialog):
             self.list.scrollToItem(self.list.item(rows[cur]), QListWidget.PositionAtCenter)
         if self.after_btn is not None:
             self.after_btn.setEnabled(cur >= 0)
-        self._filter(self.search.text())
+        self._filter(self.search.text(), start)
         self._set_head()
         self._update_count()
 
-    def _switch(self, idx):
-        key = self.sources.itemData(idx)
-        if key is None or key == self.col.get('source') and self._loading is None:
+    def _is_posts(self):
+        return self.posts is not None and not self._loading and self.col.get('source', '').startswith('up:')
+
+    def _post_status(self, message=''):
+        cursor = self.col['posts']
+        on = self._is_posts()
+        self.posts.setVisible(on)
+        busy = self._reading is not None
+        for button in (self.more, self.all_posts):
+            button.setVisible(on and not busy and bool(cursor['next']))
+        self.stop.setVisible(on and busy)
+        total = cursor['total']
+        note = message or ('正在读取…' if busy else cursor['note'])
+        self.posts.setText(f'已读 {len(self.entries)}' + (f' / {total}' if total else '') + (f' · {note}' if note else ''))
+
+    def _stop(self):
+        self._reading = None
+        self._post_status('已停止')
+
+    def _dismiss(self, _result):
+        self._reading = self._loading = None
+
+    def _read_posts(self, read_all):
+        if not self._is_posts() or self._reading or not self.col['posts']['next']:
             return
-        if self.loader is None:
+        self._reading = object()
+        self._post_status()
+        self._next_page(self._reading, read_all)
+
+    def _next_page(self, token, read_all):
+        if token is not self._reading:
             return
-        self._loading = key
-        self.list.setEnabled(False)
-        self.col['source'] = key
-        self._set_head(loading=True)
+        source, state = self._source(), self.col['posts']
+        seen = {e['url'] for e in self.entries}
+        load = self._post_loader
 
         def work():
             try:
-                entries = self.loader(self.col, key)
-                self._loaded.emit(key, entries, '')
+                rows, cursor = load(source, state, seen)
+                result, error = (rows, cursor, read_all), ''
             except Exception as e:  # noqa: BLE001
-                self._loaded.emit(key, None, str(e) or e.__class__.__name__)
+                result, error = None, str(e) or '读取失败，请重试'
+            try:
+                self._page.emit(token, result, error)
+            except RuntimeError:
+                pass   # 已关闭
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_loaded(self, key, entries, error):
-        if key != self._loading:
-            return              # 读的时候又换了别的列表
+    def _on_page(self, token, result, error):
+        if token is not self._reading:
+            return
+        if error:
+            self._reading = None
+            self._post_status(error)
+            return
+        rows, cursor, read_all = result
+        start = len(self.entries)
+        self.entries.extend(rows)
+        self.col['posts'] = cursor
+        self._source().update(loaded=len(self.entries), count=cursor['total'])
+        if read_all and cursor['next']:
+            QTimer.singleShot(500, self, lambda: self._next_page(token, True))
+        else:
+            self._reading = None
+        self._fill(self.entries, start=start)
+
+    def _switch(self, idx):
+        key = self.sources.itemData(idx)
+        if key is None or self.loader is None or key == self.col.get('source') and self._loading is None:
+            return
+        self._reading = None
+        token = self._loading = object()
+        self.list.setEnabled(False)
+        self._set_head(loading=True)
+        # switch 会修改字典。旧请求只能写入自己的副本，快速切换 A → B → A 也不会串页。
+        snapshot = dict(self.col, sources=[dict(s) for s in self.col['sources']])
+        loader = self.loader
+
+        def work():
+            try:
+                entries, error = loader(snapshot, key), ''
+            except Exception as e:  # noqa: BLE001
+                entries, error = None, str(e) or e.__class__.__name__
+            try:
+                self._loaded.emit(token, (key, entries), error)
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_loaded(self, token, result, error):
+        if token is not self._loading:
+            return
+        key, entries = result
         self._loading = None
         self.list.setEnabled(True)
         if error:
-            self.entries = []
-            self.list.clear()
+            self.sources.blockSignals(True)
+            self.sources.setCurrentIndex(self.sources.findData(self.col.get('source')))
+            self.sources.blockSignals(False)
+            self._set_head()
             self.head.setText(f'读取失败：{error}')
             return
+        self.col.update(source=key, entries=entries)
         src = self._source()
         if src is not None and self.sources is not None:
-            # 个数以实际读到的为准（下拉框里显示的是接口给的总数）
+            src['loaded'] = len(entries)
             i = self.sources.findData(key)
             if i >= 0:
                 self.sources.setItemText(i, f'{src["label"]}（{src.get("count") or len(entries)}）')
@@ -273,10 +383,10 @@ class EpisodeDialog(QDialog):
         self.list.blockSignals(False)
         self._update_count()
 
-    def _filter(self, text):
+    def _filter(self, text, start=0):
         """按标题搜。组名对上时整集都显示；组里有对上的分P时也显示组名"""
         text = text.strip().lower()
-        items = [self.list.item(i) for i in range(self.list.count())]
+        items = [self.list.item(i) for i in range(start, self.list.count())]
         i = 0
         while i < len(items):
             it = items[i]

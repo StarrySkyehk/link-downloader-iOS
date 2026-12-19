@@ -388,6 +388,7 @@ final class AppViewModel: ObservableObject {
 
     // Download preferences
     @Published var defaultRes: Int = 1080
+    @Published var audioOnly: Bool = false
     @Published var wantSubs: Bool = true
     @Published var wantCover: Bool = false
     @Published var wantDanmaku: Bool = false
@@ -454,11 +455,11 @@ final class AppViewModel: ObservableObject {
     private let ud = UserDefaults.standard
 
     var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.8.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.9.2"
     }
 
     var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "21"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "22"
     }
 
     var showUpdateBanner: AppUpdateInfo? {
@@ -484,6 +485,7 @@ final class AppViewModel: ObservableObject {
         nickname = ud.string(forKey: "nickname") ?? ""
 
         defaultRes = ud.object(forKey: "default_res") as? Int ?? 1080
+        audioOnly = ud.bool(forKey: "audio_only")
         wantSubs = ud.object(forKey: "want_subs") as? Bool ?? true
         wantCover = ud.object(forKey: "want_cover") as? Bool ?? false
         wantDanmaku = ud.object(forKey: "want_danmaku") as? Bool ?? false
@@ -742,6 +744,14 @@ final class AppViewModel: ObservableObject {
     func chooseDefaultRes(_ res: Int) {
         defaultRes = res
         ud.set(res, forKey: "default_res")
+    }
+
+    func toggleAudioOnly(_ on: Bool) {
+        audioOnly = on
+        ud.set(on, forKey: "audio_only")
+        for item in items where item.state == "ok" && item.images.isEmpty {
+            item.selected = pickDefaultOptionIndex(options: item.options, targetRes: defaultRes)
+        }
     }
 
     func toggleSubs(_ on: Bool) {
@@ -1432,7 +1442,8 @@ final class AppViewModel: ObservableObject {
                 hdr: (o["hdr"] as? Bool) ?? false,
                 vcodec: (o["vcodec"] as? String) ?? "",
                 fps: (o["fps"] as? NSNumber)?.doubleValue ?? 0,
-                save: (o["save"] as? String) ?? ""
+                save: (o["save"] as? String) ?? "",
+                preview: (o["preview"] as? Bool) ?? false
             )
         }
 
@@ -1451,7 +1462,8 @@ final class AppViewModel: ObservableObject {
                 hdr: false,
                 vcodec: "",
                 fps: 0,
-                save: ""
+                save: "",
+                preview: false
             ))
         }
         item.options = opts
@@ -1480,6 +1492,9 @@ final class AppViewModel: ObservableObject {
     private func pickDefaultOptionIndex(options: [FormatOption], targetRes: Int) -> Int {
         let unlocked = options.indices.filter { !options[$0].locked }
         guard !unlocked.isEmpty else { return 0 }
+        if audioOnly, let audioIdx = unlocked.first(where: { options[$0].kind == "audio" }) {
+            return audioIdx
+        }
         let videos = unlocked.filter { options[$0].kind == "video" }
         guard !videos.isEmpty else { return unlocked[0] }
         if targetRes <= 0 { return videos[0] }
@@ -2010,10 +2025,14 @@ final class AppViewModel: ObservableObject {
                 let bundled = (r["bundled"] as? String) ?? ""
                 let downloaded = (r["downloaded"] as? String) ?? ""
                 let active = (r["active"] as? Bool) ?? false
+                let warning = (r["error"] as? String) ?? ""
                 self.core.ytDlpVersion = ver
                 self.core.ejsVersion = (r["ejs"] as? String) ?? (r["yt_dlp_ejs"] as? String) ?? ""
                 self.core.updated = active || (!downloaded.isEmpty && downloaded != bundled)
                 self.core.canReset = !downloaded.isEmpty || active
+                if !warning.isEmpty {
+                    self.core.note = warning
+                }
             }
         }
     }

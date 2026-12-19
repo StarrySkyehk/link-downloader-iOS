@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"pandl/internal/problem"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -146,41 +146,8 @@ func TestCollectFilesCancel(t *testing.T) {
 		cancel()
 	}()
 	_, err := c.collectFiles(ctx, "sid", sess, []share.Entry{{ID: "d", Name: "d", IsDir: true}})
-	if err == nil || err.Error() != "已取消" {
-		t.Fatalf("取消后应该返回“已取消”，实际：%v", err)
-	}
-}
-
-func TestClipboardLinksRemembered(t *testing.T) {
-	dir := t.TempDir()
-	c := &Core{seen: loadSeenLinks(filepath.Join(dir, "seen.json"))}
-	text := "链接: https://pan.baidu.com/s/1AbCdEf?pwd=x9y8 提取码: x9y8\nhttps://pan.quark.cn/s/0a1b2c3d4e5f"
-	if got := c.ClipboardLinks(text); len(got) != 2 || got[0].Pwd != "x9y8" {
-		t.Fatalf("第一次应该识别出 2 个链接：%+v", got)
-	}
-	if got := c.ClipboardLinks(text); len(got) != 0 {
-		t.Fatalf("同一个链接不应该再次提醒：%+v", got)
-	}
-	// 重启后（重新读取记录）也不再提醒
-	c2 := &Core{seen: loadSeenLinks(filepath.Join(dir, "seen.json"))}
-	if got := c2.ClipboardLinks(text + "\nhttps://www.123pan.com/s/abc-DEF"); len(got) != 1 || got[0].ID != "abc-DEF" {
-		t.Fatalf("重启后只应该提醒新链接：%+v", got)
-	}
-	if got := c2.ClipboardLinks("普通文字，没有链接"); len(got) != 0 {
-		t.Fatalf("没有链接时不应该提醒：%+v", got)
-	}
-}
-
-func TestSeenLinksLimit(t *testing.T) {
-	s := loadSeenLinks(filepath.Join(t.TempDir(), "seen.json"))
-	for i := 0; i < maxSeenLinks+10; i++ {
-		s.mark(share.Link{Provider: "baidu", ID: fmt.Sprint(i)})
-	}
-	if len(s.keys) != maxSeenLinks || len(s.set) != maxSeenLinks {
-		t.Fatalf("记录数应该是 %d，实际 %d/%d", maxSeenLinks, len(s.keys), len(s.set))
-	}
-	if !s.mark(share.Link{Provider: "baidu", ID: "0"}) {
-		t.Fatal("最早的记录应该已被丢掉")
+	if !errors.Is(err, context.Canceled) || problem.Code(err) != "cancelled" || err.Error() != "已取消" {
+		t.Fatalf("取消后应保留编号和原提示：%v %s", err, problem.Code(err))
 	}
 }
 
@@ -210,7 +177,7 @@ func TestListTreeCancel(t *testing.T) {
 	c := &Core{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := c.listTree(ctx, "sid", &slowSession{}, []string{"d"}); err == nil {
-		t.Fatal("取消后应该返回错误")
+	if _, err := c.listTree(ctx, "sid", &slowSession{}, []string{"d"}); !errors.Is(err, context.Canceled) || problem.Code(err) != "cancelled" || err.Error() != "已取消" {
+		t.Fatalf("取消后应保留编号和原提示：%v %s", err, problem.Code(err))
 	}
 }

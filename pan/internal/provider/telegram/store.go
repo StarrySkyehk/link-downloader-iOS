@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 
@@ -63,32 +62,25 @@ func openStore(path string, prot account.Protector) (*store, error) {
 		prot = account.DefaultProtector()
 	}
 	s := &store{path: path, prot: prot}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return s, nil
+	var loaded *state
+	if err := account.ReadLogin(path, storeMagic, "Telegram 登录信息", prot, func(plain []byte) bool {
+		return json.Unmarshal(plain, &loaded) == nil && loaded != nil
+	}); err != nil {
+		if errors.Is(err, account.ErrPreserved) {
+			return s, err
+		}
+		return nil, err
 	}
-	if err != nil {
-		return s, err
-	}
-	text := strings.TrimSpace(string(data))
-	if !strings.HasPrefix(text, storeMagic) {
-		return s, errors.New("Telegram 登录信息文件格式不对，已忽略")
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(text, storeMagic))
-	if err != nil {
-		return s, errors.New("Telegram 登录信息文件损坏，已忽略")
-	}
-	plain, err := prot.Unprotect(raw)
-	if err != nil {
-		return s, errors.New("Telegram 登录信息无法解密（可能是换了电脑或系统用户），需要重新登录")
-	}
-	if err := json.Unmarshal(plain, &s.st); err != nil {
-		return s, errors.New("Telegram 登录信息文件损坏，已忽略")
+	if loaded != nil {
+		s.st = *loaded
 	}
 	return s, nil
 }
 
 func (s *store) saveLocked() error {
+	if s.prot == nil {
+		return nil
+	}
 	plain, err := json.Marshal(s.st)
 	if err != nil {
 		return err

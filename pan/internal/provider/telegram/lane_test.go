@@ -128,9 +128,10 @@ func simulate(t *testing.T, files int, size int64, rate float64, connect, limit 
 				func(context.Context, bool) (*engine.Source, error) {
 					return &engine.Source{Size: size, MaxConns: connsPerFile, Open: open}, nil
 				}, engine.State{})
-			stop := make(chan struct{})
+			stop, watched := make(chan struct{}), make(chan struct{})
 			var at99 time.Time
 			go func() {
+				defer close(watched)
 				for {
 					select {
 					case <-stop:
@@ -144,6 +145,7 @@ func simulate(t *testing.T, files int, size int64, rate float64, connect, limit 
 			}()
 			err := d.Run(ctx)
 			close(stop)
+			<-watched // 等它真的停了，下面才好读 at99
 			if err != nil {
 				t.Logf("第 %d 个没下完：%.1f%%，%v", i+1, float64(d.Downloaded())*100/float64(size), err)
 				tails[i] = -1

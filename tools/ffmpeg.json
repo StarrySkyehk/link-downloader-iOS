@@ -1,0 +1,15 @@
+{
+  "version": "N-127709-g5993347a1b-20261019",
+  "sha256": {
+    "avcodec-63.dll": "66f36cd7ddcd92754682b7d5a79ffc6693de4777749c6e951625baba74dd5a89",
+    "avdevice-63.dll": "3baa89a27bd8402183e69f14d3ea4203890f2a0b692079daebba242963a06d74",
+    "avfilter-12.dll": "41c8543698a759f94b188875df8daba4dfc8e70bd0e7c371f422617a6bf1d841",
+    "avformat-63.dll": "d64a03e3d62aa4232f5657a582e467ffe55ab2634e1c49ff4fa50f461a435bf9",
+    "avutil-61.dll": "dad04df46d94dca8c68421cce9ffbca01c992ef91e2746ab670ca7133f1e851b",
+    "ffmpeg.exe": "3193019cfe4471c46a85d7dc1cf9a6d3d79fc6ccf727acb01487fae42a87fd27",
+    "ffprobe.exe": "883a5c8ee59e97065340c850fb05e17daf2fafe6738f73a41d6f6c5c601fdabc",
+    "LICENSE.txt": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+    "swresample-7.dll": "fa307e550411de00304b5b008751add5deb14ac584b689b48454d345f18269cd",
+    "swscale-10.dll": "41eb12075c928d6f4809a9d29b33cf4116157736f669e38f51f4d4f95ceb165b"
+  }
+}

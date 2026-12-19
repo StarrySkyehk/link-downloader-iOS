@@ -12,7 +12,7 @@ import (
 
 func TestStoreRoundTripEncrypted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "accounts.dat")
-	s, err := Open(path, nil)
+	s, err := Open(path, testProtector(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func TestStoreRoundTripEncrypted(t *testing.T) {
 	if strings.Contains(string(raw), "secret-token-xyz") || strings.Contains(string(raw), "测试") {
 		t.Fatal("账号文件里不应该能直接看到令牌")
 	}
-	s2, err := Open(path, nil)
+	s2, err := Open(path, testProtector(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestStoreRoundTripEncrypted(t *testing.T) {
 	if err := s2.Delete("pan123"); err != nil {
 		t.Fatal(err)
 	}
-	s3, _ := Open(path, nil)
+	s3, _ := Open(path, testProtector(t))
 	if _, ok := s3.Get("pan123"); ok {
 		t.Fatal("退出登录后账号应该被删除")
 	}
@@ -43,7 +43,7 @@ func TestStoreRoundTripEncrypted(t *testing.T) {
 func TestCorruptFileIgnored(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "accounts.dat")
 	os.WriteFile(path, []byte(fileMagic+"!!!"), 0o600)
-	s, err := Open(path, nil)
+	s, err := Open(path, testProtector(t))
 	if err == nil || s == nil || len(s.List()) != 0 {
 		t.Fatalf("损坏的文件应返回空账号和提示：%v", err)
 	}
@@ -62,7 +62,7 @@ func TestJWTExpiry(t *testing.T) {
 // 登录失效的标记：只对被拒的那一次登录有效；检查的时候用户退出、重新登录了，不能把旧的存回去
 func TestExpiredMark(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "acc.dat")
-	s, err := Open(path, nil)
+	s, err := Open(path, testProtector(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestExpiredMark(t *testing.T) {
 	if a, ok := s.Get("x"); !ok || a.Nickname != "旧" {
 		t.Fatal("失效了账号也要留着，界面上要说是哪个账号")
 	}
-	if again, err := Open(path, nil); err != nil || again.Expired("x") {
+	if again, err := Open(path, testProtector(t)); err != nil || again.Expired("x") {
 		t.Fatal("失效不存盘：下次启动重新问")
 	}
 	fresh := old
@@ -144,4 +144,16 @@ func TestNeedsLogin(t *testing.T) {
 	if s := NeedLogin(errors.New("要登录")).Error(); s != "要登录" {
 		t.Errorf("显示的文字不能变：%s", s)
 	}
+}
+
+func testProtector(t *testing.T) Protector {
+	t.Helper()
+	if p := DefaultProtector(); p != nil {
+		return p
+	}
+	p, err := NewKeyProtector(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

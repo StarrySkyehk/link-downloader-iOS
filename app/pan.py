@@ -7,10 +7,12 @@
 数据目录：%APPDATA%\\VideoDownloader\\pan（任务列表、加密保存的网盘账号、网盘下载设置）。
 第一次启动时，如果用过 PanDL，会把它保存的网盘账号复制过来，不用重新扫码。
 """
+import glob
 import itertools
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -57,6 +59,14 @@ QUEUED, RUNNING, PAUSED, COMPLETED, FAILED = 'queued', 'running', 'paused', 'com
 _NET_METHODS = {'openShare', 'addShareTasks', 'resume', 'resumeMany', 'resumeAll', 'retryFailed', 'refreshAccount'}
 
 
+# 秒。识别只在本地做，扫描、登录和批量添加可能要等网络、用户操作。
+REQUEST_TIMEOUT = {
+    'detect': 3, 'tgDetect': 3, 'ping': 5, 'listTasks': 15, 'getSettings': 15,
+    'openShare': 180, 'listDir': 180, 'listTree': 600, 'addShareTasks': 900,
+    'tgOpen': 180, 'tgScan': 3600, 'tgDownload': 900, 'tgLoginQR': 300, 'pollQR': 60,
+}
+
+
 def is_pan_url(url):
     return bool(_PAN_URL_RE.match(url or ''))
 
@@ -86,7 +96,8 @@ def migrate_pandl_accounts():
     """用过 PanDL 网盘下载器时，把它保存的网盘账号复制过来（同一个 Windows 用户才能解密，换电脑无效）。"""
     src = os.path.join(OLD_PANDL_DIR, 'accounts.dat')
     dst = os.path.join(DATA_DIR, 'accounts.dat')
-    if os.path.isfile(src) and not os.path.exists(dst):
+    # 读不出的登录刚刚改了名，不能因此把另一个软件的账号重新拷回来。
+    if os.path.isfile(src) and not os.path.exists(dst) and not glob.glob(glob.escape(dst) + '.broken*'):
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
             shutil.copy2(src, dst)
@@ -103,6 +114,35 @@ def fmt_bytes(n):
             return f'{n:.0f} {unit}' if unit == 'B' else f'{n:.1f} {unit}' if n < 100 else f'{n:.0f} {unit}'
         n /= 1024
     return ''
+
+
+def error_code(error):
+    """仅兼容上一个版本的引擎和没有编号的旧回复。未知的新编号也不能按文字猜。"""
+    if code := getattr(error, 'code', ''):
+        return code
+    if not error:
+        return ''
+    if error == '已取消':
+        return 'cancelled'
+    for text, code in (('请先登录', 'login_required'), ('登录已', 'login_expired'), ('API ID', 'api_required'),
+                       ('过期', 'session_expired'), ('代理', 'proxy')):
+        if text in error:
+            return code
+    return 'other'
+
+
+class EngineMessage(str):
+    """保留回调的字符串接口，显示用原文，判断用编号。"""
+    def __new__(cls, message, code=''):
+        obj = super().__new__(cls, message)
+        obj.code = code or error_code(str(obj))
+        return obj
+
+
+def needs_login(task):
+    if task.get('code'):
+        return task['code'] in ('login_required', 'login_expired')
+    return bool(task.get('needLogin'))
 
 
 class Engine(QObject):
@@ -126,14 +166,17 @@ class Engine(QObject):
         self.settings = {}
         self.tasks = {}              # 任务 ID → 任务信息（引擎的 TaskView + 实时进度）
         self.tasks_loaded = False    # 已经拿到完整的任务列表（之前收到的只是零星的变化）
+        self._list_failed = False
         self.total_speed = 0
         self._ids = itertools.count(1)
         self._callbacks = {}
         self._waiters = {}
         self._lock = threading.Lock()
-        self._write_lock = threading.Lock()
+        self._outgoing = None
+        self._timers = {}
         self._stopping = False
         self._restarts = 0
+        self._ready_since = None
         self._download_dir = ''
         self.before_net = None       # 见 _NET_METHODS：窗口把「代理变了就告诉引擎」的函数放在这里
         self._message.connect(self._dispatch)
@@ -145,9 +188,9 @@ class Engine(QObject):
         if not os.path.isfile(exe):
             self._fail(f'找不到网盘解析组件：{exe}')
             return
-        migrate_pandl_accounts()
-        os.makedirs(DATA_DIR, exist_ok=True)
         try:
+            migrate_pandl_accounts()
+            os.makedirs(DATA_DIR, exist_ok=True)
             self.proc = subprocess.Popen(
                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -156,28 +199,51 @@ class Engine(QObject):
             self._fail(f'网盘解析组件启动失败：{e}')
             return
         self._stopping = False
+        self.error = ''
+        self._outgoing = queue.SimpleQueue()
+        threading.Thread(target=self._write_stdin, args=(self.proc, self._outgoing), daemon=True, name='pan-in').start()
         threading.Thread(target=self._read_stdout, args=(self.proc,), daemon=True, name='pan-out').start()
         threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True, name='pan-log').start()
 
-    def stop(self, timeout=8):
-        """退出软件时调用：让引擎保存进度后退出。"""
+    def retry(self, download_dir):
+        if self._stopping:
+            return
+        if self.alive:
+            if self._list_failed:
+                self._request_tasks()
+            return
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        self._restarts = 0
+        self.start(download_dir)
+
+    def stop(self, timeout=7.5):
+        """引擎约 6 秒收尾。发命令、等进程和回收都共用同一个时限。"""
         self._stopping = True
+        self.alive = False
         p = self.proc
         if p is None or p.poll() is not None:
             return
+        end = time.monotonic() + timeout
         try:
-            self.call_sync('shutdown', timeout=timeout)
-        except Exception:  # noqa: BLE001
-            pass
+            self.call_sync('shutdown', timeout=max(0, timeout - 0.5))
+        except RuntimeError as exc:
+            log.info('等待网盘解析组件停止：%s', exc)
         try:
-            p.stdin.close()
-            p.wait(timeout=3)
-        except Exception:  # noqa: BLE001
+            p.wait(timeout=max(0, end - time.monotonic() - 0.25))
+        except subprocess.TimeoutExpired:
+            log.warning('网盘解析组件未及时退出')
             p.kill()
-        self.alive = False
+            p.wait(timeout=max(0, end - time.monotonic()))
+
+    def _clear_progress(self):
+        self.alive = self.tasks_loaded = False
+        self.total_speed = 0
+        self.tasks.clear()
+        self.tasks_changed.emit([], [])
 
     def _fail(self, msg):
-        self.alive = False
+        self._clear_progress()
         self.error = msg
         log.warning(msg)
         self.failed.emit(msg)
@@ -190,15 +256,19 @@ class Engine(QObject):
         rid = next(self._ids)
         if callback is not None:
             self._callbacks[rid] = callback
+            # 由字典持有；等 deleteLater 处理时，引擎对象可能已销毁。
+            timer = self._timers[rid] = QTimer(singleShot=True)
+            timer.timeout.connect(lambda: self._expire(rid))
+            timer.start(int(1000 * REQUEST_TIMEOUT.get(method, 90)))
         if not self._send({'id': rid, 'method': method, 'params': params or {}}):
-            self._callbacks.pop(rid, None)
+            self._take(rid)
             if callback is not None:
                 err = self.error or '网盘解析组件没有运行'
-                QTimer.singleShot(0, lambda: callback(None, err))
+                QTimer.singleShot(0, lambda: self._invoke(callback, None, err))
         return rid
 
     def call_sync(self, method, params=None, timeout=5):
-        """很快就有结果的请求（如识别链接）可以直接等结果。失败时抛出 RuntimeError。"""
+        """供退出收尾使用，界面操作用 call。失败时抛出 RuntimeError。"""
         rid = next(self._ids)
         ev = threading.Event()
         box = {}
@@ -213,11 +283,31 @@ class Engine(QObject):
             with self._lock:
                 self._waiters.pop(rid, None)
         if box.get('error'):
-            raise RuntimeError(box['error'])
+            raise RuntimeError(EngineMessage(box['error'], box.get('code')))
         return box.get('result')
 
+    def _take(self, rid):
+        timer = self._timers.pop(rid, None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+        return self._callbacks.pop(rid, None)
+
+    def _expire(self, rid):
+        cb = self._take(rid)
+        if cb is not None:
+            self.interrupt(rid)
+            self._invoke(cb, None, '网盘解析组件没有响应，请重试')
+
+    @staticmethod
+    def _invoke(cb, result, error):
+        try:
+            cb(result, error)
+        except Exception:
+            log.exception('网盘请求的回调出错')
+
     def cancel(self, rid):
-        self._callbacks.pop(rid, None)
+        self._take(rid)
         self._send({'id': 0, 'method': 'cancel', 'params': {'request': rid}})
 
     def interrupt(self, rid):
@@ -225,36 +315,74 @@ class Engine(QObject):
         self._send({'id': 0, 'method': 'cancel', 'params': {'request': rid}})
 
     def _send(self, msg):
-        p = self.proc
-        if p is None or p.poll() is not None:
+        p, outgoing = self.proc, self._outgoing
+        if p is None or outgoing is None or p.poll() is not None:
             return False
-        data = (json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8')
-        try:
-            with self._write_lock:
-                p.stdin.write(data)
-                p.stdin.flush()
-            return True
-        except (OSError, ValueError) as e:
-            log.warning('发送给网盘解析组件失败: %s', e)
-            return False
+        outgoing.put((msg, time.monotonic() + REQUEST_TIMEOUT.get(msg['method'], 90)))
+        return True
+
+    def _write_stdin(self, proc, outgoing):
+        """每次启动独立的一条队列。按顺序写入，卡住时界面仍能超时、退出。"""
+        while (job := outgoing.get()) is not None:
+            msg, deadline = job
+            if proc is not self.proc or proc.poll() is not None:
+                return
+            if time.monotonic() > deadline:
+                continue
+            try:
+                proc.stdin.write((json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8'))
+                proc.stdin.flush()
+            except (OSError, ValueError, TypeError) as exc:
+                log.warning('发送给网盘解析组件失败: %s', exc)
+                if msg['id']:
+                    self._message.emit({'_proc': proc, 'id': msg['id'], 'error': '发送给网盘解析组件失败'})
+
+    def _wake_waiters(self):
+        with self._lock:
+            for ev, box in self._waiters.values():
+                if not ev.is_set():
+                    box['error'] = '网盘解析组件已退出'
+                    ev.set()
 
     # ---------------------------------------------------------------- 读取（后台线程）
     def _read_stdout(self, proc):
-        for line in proc.stdout:
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            rid = msg.get('id')
-            if rid:
-                with self._lock:
-                    waiter = self._waiters.get(rid)
-                if waiter:                         # 同步请求：直接唤醒等待的线程
-                    waiter[1].update(msg)
-                    waiter[0].set()
+        outgoing = self._outgoing
+        try:
+            for line in proc.stdout:
+                if proc is not self.proc:
+                    return
+                try:
+                    msg = json.loads(line)
+                except (ValueError, RecursionError):
                     continue
-            self._message.emit(msg)
-        self._message.emit({'event': '_exit', 'data': proc.poll()})
+                if not isinstance(msg, dict) or type(msg.get('id', 0)) is not int:
+                    continue
+                rid = msg.get('id')
+                if rid:
+                    with self._lock:
+                        waiter = self._waiters.get(rid)
+                        if waiter:
+                            waiter[1].update(msg)
+                            waiter[0].set()
+                            continue
+                msg['_proc'] = proc
+                self._message.emit(msg)
+        except (OSError, ValueError):
+            log.exception('读取网盘解析组件输出失败')
+        finally:
+            if proc is self.proc:
+                if outgoing is not None:
+                    outgoing.put(None)
+                self._outgoing = None
+                self._wake_waiters()
+                if not self._stopping and proc.poll() is None:
+                    # 管道断了但进程还活着，不能让旧引擎和重启的引擎争用同一个任务目录。
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        log.warning('关闭失去联系的网盘解析组件失败: %s', exc)
+                self._message.emit({'event': '_exit', 'data': proc.poll(), '_proc': proc})
 
     def _read_stderr(self, proc):
         for line in proc.stderr:
@@ -264,23 +392,24 @@ class Engine(QObject):
 
     # ---------------------------------------------------------------- 分发（界面线程）
     def _dispatch(self, msg):
+        if not isinstance(msg, dict) or msg.get('_proc', self.proc) is not self.proc:
+            return
         rid = msg.get('id')
         if rid:
-            cb = self._callbacks.pop(rid, None)
+            cb = self._take(rid)
             if cb is not None:
-                try:
-                    cb(msg.get('result'), msg.get('error') or '')
-                except Exception:  # noqa: BLE001
-                    log.exception('网盘请求的回调出错')
+                self._invoke(cb, msg.get('result'), EngineMessage(msg.get('error') or '', msg.get('code')))
             return
         ev, data = msg.get('event'), msg.get('data')
+        if ev in ('ready', 'tasks', 'progress') and not isinstance(data, dict):
+            return
         if ev == 'ready':
             self.alive, self.error = True, ''
             self.tasks_loaded = False
             self.version = data.get('version', '')
             self.settings = data.get('settings') or {}
-            self._restarts = 0
-            self.call('listTasks', callback=self._on_task_list)
+            self._ready_since = time.monotonic()
+            self._request_tasks()
             self.ready.emit(data)
         elif ev == 'tasks':
             updated = data.get('updated') or []
@@ -320,46 +449,70 @@ class Engine(QObject):
         elif ev == '_exit':
             self._on_exit(data)
 
-    def _on_task_list(self, result, error):
-        if error:
+    def _request_tasks(self, retries=2):
+        self._list_failed = False
+        proc = self.proc
+
+        def received(result, error):
+            if self.alive and not self._stopping and self.proc is proc:
+                self._on_task_list(result, error, retries)
+
+        self.call('listTasks', callback=received)
+
+    def _on_task_list(self, result, error, retries):
+        # 只有收到完整列表才核对批次。超时或坏回复不能当成任务已删光。
+        if error or not isinstance(result, list) or not all(
+                isinstance(t, dict) and isinstance(t.get('id'), str) and t['id']
+                and t.get('status') in (QUEUED, RUNNING, PAUSED, COMPLETED, FAILED) for t in result):
+            if retries:
+                self._request_tasks(retries - 1)
+            else:
+                self._list_failed = True
+                self.failed.emit('网盘任务列表读取失败')
             return
-        self.tasks = {t['id']: t for t in result or []}
+        self.tasks = {t['id']: t for t in result}
         self.tasks_loaded = True
         self.tasks_changed.emit(list(self.tasks.values()), [])
 
     def _on_exit(self, code):
-        was_alive = self.alive
-        self.alive = False
-        self.tasks_loaded = False
-        for rid, cb in list(self._callbacks.items()):
-            self._callbacks.pop(rid, None)
-            try:
-                cb(None, '网盘解析组件已退出')
-            except Exception:  # noqa: BLE001
-                pass
+        if self._ready_since is not None and time.monotonic() - self._ready_since >= 60:
+            self._restarts = 0
+        self._ready_since = None
+        self._clear_progress()
+        self._wake_waiters()
+        for rid in list(self._callbacks):
+            cb = self._take(rid)
+            if cb is not None:
+                self._invoke(cb, None, '网盘解析组件已退出')
         if self._stopping:
             return
         if not self.error:
             self.error = f'网盘解析组件意外退出（{code}）'
         log.warning(self.error)
         # 意外退出：自动重启（连续失败 3 次就不再重启）
-        if was_alive and self._restarts < 3:
+        if self._restarts < 3:
             self._restarts += 1
-            QTimer.singleShot(1500, lambda: self.start(self._download_dir))
+            previous = self.proc
+
+            def restart():
+                if not self._stopping and self.proc is previous:
+                    self.start(self._download_dir)
+            QTimer.singleShot(1500, restart)
         else:
             self.failed.emit(self.error)
 
     # ---------------------------------------------------------------- 便捷方法
-    def detect(self, text):
-        """识别文字里的网盘分享链接（含提取码）。引擎没运行时返回空列表。"""
-        if not self.alive:
-            return []
-        try:
-            res = self.call_sync('detect', {'text': text}, timeout=3) or {}
-        except RuntimeError as e:
-            log.warning('识别网盘链接失败: %s', e)
-            return []
-        return res.get('shares') or []
+    def detect(self, text, done):
+        """识别网盘分享和提取码，不在界面线程等结果。"""
+        def receive(result, error):
+            if error:
+                log.warning('识别网盘链接失败: %s', error)
+            done((result.get('shares') or []) if isinstance(result, dict) else [], error)
+
+        if self.alive:
+            self.call('detect', {'text': text}, receive)
+        else:
+            done([], self.error or '解析组件还没启动好，请稍后再试')
 
 
 # ---------------------------------------------------------------- 一次添加的一批网盘文件
@@ -377,6 +530,7 @@ class Batch:
         self.task_ids = list(row['task_ids'])
         self.ts = row['ts']
         self.state = row['state']
+        self.removing = self.remove_failed = False
         self.record_id = row['record_id']
         self.errors = []
 

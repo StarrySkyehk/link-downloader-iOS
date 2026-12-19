@@ -9,10 +9,11 @@ import shiboken6
 from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
+    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
     QWidget,
 )
 
+from .ui_kit import label as _label
 from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, pan, theme, ui
 from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
@@ -23,13 +24,6 @@ from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
          ('notify', '通知', 'bell'), ('network', '网络与登录', 'globe'), ('core', '解析内核', 'cube'),
          ('about', '关于', 'info')]
-
-
-def _label(text, name, wrap=False):
-    lab = QLabel(text)
-    lab.setObjectName(name)
-    lab.setWordWrap(wrap)
-    return lab
 
 
 def _btn(text, slot, name=''):
@@ -593,6 +587,9 @@ class SettingsPanel(ui.Overlay):
         self._section(lay, '网盘账号')
         self.pan_rows, self.pan_accounts = {}, {}       # 网盘 → 那一行的控件；网盘 → 引擎给的账号信息
         self.pan_busy = False                           # 正开着网盘的登录窗口
+        self._login_check = None
+        self._pan_list_seq = 0
+        self._pan_check_seq = 0
         for prov in pan.LOGIN_PROVIDERS:
             box = QHBoxLayout()
             box.setSpacing(6)
@@ -655,11 +652,18 @@ class SettingsPanel(ui.Overlay):
                 btns.addWidget(b)
                 desc = '未登录'
             self.site_rows[site.key] = self._row(box, site.name + (f'（{site.use}）' if site.use else ''), desc, btns, tip=False)
-        if st:
-            self._row(box, '登录检查', '打开这一页时，软件会带着保存的登录信息问一下每个网站认不认：写着「登录有效」就不用再登录。'
-                      '下面的网盘也一样', _btn('重新检查', self._recheck_logins))
-            if check and self.stack.currentWidget() is self.pages['network']:
-                self._check_sites()
+        # 网盘账号是异步读回的。只显隐这一行，不重画仍在检查的网站。
+        self._has_sites = bool(st)
+        self._login_check = _clear()
+        checks = QVBoxLayout(self._login_check)
+        checks.setContentsMargins(0, 0, 0, 0)
+        checks.setSpacing(0)
+        self._row(checks, '登录检查', '打开这一页时，软件会带着保存的登录信息问一下每个网站认不认：写着「登录有效」就不用再登录。'
+                  '下面的网盘也一样', _btn('重新检查', self._recheck_logins))
+        box.addWidget(self._login_check)
+        self._sync_login_check()
+        if st and check and self.stack.currentWidget() is self.pages['network']:
+            self._check_sites()
         self._fresh_section = False
         self.site_other.setEnabled(have)
         self.site_other_btn.setEnabled(have)
@@ -670,11 +674,17 @@ class SettingsPanel(ui.Overlay):
 
     CHECKING = '有登录信息，正在问网站认不认…'
 
+    def _sync_login_check(self):
+        if self._login_check is not None:
+            self._login_check.setVisible(self._has_sites or any(a.get('loggedIn') for a in self.pan_accounts.values()))
+
     def _check_sites(self, force=False):
         """在后台问每个登录过的网站：登录还有没有效（以前只要保存过就写「已登录」，早就失效了也看不出来）。10 分钟内问过的不再问"""
         from . import login_check, site_login
         from .core import login_saved
         keys = [k for k in site_login.status() if k in self.site_rows]
+        if not keys:
+            return
         if force:
             for key in keys:
                 self.site_rows[key].set_status(self.CHECKING)
@@ -684,11 +694,12 @@ class SettingsPanel(ui.Overlay):
             try:
                 login_check.check_all(keys, self.s, login_saved, force, log, lambda res: emit(lambda: self._show_site(res)))
             except Exception as e:  # noqa: BLE001 - 解析内核没加载起来之类
-                log('warning', f'检查网站登录失败：{e}')
+                log('warning', f'检查网站登录失败（{type(e).__name__}）')
         threading.Thread(target=work, daemon=True, name='login-check').start()
 
     def _recheck_logins(self):
-        self._check_sites(force=True)
+        if self._has_sites:
+            self._check_sites(force=True)
         self._check_pans(force=True)
 
     def _show_site(self, res):
@@ -698,7 +709,7 @@ class SettingsPanel(ui.Overlay):
             return
         by = site_login.browser_of(res.key)
         by = ' · 来自导入的 cookies' if not by else f' · 用 {by} 登录的' if by != browser.find_browser()[1] else ''
-        more = '。解析一个要登录才能看的视频就知道了' if res.state == login_check.SAVED and not res.offline else ''
+        more = '。解析一个要登录才能看的视频就知道了' if res.state == login_check.SAVED and not res.offline and not res.detail else ''
         desc.set_status(res.text + more + by, error=res.state == login_check.BAD)
 
     def _site_login(self, site):
@@ -742,6 +753,9 @@ class SettingsPanel(ui.Overlay):
 
     def refresh_pan_accounts(self):
         eng = self.win.pan
+        self._pan_list_seq += 1
+        seq = self._pan_list_seq
+        self._pan_check_seq += 1
         if not eng.alive:
             for desc, box in self.pan_rows.values():
                 _empty(box)
@@ -750,9 +764,11 @@ class SettingsPanel(ui.Overlay):
             return
 
         def done(res, err):
-            if err or not res or not shiboken6.isValid(self):
+            if err or not res or not shiboken6.isValid(self) or seq != self._pan_list_seq:
                 return
+            self._pan_check_seq += 1
             self.pan_accounts = {a.get('provider'): a for a in res}
+            self._sync_login_check()
             for a in res:
                 self._show_pan_account(a)
             if self.stack.currentWidget() is self.pages['network']:
@@ -800,20 +816,25 @@ class SettingsPanel(ui.Overlay):
     def _check_pans(self, force=False):
         """去问每个登录过的网盘：登录还有没有效（以前只看本机存没存，123云盘早就失效了也写着「已登录」）。
         10 分钟内问过的引擎不再问，直接给结果（上次说失效了的，隔半分钟就再问）。"""
-        if not self.win.pan.alive:
+        if not self.win.pan.alive or not self.pan_accounts:
             return
+        self._pan_check_seq += 1
+        seq = self._pan_check_seq
 
         def done(prov, res, err):
-            if not shiboken6.isValid(self):
+            if not shiboken6.isValid(self) or seq != self._pan_check_seq:
                 return
             was = self.pan_accounts.get(prov) or {}
-            if res:
-                self.pan_accounts[prov] = res
-                if was.get('expired') and not res.get('expired'):   # 原来以为失效了，其实是好的（网盘一时说错了）
-                    self.win.pan_recheck_cards(prov)
-            a = self.pan_accounts.get(prov) or {}
-            if a.get('loggedIn'):       # 问的时候退出了登录：那边已经重画过了
-                self._show_pan_account(a, offline=bool(err))
+            if not was.get('loggedIn'):
+                return
+            if err or not isinstance(res, dict) or res.get('provider') != prov or not res.get('loggedIn'):
+                self._show_pan_account(was, offline=True)
+                return
+            self.pan_accounts[prov] = res
+            if (bool(was.get('expired')) != bool(res.get('expired'))
+                    and (was.get('expired') or prov in ('baidu', 'quark', 'pikpak'))):
+                self.win.pan_recheck_cards(prov)
+            self._show_pan_account(res)
         for prov, a in list(self.pan_accounts.items()):
             if a.get('loggedIn') and prov in self.pan_rows:
                 self.win.pan.call('refreshAccount', {'provider': prov, 'force': force}, lambda r, e, p=prov: done(p, r, e))
@@ -1127,7 +1148,7 @@ class SettingsPanel(ui.Overlay):
         lay.addSpacing(10)
         top = QHBoxLayout()
         top.setSpacing(16)
-        from .gui import app_icon_path
+        from .ui_kit import app_icon_path
         ic = QLabel()
         if app_icon_path():
             ic.setPixmap(QIcon(app_icon_path()).pixmap(64, 64))
@@ -1155,6 +1176,27 @@ class SettingsPanel(ui.Overlay):
                            ('各平台 logo', 'B站、X、YouTube、抖音、快手、视频号、百度网盘、夸克网盘、123云盘、Mega、PikPak 的 logo '
                                           '是各自的商标，只用来标识对应的分区')):
             self._row(lay, name, desc)
+        reader = QPlainTextEdit()
+        reader.setReadOnly(True)
+        reader.setAccessibleName('随包许可原文')
+        reader.setMinimumHeight(320)
+        reader.hide()
+
+        def show_notices():
+            if reader.isHidden() and not reader.toPlainText():
+                folder = os.path.join(getattr(sys, '_MEIPASS', ROOT), 'notices')
+                try:
+                    texts = []
+                    for name in ('windows', 'common'):
+                        with open(os.path.join(folder, name + '.txt'), encoding='utf-8') as f:
+                            texts.append(f.read())
+                    reader.setPlainText('\n\n'.join(texts))
+                except (OSError, UnicodeError):
+                    reader.setPlainText('随包许可文件不完整，请检查安装目录里的 notices 文件夹。')
+            reader.setVisible(reader.isHidden())
+
+        self._row(lay, '随包许可原文', '组件版本、版权声明和许可条款，可离线阅读。', _btn('查看或收起', show_notices))
+        lay.addWidget(reader)
         self._section(lay, '交流与反馈')
         from . import help_guide
         from .help_ui import copy_qq
@@ -1237,7 +1279,7 @@ class SettingsPanel(ui.Overlay):
 
 
 def ui_scroll(content):
-    from .gui import scroll_area
+    from .ui_kit import scroll_area
     return scroll_area(content)
 
 

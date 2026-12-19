@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -28,15 +29,10 @@ func SanitizeName(name string) string {
 			b.WriteRune(r)
 		}
 	}
-	s := strings.TrimRight(strings.TrimSpace(b.String()), ". ")
-	if s == "" {
-		s = "download"
-	}
+	trim := func(r rune) bool { return r == '.' || unicode.IsSpace(r) }
+	s := strings.TrimRightFunc(strings.TrimSpace(b.String()), trim)
 	ext := filepath.Ext(s)
 	base := strings.TrimSuffix(s, ext)
-	if reservedNames[strings.ToUpper(base)] {
-		base = "_" + base
-	}
 	// 限制长度（按字节，留出 “ (99).pandl” 的余量）
 	const maxBytes = 200
 	if len(base)+len(ext) > maxBytes {
@@ -48,7 +44,17 @@ func SanitizeName(name string) string {
 			base = base[:len(base)-size]
 		}
 	}
-	return base + ext
+	// 截掉扩展名或过长的主体后，可能只剩点、空格，甚至空串。
+	s = strings.TrimRightFunc(base+ext, trim)
+	if s == "" {
+		return "download"
+	}
+	// 裁短后才可能露出设备名。加前缀后再限制一次总长，前缀保证不会再次命中。
+	stem, _, _ := strings.Cut(s, ".")
+	if reservedNames[strings.ToUpper(strings.TrimRight(stem, " "))] {
+		return SanitizeName("_" + s)
+	}
+	return s
 }
 
 // maxUniqueTries 是 UniquePath 最多试多少个名字（正常情况下几次就够了）。
@@ -102,23 +108,24 @@ func WriteFileAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
+	tmp := f.Name()
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if err == nil {
+		err = os.Rename(tmp, path)
 	}
-	return os.Rename(tmp, path)
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 // ReadJSON 读取 JSON 文件；文件不存在时返回 os.ErrNotExist。

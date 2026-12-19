@@ -169,6 +169,8 @@ def login(win, site):
     if res == 'ok' and got.state != login_check.BAD:
         if got.state == login_check.OK:
             win.notify(f'{site.name} 登录成功' + (f'：{got.who}' if got.who else '') + '。登录信息已加密保存', 'ok')
+        elif got.detail:
+            win.notify(f'{site.name} 的登录信息已加密保存。{got.detail}', 'info')
         elif got.offline:
             win.notify(f'{site.name} 的登录信息已加密保存。刚才没连上 {site.name}，没法确认有没有效', 'info')
         else:

@@ -18,6 +18,9 @@ struct PanTask: Identifiable {
     let files: Int
     let needLogin: Bool
     let retryAt: Int64
+    let code: String
+    let batchId: String
+    let batchSize: Int
 
     var active: Bool { status == "running" || status == "queued" }
 
@@ -38,7 +41,10 @@ struct PanTask: Identifiable {
             verified: o["verified"] as? String ?? "",
             files: (o["files"] as? NSNumber)?.intValue ?? 0,
             needLogin: (o["needLogin"] as? Bool) ?? false,
-            retryAt: (o["retryAt"] as? NSNumber)?.int64Value ?? 0
+            retryAt: (o["retryAt"] as? NSNumber)?.int64Value ?? 0,
+            code: o["code"] as? String ?? "",
+            batchId: o["batchId"] as? String ?? "",
+            batchSize: (o["batchSize"] as? NSNumber)?.intValue ?? 0
         )
     }
 }
@@ -58,6 +64,7 @@ final class PanEngine: ObservableObject {
 
     @Published private(set) var alive = false
     @Published private(set) var error = ""
+    @Published var startupWarning = ""
     @Published var tasks: [String: PanTask] = [:]
     @Published private(set) var totalSpeed: Int64 = 0
     @Published var settings: [String: Any] = [:]
@@ -93,7 +100,7 @@ final class PanEngine: ObservableObject {
         stopping = false
         let dataDir = StorageManager.panDataDir.path
         let dlDir = StorageManager.panDownloadRootURL.path
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.1"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.2"
         let keyHex = PanKey.getHex() ?? ""
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -243,8 +250,17 @@ final class PanEngine: ObservableObject {
             alive = true
             error = ""
             tasksLoaded = false
-            if let d = payload as? [String: Any], let s = d["settings"] as? [String: Any] {
-                settings = s
+            if let d = payload as? [String: Any] {
+                if let s = d["settings"] as? [String: Any] { settings = s }
+                var warnings: [String] = []
+                if let lw = d["loginWarning"] as? String, !lw.isEmpty { warnings.append(lw) }
+                if let cl = d["cleanup"] as? [String: Any] {
+                    let retained = (cl["retained"] as? NSNumber)?.intValue ?? 0
+                    if retained > 0 {
+                        warnings.append("有 \(retained) 个临时转存副本无法确认归属，已保留，请在网盘中核对")
+                    }
+                }
+                startupWarning = warnings.joined(separator: "；")
             }
             call("listTasks") { [weak self] r, e in
                 guard let self else { return }

@@ -154,6 +154,9 @@ def summary(col):
     """列表卡片 / 解析记录里的一行说明：「投稿视频 305 个 · 共 19 个列表」「51 个视频」"""
     entries = col.get('entries') or []
     srcs = col.get('sources') or []
+    if col.get('posts') and col.get('source', '').startswith('up:'):
+        total = col['posts']['total']
+        return f'投稿已读 {len(entries)}' + (f' / {total}' if total else '') + ' 个'
     if len(srcs) > 1:
         cur = next((x for x in srcs if x.get('key') == col.get('source')), srcs[0])
         n = cur.get('count') or len(entries)
@@ -161,6 +164,22 @@ def summary(col):
         return f'{name} {n} 个 · 共 {len(srcs)} 个列表'
     n = (srcs[0].get('count') if srcs else 0) or len(entries)
     return f'{n} 个视频' if n else ''
+
+
+def playlet_title(title, no, total):
+    """只格式化作品自己带的集号。放在标题前，文件名截短后仍能辨认。"""
+    width = max(2, len(str(total or 0)))
+    label = f'第{no:0{width}d}集'
+    text = re.sub(rf'第\s*0*{no}\s*集', ' ', title, count=1)
+    return (label + ' ' + ' '.join(text.split())).strip()
+
+
+def apply_playlet(info, selected):
+    """单条重新解析后先核对作品，再沿用选集标题。"""
+    if str(info.get('id')) != selected['id']:
+        return False
+    info['title'] = selected['title']
+    return True
 
 
 def from_playlist(pl, kind=None):
@@ -185,6 +204,19 @@ def from_playlist(pl, kind=None):
     if len(entries) < 1:
         return None
     col = {'kind': kind, 'title': (pl or {}).get('title') or '', 'current': -1, 'entries': entries}
+    if kind == '短剧':
+        total = pl.get('playlist_count')
+        if type(total) is not int or total < 1:
+            total = len(entries)
+        col['episodes'] = total
+        # 列表可能不完整。只用真实集号决定补零宽度，不把最高集号当成已知总集数。
+        largest = max((e['no'] for e in entries if type(e.get('no')) is int), default=0)
+        padding = max(total, largest)
+        for e in entries:
+            no = e.get('no')
+            if type(no) is int and no > 0 and e['url'] == f'https://www.douyin.com/video/{e["id"]}':
+                e['title'] = playlet_title(e['title'], no, padding)
+                e['playlet'] = {'id': str(e['id']), 'title': e['title']}
     if (pl or {}).get('uploader'):
         col['uploader'] = pl['uploader']
     return col

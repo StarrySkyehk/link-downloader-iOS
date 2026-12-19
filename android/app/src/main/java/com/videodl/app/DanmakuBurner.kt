@@ -12,8 +12,10 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.CanvasOverlay
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.transformer.Composition
@@ -39,6 +41,8 @@ import kotlin.coroutines.resumeWithException
  *
  * 弹幕的位置由 Python 端 danmaku.layout() 排好（和电脑版 ASS 字幕同一套轨道规则），
  * 这里只按时间计算每条弹幕的坐标并绘制。
+ *
+ * 标着 @OptIn(UnstableApi) 的地方用了 Media3 还没定下来的接口：升级 Media3 时可能改名、改用法，要重新生成一个弹幕版看。
  */
 object DanmakuBurner {
 
@@ -152,6 +156,7 @@ object DanmakuBurner {
     }
 
     /** 原帧率方案（Media3）：每一帧画面画一次弹幕，弹幕帧率 = 视频帧率。 */
+    @OptIn(UnstableApi::class)
     private suspend fun burnSourceRate(ctx: Context, input: File, output: File, layout: Layout, sourceVideoBytes: Long,
                                        onProgress: (Int) -> Unit, isCancelled: () -> Boolean) = withContext(Dispatchers.Main) {
         val info = probe(input)
@@ -208,6 +213,7 @@ object DanmakuBurner {
     }
 
     /** 每一帧调用 onDraw：按当前时间画出正在显示的弹幕。每条弹幕第一次出现时渲染成小图，之后直接贴图。 */
+    @OptIn(UnstableApi::class)
     private class DanmakuOverlay(private val lay: Layout, private val frameW: Int, private val frameH: Int) :
         CanvasOverlay(true) {
 

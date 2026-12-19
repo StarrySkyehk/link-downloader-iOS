@@ -12,21 +12,25 @@
 - 上传完不保留本地文件时，本地文件移到回收站（不是彻底删除）。
 """
 import base64
+import copy
 import ctypes
+from dataclasses import dataclass
 import hashlib
 import http.server
 import json
+import logging
 import mimetypes
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 import urllib.parse
 import webbrowser
 
 from .config import DATA
-from . import secure_store
+from . import secure_store, fsutil
 from .secure_store import dpapi as _dpapi      # 2.5 及以前的令牌文件格式（Windows），读旧文件用
 
 DIR = os.path.join(DATA, 'gdrive')
@@ -61,10 +65,7 @@ def _load_json(path, default):
 
 def _save_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    fsutil.write_json(path, data, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- 文件夹规则
@@ -124,11 +125,34 @@ def sidecars(video_path):
     return sorted(out)
 
 
-def _mtime(path):
+def _stamp(path):
     try:
-        return round(os.path.getmtime(path), 1)
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode) and st.st_ino:
+            return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+    except (OSError, ValueError):
+        pass
+
+
+def _identity(path):
+    """排队时不通读大视频。小文件算全文，大文件取头、中、尾各 16 KiB。"""
+    stamp = _stamp(path)
+    if not stamp:
+        return None
+    size, block = stamp[2], 16384
+    h = hashlib.sha256()
+    try:
+        with open(path, 'rb') as f:
+            if size <= block * 3:
+                h.update(f.read(block * 3))
+            else:
+                for offset in (0, (size - block) // 2, size - block):
+                    f.seek(offset)
+                    h.update(f.read(block))
     except OSError:
         return None
+    if stamp == _stamp(path):
+        return stamp + [h.hexdigest()]
 
 
 def file_md5(path, cancelled=lambda: False):
@@ -162,6 +186,13 @@ def to_recycle_bin(path):
 # ---------------------------------------------------------------- 登录
 def _write_token(token, email):
     secure_store.write(TOKEN_PATH, json.dumps({'refresh_token': token, 'email': email or ''}).encode())
+
+
+def account_key(auth):
+    email = (auth.email or '').strip().casefold() if auth.logged_in else ''
+    if hasattr(auth, "refresh_token") and '@' not in email:  # 旧凭据里可能只有昵称，不能认作账号
+        return ''
+    return hashlib.sha256(email.encode()).hexdigest() if email else ''
 
 
 class AuthError(Exception):
@@ -275,6 +306,7 @@ class Auth:
         if r.status_code != 200 or not d.get('refresh_token'):
             raise AuthError(f'获取登录凭据失败：{d.get("error_description") or d.get("error") or r.status_code}')
         with self._lock:
+            self.email = ''
             self.refresh_token = d['refresh_token']
             self._access, self._expires = d.get('access_token'), time.time() + int(d.get('expires_in', 3600)) - 120
         return self.refresh_token
@@ -294,11 +326,13 @@ class Auth:
         if token:       # 顺便在谷歌那边撤销授权（失败也没关系）
             try:
                 self._session().post('https://oauth2.googleapis.com/revoke', data={'token': token}, timeout=10)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as fallback:  # noqa: BLE001
+                logging.getLogger(__name__).info('远端撤销云盘授权失败：%s', type(fallback).__name__)
 
-    def access_token(self, force=False):
+    def access_token(self, force=False, account=''):
         with self._lock:
+            if account and account != account_key(self):
+                raise InterruptedError
             if not self.refresh_token:
                 raise AuthError('还没有连接谷歌账号')
             if self._access and not force and time.time() < self._expires:
@@ -323,6 +357,15 @@ class DriveError(Exception):
 
 
 class Drive:
+    _account = ''
+    _blocked = staticmethod(lambda: False)
+
+    def for_account(self, account):
+        # 每个工作线程独立绑定，缓存和锁仍共用。请求拿令牌时在同一把锁内核对。
+        drive = copy.copy(self)
+        drive._account = account
+        return drive
+
     def __init__(self, get_proxy=lambda: ''):
         self.get_proxy = get_proxy
         self.auth = Auth(self.session)
@@ -341,8 +384,14 @@ class Drive:
         """带登录的请求；访问令牌过期（401）时刷新一次重试。"""
         s = session or self.session()
         for attempt in (1, 2):
-            headers = {**kw.pop('headers', {}), 'Authorization': f'Bearer {self.auth.access_token(force=attempt == 2)}'}
+            if self._blocked():
+                raise InterruptedError
+            headers = {**kw.pop('headers', {}), 'Authorization': f'Bearer {self.auth.access_token(force=attempt == 2, account=self._account)}'}
+            if self._blocked():
+                raise InterruptedError
             r = s.request(method, url, headers=headers, timeout=kw.pop('timeout', 60), **kw)
+            if self._account and self._account != account_key(self.auth):
+                raise InterruptedError
             if r.status_code != 401:
                 return r
             kw['headers'] = {k: v for k, v in headers.items() if k != 'Authorization'}
@@ -397,13 +446,16 @@ class Drive:
 
     def ensure_folder(self, parts):
         """确保云盘上有这一串文件夹，返回最里层的 ID（有缓存；缓存的文件夹被删了会重建）。"""
+        account = self._account or account_key(self.auth)
         with self._folder_lock:
             parent = 'root'
             for i in range(len(parts)):
-                key = '/'.join(parts[:i + 1])
+                key = account + ':' + '/'.join(parts[:i + 1])
                 fid = self._folders.get(key)
                 if fid and not self._exists(fid):
-                    self._folders = {k: v for k, v in self._folders.items() if not k.startswith(key)}
+                    for k in list(self._folders):
+                        if k == key or k.startswith(key + '/'):
+                            del self._folders[k]
                     fid = None
                 if not fid:
                     fid = self.find(parts[i], parent, folder=True)
@@ -423,7 +475,7 @@ class Drive:
         return r.status_code == 200 and not r.json().get('trashed')
 
     def folder_link(self, parts):
-        fid = self._folders.get('/'.join(parts))
+        fid = self._folders.get(account_key(self.auth) + ':' + '/'.join(parts))
         return f'https://drive.google.com/drive/folders/{fid}' if fid else 'https://drive.google.com/drive/my-drive'
 
     # ------------------------------------------------------------ 断点续传
@@ -443,6 +495,8 @@ class Drive:
         import requests
         size = os.path.getsize(path)
         s = self.session()
+        if cancelled():
+            raise InterruptedError
         offset = self._uploaded_bytes(s, session_uri, size)
         if isinstance(offset, str):
             return offset
@@ -456,14 +510,20 @@ class Drive:
                 end = offset + len(data) - 1
                 headers = {'Content-Range': f'bytes {offset}-{end}/{size}' if data else f'bytes */{size}'}
                 base = offset
-                body = _Body(data, (lambda n: progress(base + n, size)) if progress else None)
+                if cancelled():
+                    raise InterruptedError
+                body = _Body(data, (lambda n: progress(base + n, size)) if progress else None, cancelled)
                 try:
                     r = s.put(session_uri, data=body, headers=headers, timeout=120)
                 except requests.RequestException as e:
+                    if cancelled():  # 请求库可能把读取中断包装成连接错误
+                        raise InterruptedError from e
                     fails += 1
                     if fails > 8:
                         raise DriveError(f'网络连接失败：{e}') from e
                     time.sleep(min(60, 2 ** fails))
+                    if cancelled():
+                        raise InterruptedError
                     got = self._uploaded_bytes(s, session_uri, size)
                     if isinstance(got, str):
                         return got
@@ -487,6 +547,8 @@ class Drive:
                     if fails > 8:
                         raise self._error(r)
                     time.sleep(min(60, 2 ** fails))
+                    if cancelled():
+                        raise InterruptedError
                     got = self._uploaded_bytes(s, session_uri, size)
                     if isinstance(got, str):
                         return got
@@ -511,13 +573,17 @@ class _Body:
     """一块要上传的数据：边发送边汇报进度（不然要等一整块 16 MB 传完进度才动一下）。
     requests 看到有 read() 和 __len__ 就按文件流发送，并据此填 Content-Length。"""
 
-    def __init__(self, data, on_sent=None):
+    def __init__(self, data, on_sent=None, cancelled=lambda: False):
+        self.cancelled = cancelled
         self.data, self.pos, self.on_sent = data, 0, on_sent
 
     def __len__(self):
         return len(self.data) - self.pos
 
     def read(self, n=-1):
+        # 切到计费网络后，不再交给请求库下一段数据，不能等整块 16 MB 都传完。
+        if self.cancelled():
+            raise InterruptedError
         n = len(self.data) - self.pos if n is None or n < 0 else n
         out = self.data[self.pos:self.pos + n]
         self.pos += len(out)
@@ -547,23 +613,78 @@ def import_client(path):
 QUEUED, RUNNING, DONE, FAILED, CANCELED = 'queued', 'running', 'done', 'failed', 'canceled'
 
 
+def _save_queue(jobs):
+    # 单独存放，旧版不认识账号，回退时不能让它接管这些任务。
+    if not secure_store.available():
+        # 没有系统加密的开发环境只记文件，重开时另建会话。
+        jobs = [dict(j, session='', error='') for j in jobs]
+    secure_store.write_json(QUEUE_PATH + '.bin', jobs)
+
+
+def _load_queue():
+    path = QUEUE_PATH + '.bin'
+    jobs = secure_store.read_json(path) if os.path.exists(path) else []
+    if not isinstance(jobs, list):
+        raise OSError('无法读取加密的云盘队列，已保留原文件')
+    original = _identity(QUEUE_PATH)
+    old = _load_json(QUEUE_PATH, [])
+    if not original or not isinstance(old, list) or not old:
+        return jobs
+    # 退回旧版后也可能又存过一批。不同批的编号可能撞车。
+    ids = {j['id'] for j in jobs}
+    next_id = max(ids, default=0) + 1
+    for j in old:
+        if j['id'] in ids:
+            j['id'] = next_id
+        ids.add(j['id'])
+        next_id = max(next_id, j['id'] + 1)
+        jobs.append(j)
+    if secure_store.available():
+        _save_queue(jobs)
+        if _identity(QUEUE_PATH) == original:
+            _save_json(QUEUE_PATH, [])
+    return jobs
+
+
+PARTIAL = 'partial'
+
+
+@dataclass
+class UploadReport:
+    """统计入队前被筛掉的文件。入队数为零不能证明已经备份。"""
+    skipped: int = 0
+    pending: int = 0
+    known: int = 0
+
+    def empty_message(self):
+        if self.skipped:
+            return '有文件未上传，请检查本地文件是否完整、可读且未被替换'
+        if self.pending:
+            return '文件已经在上传队列中'
+        if self.known:
+            return '本机有这些文件的上传记录，请在云盘核对'
+        return '未上传，请检查云盘连接和本地文件'
+
+
 class Uploader:
-    """后台上传队列：同时传 2 个文件，没传完的记在 queue.json 里，下次打开软件接着传。
+    """后台上传队列：同时传 2 个文件，没传完的加密记在 queue.json.bin 里，下次打开软件接着传。
 
     任务（dict）：id, path, folder（文件夹列表）, title, group（界面用来归类：如 'task:12' / 'batch:3' / 'hist:45'）,
     keep_local, state, done, size, session, file_id, error。
     on_change(job) 在后台线程里调用。
     """
 
-    def __init__(self, drive, on_change=lambda job: None, workers=2):
+    def __init__(self, drive, on_change=lambda job: None, workers=2, *, blocked=lambda: False):
+        self.blocked = blocked
         self.drive = drive
         self.on_change = on_change
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
+        self._writer, self._dirty, self._saved = None, False, True
         self.jobs = {}
         self.uploaded = _load_json(UPLOADED_PATH, {})
         self._next = 1
-        for j in _load_json(QUEUE_PATH, []):
+        for j in _load_queue():
             if j.get('state') in (QUEUED, RUNNING, FAILED):
                 j['state'] = QUEUED if j['state'] == RUNNING else j['state']
                 self.jobs[j['id']] = j
@@ -576,49 +697,98 @@ class Uploader:
     def _key(path):
         return os.path.normcase(os.path.abspath(path))
 
+    def _account(self):
+        return account_key(self.drive.auth) if self.drive else ''
+
     def uploaded_info(self, path):
         """这个本地文件传过没有：返回 {id, folder, ts} 或 None。
         同一路径的文件后来被换成了别的（大小或修改时间变了）就不算传过。"""
         if not path:
             return None
-        rec = self.uploaded.get(self._key(path))
+        rec = self.uploaded.get(self._account() + ':' + self._key(path))
         if not rec:
             return None
-        try:
-            size = os.path.getsize(path)
-        except OSError:
+        if not os.path.lexists(path):
             return rec                    # 本地文件已经不在了：照旧显示传过
-        mtime = _mtime(path)
-        if rec.get('size') is not None and rec['size'] != size:
-            return None
-        if rec.get('mtime') is not None and mtime is not None and abs(rec['mtime'] - mtime) > 2:
-            return None
-        return rec
+        return rec if rec.get('identity') and _identity(path) == rec['identity'] else None
 
-    def add(self, path, folder, title='', group='', keep_local=True, force=False):
+    def add(self, path, folder, title='', group='', keep_local=True, force=False, *, owner=None):
         """加入上传队列。同一个文件已经在队列里或已经传过（force=True 时不管传没传过）就不重复加，返回 None。"""
-        key = self._key(path)
+        added = self.add_many([(path, folder)], title, group, keep_local, force, owner=owner)
+        if added:
+            self.flush()    # 保留单个加入的存盘时机
+            return added[0]
+
+    def add_many(self, items, title='', group='', keep_local=True, force=False, *, owner=None, report=None):
+        """同一批只扫一遍活动队列、发一次通知。读文件和写队列时不占用队列锁。"""
+        # 手机在点下载时就选定账号。换号后仍然只排进原账号的队列，等它重新登录。
+        account = self._account() if owner is None else owner
+        if not account:
+            return []
+        if report is None:
+            report = UploadReport()
+        candidates = {}
+        for path, folder, *expected in items:
+            key = self._key(path)
+            if key not in candidates:
+                identity = _identity(path)
+                # 引擎给出文件编号、长度和时间。手机成品还带有内容摘要。
+                original = expected[0] if expected else None
+                digest = ''
+                if isinstance(original, list) and len(original) == 6:
+                    original, digest = original[:5], original[5]
+                    if not digest:
+                        report.skipped += 1
+                        continue
+                if identity and (not expected or identity[:4] == original or identity == original):
+                    # 同一批里可能混有临时副本，传完只清副本。
+                    keep = expected[1] if len(expected) > 1 else keep_local
+                    candidates[key] = (path, folder, identity, keep, digest)
+                else:
+                    report.skipped += 1
+        added = []
         with self._lock:
-            if (not force and self.uploaded_info(path)) or any(self._key(j['path']) == key and j['state'] in (QUEUED, RUNNING)
-                                           for j in self.jobs.values()):
-                return None
-            try:
-                size = os.path.getsize(path)
-            except OSError:
-                return None
-            j = {'id': self._next, 'path': path, 'folder': list(folder), 'title': title or os.path.basename(path),
-                 'group': group, 'keep_local': bool(keep_local), 'state': QUEUED, 'done': 0, 'size': size,
-                 'session': '', 'file_id': '', 'error': '', 'ts': time.time()}
-            self._next += 1
-            self.jobs[j['id']] = j
-            self._persist()
-            self._cv.notify_all()
-        self.on_change(j)
-        return j
+            if owner is None and account != self._account():
+                return []
+            active = {self._key(j['path']): j for j in self.jobs.values()
+                      if j.get('account') == account and j['state'] in (QUEUED, RUNNING)}
+            other_pending = 0
+            for key, (path, folder, identity, keep, digest) in candidates.items():
+                rec = self.uploaded.get(account + ':' + key)
+                if key in active:
+                    report.pending += 1
+                    # 另一组尚未完成，本组不能替它宣布成功。
+                    other_pending += active[key]['group'] != group
+                    continue
+                if not force and rec and rec.get('identity') == identity:
+                    report.known += 1
+                    continue
+                j = {'id': self._next, 'account': account, 'path': path, 'folder': list(folder),
+                     'title': title or os.path.basename(path), 'group': group, 'keep_local': bool(keep),
+                     'state': QUEUED, 'done': 0, 'size': identity[2], 'identity': identity,
+                     'session': '', 'file_id': '', 'error': '', 'ts': time.time()}
+                if digest:
+                    j['digest'] = digest
+                self._next += 1
+                self.jobs[j['id']] = j
+                added.append(j)
+            # 和任务一起存，进程重启后也不能把只传了封面报成整组成功。
+            missing = report.skipped + other_pending
+            for j in added:
+                if missing:
+                    j['omitted'] = missing
+            if added:
+                self._persist()
+                self._cv.notify_all()
+        if added:
+            self.on_change(added[-1])
+        return added
 
     def retry(self, job_id):
         with self._lock:
             j = self.jobs.get(job_id)
+            if j and j.get('account') != self._account():
+                return
             if j and j['state'] in (FAILED, CANCELED):
                 j.update(state=QUEUED, error='')
                 self._persist()
@@ -629,6 +799,8 @@ class Uploader:
     def cancel(self, job_id):
         with self._lock:
             j = self.jobs.get(job_id)
+            if j and j.get('account') != self._account():
+                return
             if j and j['state'] in (QUEUED, RUNNING, FAILED):
                 j['state'] = CANCELED
                 self._persist()
@@ -637,33 +809,90 @@ class Uploader:
 
     def group_jobs(self, group):
         with self._lock:
-            return [dict(j) for j in self.jobs.values() if j['group'] == group]
+            account = self._account()
+            return [dict(j) for j in self.jobs.values() if j['group'] == group and j.get('account') == account]
 
     def group_state(self, group):
         """一组任务的汇总：(状态, 已传字节, 总字节, 已完成个数, 总个数, 错误)；没有任务返回 None"""
-        js = self.group_jobs(group)
+        return self._group_state(self.group_jobs(group))
+
+    def group_states(self):
+        """手机版同时显示各组。一次取齐当前账号的进度，释放锁再汇总。"""
+        groups = {}
+        pending = 0
+        with self._lock:
+            account = self._account()
+            for j in self.jobs.values():
+                if account and j.get('account') == account and j['state'] != CANCELED:
+                    groups.setdefault(j['group'], []).append(dict(j))
+                    pending += j['state'] in (QUEUED, RUNNING)
+        return account, {key: (js[0].get('title') or '', self._group_state(js)) for key, js in groups.items()}, pending
+
+    @staticmethod
+    def _group_state(js):
         js = [j for j in js if j['state'] != CANCELED]
         if not js:
             return None
         states = {j['state'] for j in js}
         state = RUNNING if RUNNING in states else QUEUED if QUEUED in states else FAILED if FAILED in states else DONE
         err = next((j['error'] for j in js if j['state'] == FAILED), '')
+        omitted = js[-1].get('omitted', 0)
+        if state == DONE and omitted:
+            state, err = PARTIAL, '有文件未上传，请核对原文件和云盘内容'
         return (state, sum(j['done'] for j in js), sum(j['size'] for j in js),
-                sum(1 for j in js if j['state'] == DONE), len(js), err)
+                sum(1 for j in js if j['state'] == DONE), len(js) + omitted, err)
 
     def pending(self):
         with self._lock:
-            return sum(1 for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING))
+            account = self._account()
+            return sum(1 for j in self.jobs.values() if j.get('account') == account and j['state'] in (QUEUED, RUNNING))
 
     def _persist(self):
-        _save_json(QUEUE_PATH, [j for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING, FAILED)])
+        # 调用方已持锁。写入期间有变化就再写一次，旧快照不会盖掉新的。
+        self._dirty = True
+        if self._writer is None:
+            self._writer = threading.Thread(target=self._write_queue, daemon=True, name='gdrive-save')
+            self._writer.start()
+
+    def _write_queue(self):
+        while True:
+            with self._lock:
+                pending = [dict(j) for j in self.jobs.values() if j['state'] in (QUEUED, RUNNING, FAILED)]
+                self._dirty = False
+            try:
+                _save_queue(pending)
+                saved = True
+            except OSError as e:
+                saved = False
+                logging.getLogger(__name__).warning('保存云盘队列失败：%s', e)
+            with self._lock:
+                self._saved = saved
+                if not self._dirty:
+                    self._writer = None
+                    return
+
+    def flush(self):
+        with self._lock:
+            writer = self._writer
+        if writer:
+            writer.join()
+
+    def checkpoint(self):
+        """后台确认入队。上次写失败、此次全部去重时也要再写一次。"""
+        with self._lock:
+            if not self._saved and self._writer is None:
+                self._persist()
+        self.flush()
+        with self._lock:
+            return self._saved
 
     def _worker(self):
         while True:
             with self._lock:
                 while True:
-                    j = next((x for x in sorted(self.jobs.values(), key=lambda x: x['id']) if x['state'] == QUEUED), None)
-                    if j and self.drive.auth.logged_in:
+                    account = self._account()
+                    j = next((x for x in self.jobs.values() if x['state'] == QUEUED and x.get('account') == account), None)
+                    if j and account and not self.blocked():
                         break
                     self._cv.wait(30)
                 j['state'] = RUNNING
@@ -671,47 +900,88 @@ class Uploader:
             try:
                 self._run(j)
             except InterruptedError:
-                pass
-            except AuthError as e:
                 with self._lock:
-                    j.update(state=FAILED, error=str(e))
+                    if j['state'] == RUNNING:
+                        j['state'] = QUEUED
             except Exception as e:  # noqa: BLE001 - 任何错误都显示在界面上，可以重试
                 with self._lock:
-                    j.update(state=FAILED, error=str(e) or type(e).__name__)
+                    if j['state'] == RUNNING:
+                        if self.blocked() or j['account'] != self._account():
+                            j['state'] = QUEUED
+                        else:
+                            j.update(state=FAILED, error=str(e) or type(e).__name__)
             with self._lock:
                 self._persist()
             self.on_change(j)
 
     def _run(self, j):
-        path = j['path']
+        path, account = j['path'], j['account']
+        drive = self.drive
+        if isinstance(drive, Drive):
+            drive = drive.for_account(account)
+            drive._blocked = self.blocked
+
+        identity = j.get('identity')
+        changed = '本地文件已变动，请重新选择要上传的文件'
+
+        def cancelled():
+            if self.blocked() or j['state'] == CANCELED or not account or account != self._account():
+                return True
+            if not identity or _stamp(path) != identity[:4]:
+                raise DriveError(changed)
+            return False
+
+        def check():
+            if cancelled():
+                raise InterruptedError
+            if _identity(path) != identity:
+                raise DriveError(changed)
+
         if not os.path.isfile(path):
             raise FileNotFoundError('本地文件已经不在了')
-        parent = self.drive.ensure_folder(j['folder'])
+        check()
+        # 手机从保存时开始核对。没有保存时摘要的大文件，回收前沿用首次上传的摘要。
+        if j.get('digest') or (not j['keep_local'] and identity[2] > 3 * 16384):
+            digest = file_md5(path, cancelled)
+            if not digest or (j.get('digest') and j['digest'] != digest):
+                check()
+                raise DriveError(changed)
+            j['digest'] = digest
+        check()
+        parent = drive.ensure_folder(j['folder'])
+        check()
         name = os.path.basename(path)
         file_id = None
         if not j['session']:              # 上次传完了但没来得及记下来：云盘上有内容完全一样的文件就不再传
-            file_id = self.drive.find_same(path, name, parent, cancelled=lambda: j['state'] == CANCELED)
+            file_id = drive.find_same(path, name, parent, cancelled=cancelled)
         if not file_id:
             for attempt in (1, 2):
+                check()
                 if not j['session']:
-                    j['session'] = self.drive.start_upload(path, parent, name)
+                    uri = drive.start_upload(path, parent, name)
+                    check()
+                    j['session'] = uri
                     with self._lock:
                         self._persist()
                 try:
-                    file_id = self.drive.upload(path, j['session'], self._progress(j),
-                                                cancelled=lambda: j['state'] == CANCELED)
+                    check()
+                    file_id = drive.upload(path, j['session'], self._progress(j), cancelled=cancelled)
                     break
                 except DriveError as e:
                     if e.status == 404 and attempt == 1:       # 会话过期：重新开一个，从头传
                         j['session'], j['done'] = '', 0
                         continue
                     raise
+        if j.get('digest') and j['digest'] != file_md5(path, cancelled):
+            check()
+            raise DriveError(changed)
         with self._lock:
+            check()
             j.update(state=DONE, file_id=file_id, done=j['size'], session='')
-            self.uploaded[self._key(path)] = {'id': file_id, 'folder': j['folder'], 'ts': time.time(), 'size': j['size'],
-                                              'mtime': _mtime(path)}
+            self.uploaded[account + ':' + self._key(path)] = {
+                'id': file_id, 'folder': j['folder'], 'ts': time.time(), 'size': j['size'], 'identity': identity}
             _save_json(UPLOADED_PATH, self.uploaded)
-        if not j['keep_local']:
+        if not j['keep_local'] and account == self._account() and _identity(path) == identity:
             to_recycle_bin(path)
 
     def _progress(self, j):

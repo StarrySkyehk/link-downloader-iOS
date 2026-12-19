@@ -49,7 +49,9 @@ class SectionDialog(QDialog):
         self.option = None
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 14)
-        title = QLabel(video.title)
+        title = QLabel()
+        title.setTextFormat(Qt.PlainText)
+        title.setText(video.title)
         title.setObjectName('sectionTitle')
         title.setWordWrap(True)
         v.addWidget(title)

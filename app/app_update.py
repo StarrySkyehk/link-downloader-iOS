@@ -18,7 +18,6 @@
 
 更新窗口按「新功能 / 改进 / 修复」分组显示，各端只显示自己的和通用的条目。格式不符时退回显示普通列表。
 """
-import hashlib
 import http.client
 import json
 import os
@@ -28,7 +27,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import APP_VERSION
+from . import APP_VERSION, fsutil
 
 REPO = 'MoyerZhang-Claude/link-downloader'
 RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
@@ -117,9 +116,9 @@ def parse_release(data, platform, current=APP_VERSION):
     mirror 镜像上同一个安装包的地址，mirror_zip 镜像上免安装版的地址（这次发布没有免安装版就是空）。"""
     rx = _ASSET[platform]
     best, asset = None, None
-    names = set()
+    digests = {}
     for a in data.get('assets') or []:
-        names.add(a.get('name') or '')
+        digests[a.get('name') or ''] = a.get('digest') or ''
         m = rx.match(a.get('name') or '')
         if not m:
             continue
@@ -129,15 +128,21 @@ def parse_release(data, platform, current=APP_VERSION):
             best, asset = v, a
     if not best or _norm(best) <= _norm(current):
         return None
+    def sha256(value):
+        if isinstance(value, str) and re.fullmatch(r'sha256:[0-9A-Fa-f]{64}', value):
+            return value[7:].lower()
+        return ''
     digest = asset.get('digest') or ''
     body = data.get('body') or ''
     zip_name = f'LinkDownloader-{best}-windows.zip'
+    zip_digest = digests.get(zip_name, '') if platform == 'windows' else ''
     return {'version': best, 'page': data.get('html_url') or RELEASES_PAGE,
             'download': asset.get('browser_download_url') or '', 'notes': body[:4000],
             'sections': parse_notes(body, platform), 'published': data.get('published_at') or '',
-            'size': int(asset.get('size') or 0), 'digest': digest[7:].lower() if digest.startswith('sha256:') else '',
+            'size': int(asset.get('size') or 0), 'digest': sha256(digest),
             'name': asset['name'], 'mirror': MIRROR + asset['name'],
-            'mirror_zip': MIRROR + zip_name if platform == 'windows' and zip_name in names else ''}
+            'zip_digest': sha256(zip_digest),
+            'mirror_zip': MIRROR + zip_name if platform == 'windows' and zip_name in digests else ''}
 
 
 def _opener(proxy=''):
@@ -161,14 +166,6 @@ class BadPackage(RuntimeError):
     """下载的安装包和 GitHub 给的校验值对不上"""
 
 
-def _sha256(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest().lower()
-
-
 def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, proxy=''):
     """电脑版应用内更新：把安装包下载到 folder，核对 GitHub 给出的 sha256，返回文件路径。
     没有校验值、或者校验不通过，一律抛异常并删掉文件——来路说不清的安装包绝不运行。
@@ -180,7 +177,7 @@ def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, p
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, re.sub(r'[^\w.\-]', '_', rel['name']))
     try:
-        if os.path.exists(path) and _sha256(path) == rel['digest']:
+        if os.path.exists(path) and fsutil.sha256(path) == rel['digest']:
             if progress:
                 progress(1.0)
             return path
@@ -206,7 +203,7 @@ def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, p
                     if progress and total and (done - shown >= total / 1000 or done >= total):
                         shown = done
                         progress(min(1.0, done / total))
-        if _sha256(part) != rel['digest']:              # 从磁盘上读回来核对：要运行的就是这个文件
+        if fsutil.sha256(part) != rel['digest']:              # 从磁盘上读回来核对：要运行的就是这个文件
             raise RuntimeError('下载的安装包校验不通过（可能没下完整，或者被改动过），已经删除、没有运行。可以重试，或到下载页下载')
         os.replace(part, path)
     except BaseException:
@@ -249,7 +246,7 @@ def download_package(rel, folder, progress=None, cancelled=None, note=None, mirr
     path = os.path.join(folder, re.sub(r'[^\w.\-]', '_', name))
     part, state = path + '.part', path + '.part.vdstate'
     try:
-        if os.path.exists(path) and _sha256(path) == rel['digest']:
+        if os.path.exists(path) and fsutil.sha256(path) == rel['digest']:
             report(os.path.getsize(path), os.path.getsize(path), 0)
             return path
     except OSError:
@@ -275,6 +272,7 @@ def download_package(rel, folder, progress=None, cancelled=None, note=None, mirr
             say('正在连接')
             fastdl.FastDownloader(list(urls), headers, part, urlopen, on_progress=report, is_cancelled=stop,
                                   connections=connections, total_hint=rel.get('size') or 0, state_path=state, spread=1,
+                                  expected_digest=rel['digest'],
                                   on_stall=lambda: say('网络没有反应，正在重新连接')).run()
             break
         except fastdl.Cancelled:
@@ -293,7 +291,7 @@ def download_package(rel, folder, progress=None, cancelled=None, note=None, mirr
                 raise InterruptedError('已取消')
             time.sleep(0.1)
     say('正在核对')
-    if _sha256(part) != rel['digest']:          # 从磁盘上读回来核对：要安装的就是这个文件
+    if fsutil.sha256(part) != rel['digest']:          # 从磁盘上读回来核对：要安装的就是这个文件
         for p in (part, state):
             try:
                 os.remove(p)

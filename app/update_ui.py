@@ -8,7 +8,7 @@
   通过后启动安装程序并退出软件；核对不通过绝不运行。便携版（解压即用的 zip）、从源码运行、
   GitHub 没给校验值时，按钮是「去下载页」。
 - 用镜像下载：安装版还是在窗口里下载，只是换成镜像的地址（照样核对 GitHub 给的 sha256）；
-  别的情况在浏览器里打开镜像上免安装版的地址。
+  免安装版用浏览器打开镜像对应的地址。对应文件没有校验值时，只打开发布说明。
 """
 import datetime
 import errno
@@ -334,6 +334,11 @@ class UpdateDialog(ui.Dialog):
 
     def _go_mirror(self):
         if not self.direct:             # 窗口不关：镜像打不开时还能点「去下载页」
+            digest = self.rel.get('zip_digest' if self.mirror == self.rel.get('mirror_zip') else 'digest')
+            if not digest:
+                QDesktopServices.openUrl(QUrl(self.rel['page']))
+                self._set_status('这个文件没有校验值，已在浏览器里打开发布说明。')
+                return
             QDesktopServices.openUrl(QUrl(self.mirror))
             self._set_status('已经在浏览器里打开镜像的下载地址。新版本刚发布的几分钟里镜像可能还没有，打不开就过一会儿再试，或者点「去下载页」。')
             return

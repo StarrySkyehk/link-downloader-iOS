@@ -23,12 +23,12 @@ from PySide6.QtWidgets import (
 
 from . import icons, theme, ui
 from .history import PAN
-from .pan import fmt_bytes
+from .pan import error_code, fmt_bytes
 from .tg import (  # noqa: F401  （is_tg_url 等给 gui.py 用）
     KIND_ICONS, KIND_NAMES, KINDS, MY_TELEGRAM, NAME, PRIVATE_KINDS, PROVIDER, SAVED_URL, SCAN_BATCH, fmt_count, fmt_dur,
     has_tg_link, is_tg_url, item_meta, link_key, peer_label, safe_dir_name, system_proxy,
 )
-from .pan_ui import _button, _clear, _label, pixmap_from_data_uri, reveal
+from .pan_ui import _button, _clear, _label, _repeat_download, pixmap_from_data_uri, reveal
 from .theme import c
 from .ui import Card, Chip, IconButton, PlatformTag, SelectButton, Spark
 from .widgets import ElidedLabel
@@ -191,7 +191,7 @@ class TgList(QTreeWidget):
             row.setCheckState(0, Qt.Checked if iid in card.checked else Qt.Unchecked)
             row.setIcon(0, QIcon(card.thumb(it)))
             tip = it.get('caption') or title
-            row.setToolTip(0, f'{tip}\n\n保存为：{it.get("name", "")}')
+            row.setToolTip(0, ui.plain_tip(f'{tip}\n\n保存为：{it.get("name", "")}'))
             for col in (1, 2, 3):
                 row.setTextAlignment(col, int(Qt.AlignRight | Qt.AlignVCenter))
                 row.setForeground(col, c('text3'))
@@ -372,7 +372,7 @@ class TgCard(Card):
                 self.engine.call('tgClose', {'sessionId': res['sessionId']})
             return
         if err:
-            need_login = '请先登录' in err or '登录已' in err or 'API ID' in err
+            need_login = error_code(err) in ('login_required', 'login_expired', 'api_required')
             self.state, self.error = ('login' if need_login else 'error'), err
         else:
             self.state, self.res, self.session = 'list', res, res.get('sessionId', '')
@@ -418,11 +418,11 @@ class TgCard(Card):
             if not shiboken6.isValid(self):
                 return
             if err:
-                if '过期' in err:
+                if error_code(err) == 'session_expired':
                     self.win.notify('打开太久了，已重新打开', 'error')
                     self.open()
                     return
-                if err != '已取消':
+                if error_code(err) != 'cancelled':
                     self.win.notify(f'扫描失败：{err}', 'error')
                 self._update_scan_row()
                 return
@@ -563,7 +563,7 @@ class TgCard(Card):
                 line.addWidget(_label('要先登录 Telegram 才能读取（公开频道也要）', 'meta'))
                 line.addStretch(1)
                 col.addLayout(line)
-                if self.error and '请先登录' not in self.error:
+                if self.error and error_code(self.error) != 'login_required':
                     col.addWidget(_label(self.error, 'metaError', wrap=True))
                 col.addStretch(1)
                 act.addWidget(_button('移除', self.remove, 'ghost'))
@@ -798,16 +798,11 @@ class TgCard(Card):
     def _update_folder_btn(self):
         d = self.save_dir
         self.folder_btn.setText(os.path.basename(d.rstrip('\\/')) or d)
-        self.folder_btn.setToolTip(f'保存到：{d}')
+        self.folder_btn.setToolTip(ui.plain_tip(f'保存到：{d}'))
 
     def _folder_menu(self):
-        m = ui.popup_menu(self.win)
-        head = m.addAction(self.save_dir)
-        head.setEnabled(False)
-        m.addSeparator()
-        m.addAction(icons.icon('folder', c('text2')), '打开文件夹', self._open_dir)
-        m.addAction(icons.icon('settings', c('text2')), '更改保存位置…', self._choose_dir)
-        m.exec(self.folder_btn.mapToGlobal(QPoint(0, self.folder_btn.height() + 4)))
+        ui.folder_menu(self.win, self.folder_btn, self.save_dir, self._open_dir,
+                       self._choose_dir, self._set_dir)
 
     def _open_dir(self):
         os.makedirs(self.save_dir, exist_ok=True)
@@ -816,7 +811,11 @@ class TgCard(Card):
     def _choose_dir(self):
         d = QFileDialog.getExistingDirectory(self.win, '选择保存位置', self.save_dir)
         if d:
-            self.save_dir = os.path.normpath(d)
+            self._set_dir(os.path.normpath(d))
+
+    def _set_dir(self, d):
+        if ui.use_folder(self.win, d):
+            self.save_dir = d
             self._update_folder_btn()
             if self.list is not None:
                 self.list.refresh_marks()
@@ -839,7 +838,7 @@ class TgCard(Card):
         m.exec(pos)
 
     # ---- 下载
-    def download(self):
+    def download(self, *, repeat=''):
         if self.adding:
             return
         picked = self.picked()
@@ -847,7 +846,7 @@ class TgCard(Card):
             self.win.notify('还没有勾选要下载的文件', 'error')
             return
         done_before = [it for it in picked if self.file_state(it) == 'done']
-        if done_before and len(done_before) == len(picked):
+        if not repeat and done_before and len(done_before) == len(picked):
             if not ui.confirm(self.win, '这些文件已经下载过了', f'保存位置里已经有这 {len(picked)} 个文件，'
                               '再下载会另存一份（文件名后面加编号）。', ok='仍然下载'):
                 return
@@ -859,6 +858,7 @@ class TgCard(Card):
         else:
             title = f'{self.title} · {len(picked)} 个文件'
         save_dir = self.save_dir
+        owner = self.win.cloud_account() if self.win.cloud_wanted() else ''
         ids = [it['id'] for it in picked]
 
         def done(r, err):
@@ -866,20 +866,28 @@ class TgCard(Card):
                 self.adding = False
                 self.add_label.setText('')
             if err:
-                if '过期' in err and shiboken6.isValid(self):
+                if error_code(err) == 'session_expired' and shiboken6.isValid(self):
                     self.win.notify('打开太久了，已重新打开，请重新勾选后再点下载', 'error')
                     self.open()
                 else:
-                    self.win.notify(f'添加失败：{err}', 'error')
+                    self.win.notify(f'未能确认添加：{err}', 'error')
                 if shiboken6.isValid(self):
                     self._update_summary()
+                return
+            if r.get('duplicate'):
+                if shiboken6.isValid(self):
+                    self._update_summary()
+                _repeat_download(self, r['duplicate'])
                 return
             added = r.get('added') or []
             errors = r.get('errors') or []
             if added:
                 link = {'id': str((self.res or {}).get('peerId') or ''), 'url': self.share_url()}
-                self.win.pan_new_batch(self if shiboken6.isValid(self) else None, PROVIDER, link, '', title, save_dir,
-                                       added)
+                if not self.win.pan_new_batch(self if shiboken6.isValid(self) else None, PROVIDER, link, '', title,
+                                              save_dir, added, owner=owner):
+                    if shiboken6.isValid(self):
+                        self._update_summary()
+                    return
                 self.win.notify(f'已开始下载 {len(added)} 个文件' + (f'，{len(errors)} 个没加进去' if errors else ''),
                                 'ok' if not errors else 'error')
                 if shiboken6.isValid(self):
@@ -895,7 +903,8 @@ class TgCard(Card):
             if shiboken6.isValid(self):
                 self._update_summary()
 
-        self.req = self.engine.call('tgDownload', {'sessionId': self.session, 'ids': ids, 'saveDir': save_dir}, done)
+        params = {'sessionId': self.session, 'ids': ids, 'saveDir': save_dir, 'repeatBatch': repeat}
+        self.req = self.engine.call('tgDownload', params, done)
 
     def on_tasks_done(self):
         """下载完成后刷新「已下载」标记（只查加入过下载的那几行）。"""
@@ -1478,17 +1487,28 @@ class TgMixin:
             d = os.path.join(d, safe_dir_name(title))
         return d
 
-    def tg_detect(self, text):
-        """识别文字里的 Telegram 链接。引擎还没启动好时直接用链接本身（卡片打不开会显示「重试」，链接不会丢）。"""
+    def tg_detect(self, text, done):
+        """引擎暂时不可用时先保留原链接，卡片仍能重试。"""
         if not has_tg_link(text):
-            return []
+            done([])
+            return
+
+        def receive(result, error):
+            if not error and isinstance(result, list):
+                done(result)
+                return
+            if error:
+                log.warning('识别 Telegram 链接失败: %s', error)
+            from . import core
+            links = [{'url': u} for u in core.extract_urls(text) if is_tg_url(u)]
+            if SAVED_URL in text:
+                links.append({'url': SAVED_URL})
+            done(links)
+
         if self.pan.alive:
-            try:
-                return self.pan.call_sync('tgDetect', {'text': text}, timeout=3) or []
-            except RuntimeError as e:
-                log.warning('识别 Telegram 链接失败: %s', e)
-        from . import core
-        return [{'url': u} for u in core.extract_urls(text) if is_tg_url(u)] + ([{'url': SAVED_URL}] if SAVED_URL in text else [])
+            self.pan.call('tgDetect', {'text': text}, receive)
+        else:
+            receive(None, '')
 
     def _tg_submit_links(self, links):
         n = 0

@@ -1,0 +1,1111 @@
+# test_gui_smoke.py 的每个测试里应当看得见哪些字，是它自己写的，不要手改。怎么来的、怎么重新写，见 guikit.py 开头。
+# 一样东西只写在第一个看见它的测试下面。N 是数字。
+
+[CardTest.test_cloud_marks]
+MainWindow	按钮	BT 种子
+MainWindow	按钮	B站
+MainWindow	按钮	B站 N
+MainWindow	按钮	Mega
+MainWindow	按钮	N云盘
+MainWindow	按钮	PikPak
+MainWindow	按钮	Telegram
+MainWindow	按钮	X
+MainWindow	按钮	X N
+MainWindow	按钮	YouTube
+MainWindow	按钮	YouTube N
+MainWindow	按钮	下载
+MainWindow	按钮	从列表移除
+MainWindow	按钮	从列表移除（不删文件）
+MainWindow	按钮	全部 N
+MainWindow	按钮	全部暂停
+MainWindow	按钮	全部继续
+MainWindow	按钮	关闭
+MainWindow	按钮	列表
+MainWindow	按钮	历史记录
+MainWindow	按钮	大封面
+MainWindow	按钮	夸克网盘
+MainWindow	按钮	已下载的视频 N
+MainWindow	按钮	快手
+MainWindow	按钮	快手 N
+MainWindow	按钮	打开
+MainWindow	按钮	打开所在文件夹
+MainWindow	按钮	打开文件
+MainWindow	按钮	抖音
+MainWindow	按钮	抖音 N
+MainWindow	按钮	搜索
+MainWindow	按钮	收起侧边栏
+MainWindow	按钮	文件不在了
+MainWindow	按钮	新建网盘分区
+MainWindow	按钮	新建视频分区
+MainWindow	按钮	旧视频
+MainWindow	按钮	最大化
+MainWindow	按钮	最小化
+MainWindow	按钮	最近下载
+MainWindow	按钮	查看每个文件
+MainWindow	按钮	清空下载记录
+MainWindow	按钮	清除已结束
+MainWindow	按钮	百度网盘
+MainWindow	按钮	网盘 N
+MainWindow	按钮	网盘分区
+MainWindow	按钮	自己的分区
+MainWindow	按钮	自己的分区 N
+MainWindow	按钮	视频 N
+MainWindow	按钮	视频分区
+MainWindow	按钮	视频号
+MainWindow	按钮	视频号 N
+MainWindow	按钮	解析新链接
+MainWindow	按钮	链接解析下载器 未登录 B站 · 设置与更多
+MainWindow	文字	N 个文件 · N MB · 云盘 N%
+MainWindow	文字	N 个文件 · N MB · 云盘上传失败
+MainWindow	文字	N 个文件 · N MB · 已传到云盘
+MainWindow	文字	N.N MB · 云盘 N%
+MainWindow	文字	N.N MB · 云盘上传失败
+MainWindow	文字	N.N MB · 已传到云盘
+MainWindow	文字	NP
+MainWindow	文字	NP · N B · 刚刚
+MainWindow	文字	NP · N B · 刚刚 · 云盘 N%
+MainWindow	文字	NP · N B · 刚刚 · 云盘上传失败
+MainWindow	文字	[NP] · N B · 刚刚
+MainWindow	文字	[NP] · N B · 刚刚 · 云盘 N%
+MainWindow	文字	[NP] · N B · 刚刚 · 云盘上传失败
+MainWindow	文字	[NP] · N.N GB · 刚刚 · 文件已不在原位置
+MainWindow	文字	[NP] · N.N GB · 刚刚 · 文件已不在原位置 · 云盘 N%
+MainWindow	文字	[NP] · N.N GB · 刚刚 · 文件已不在原位置 · 云盘上传失败
+MainWindow	文字	下载
+MainWindow	文字	下载中 N · 等待 N · 完成 N 保存到 <路径>
+MainWindow	文字	下载好的视频 N 个
+MainWindow	文字	任务 vN
+MainWindow	文字	分享的名字
+MainWindow	文字	历史记录
+MainWindow	文字	已存到 <路径>
+MainWindow	文字	已完成
+MainWindow	文字	文件不在了
+MainWindow	文字	旧视频
+MainWindow	文字	旧视频.mpN
+MainWindow	文字	链接解析下载器
+MainWindow	输入	搜索标题、作者或平台
+
+[CardTest.test_download_from_card]
+Dialog	按钮	取消 ¦ 重新下载 ¦ 打开已有文件
+Dialog	文字	N-N N:N 下载的：N.mpN
+Dialog	文字	「Np」已经下载过了
+MainWindow	下拉	Np · H.N · N kbps · N.N MB ¦ Np · H.N · N kbps · N.N MB ¦ Np · H.N · N kbps · N.N MB ¦ Np · H.N · N kbps · N.N MB ¦ 仅音频 · 提取 MNA · 需下载视频 N.N MB ¦ 仅音频 · 转为 MPN
+MainWindow	下拉	全部 N 张图片 · JPG · 最大 N×N
+MainWindow	按钮	HDR
+MainWindow	按钮	保存封面到下载目录
+MainWindow	按钮	全部下载
+MainWindow	按钮	取消
+MainWindow	按钮	只下载其中一段（输入起止时间）
+MainWindow	按钮	字幕
+MainWindow	按钮	封面
+MainWindow	按钮	已加入
+MainWindow	按钮	弹幕
+MainWindow	按钮	暂停
+MainWindow	按钮	更多
+MainWindow	按钮	清晰度：逐个选择
+MainWindow	按钮	清空解析结果
+MainWindow	按钮	点一下选择要下载哪几张（默认全部）
+MainWindow	按钮	粘贴、从文件导入链接、识别二维码…
+MainWindow	按钮	解析（Enter） [灰]
+MainWindow	按钮	评论 N.N万
+MainWindow	文字	N / N 个视频
+MainWindow	文字	N MB / N.N MB
+MainWindow	文字	N%
+MainWindow	文字	Np + 字幕
+MainWindow	文字	下载中 N 个
+MainWindow	文字	下载好的视频会出现在这里
+MainWindow	文字	作者 · N 张图片
+MainWindow	文字	作者 · N:N:N · 最高 Np
+MainWindow	文字	图文
+MainWindow	文字	字幕 简中/英文
+MainWindow	文字	有弹幕
+MainWindow	文字	标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长…
+MainWindow	文字	解析结果
+TaskView	按钮	打开文件 ¦ 从列表移除 ¦ 打开所在文件夹
+TaskView	按钮	暂停 [灰] ¦ 取消 [灰] ¦ 打开所在文件夹
+TaskView	按钮	暂停 ¦ 取消 ¦ 打开所在文件夹
+TaskView	文字	N MB / N.N MB
+TaskView	文字	N%
+TaskView	文字	N.N MB
+TaskView	文字	Np + 字幕
+TaskView	文字	图文
+TaskView	文字	处理中
+TaskView	文字	已完成
+
+[CardTest.test_failed_cards]
+Dialog	按钮	所有帮助 ¦ 知道了
+Dialog	文字	X（推特）提示没有找到视频 / 要登录
+Dialog	文字	卡片上的红字写的是出了什么事，下面一行写的是怎么办。对着红字找：· 要登录 … 才能看：点卡片上的「去登录」，在弹出的浏…
+Dialog	文字	多半是标了「敏感内容」的推文：没有登录的话，X 不会告诉软件里面有视频。N. 点卡片上的「去登录」登录 X，或者 设置 …
+Dialog	文字	解析失败怎么办？
+LoginDialog	按钮	取消 ¦ 完成
+LoginDialog	文字	已经在 Edge 窗口里打开 example.com。 在那个窗口里登录，或者做完网站弹出来的验证，看得到视频就行。然后…
+LoginDialog	文字	登录 example.com
+LoginDialog	文字	等待登录…（登录好以后关掉浏览器窗口，或者点「完成」）
+LoginDialog	文字	这个 Edge 窗口用的是本软件自己的配置，和你平时用的浏览器互不影响。登录信息加密保存在本机。 想用 Chrome 登…
+MainWindow	按钮	从网页里找视频
+MainWindow	按钮	代理设置
+MainWindow	按钮	去登录
+MainWindow	按钮	更新内核后重试
+MainWindow	按钮	登录这个网站
+MainWindow	按钮	看详细步骤
+MainWindow	按钮	移除
+MainWindow	按钮	重新登录
+MainWindow	按钮	重试
+MainWindow	文字	https://example.com/video
+MainWindow	文字	为什么、怎么办
+MainWindow	文字	没有解析成功
+SettingsPanel	下拉	firefox ¦ edge ¦ chrome ¦ brave ¦ opera ¦ vivaldi ¦ chromium
+SettingsPanel	下拉	不使用 ¦ 从浏览器读取 ¦ cookies.txt 文件
+SettingsPanel	下拉	自动（Edge） ¦ Edge ¦ Chrome
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 重新检查 ¦ 登录 ¦ 长效登录 ¦ 网页登录 ¦ 重新扫码 ¦ 退出登录 ¦ 扫码登录 ¦ 重新扫码 ¦ 退出登录 ¦ 登录 ¦ 我的对话… ¦ 退出登录 ¦ 打开文件夹 ¦ 浏览…
+SettingsPanel	文字	B站账号
+SettingsPanel	文字	Instagram
+SettingsPanel	文字	Mega
+SettingsPanel	文字	N云盘
+SettingsPanel	文字	PikPak
+SettingsPanel	文字	Telegram
+SettingsPanel	文字	Telegram 账号
+SettingsPanel	文字	TikTok
+SettingsPanel	文字	Vimeo
+SettingsPanel	文字	X
+SettingsPanel	文字	YouTube
+SettingsPanel	文字	cookies 文件夹
+SettingsPanel	文字	cookies.txt 文件
+SettingsPanel	文字	一般不需要：用上面的「网站登录」就够了
+SettingsPanel	文字	也可以导入 cookies.txt：用浏览器扩展「Get cookies.txt LOCALLY」在对应网站导出 .tx…
+SettingsPanel	文字	从哪个浏览器读取
+SettingsPanel	文字	代理
+SettingsPanel	文字	其它网址
+SettingsPanel	文字	分享链接不需要登录就能下载
+SettingsPanel	文字	夸克网盘
+SettingsPanel	文字	打开这一页时，软件会带着保存的登录信息问一下每个网站认不认：写着「登录有效」就不用再登录。下面的网盘也一样
+SettingsPanel	文字	扫码登录
+SettingsPanel	文字	新版 Chrome / Edge 的 cookies 读不出来，推荐 Firefox
+SettingsPanel	文字	未登录
+SettingsPanel	文字	未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）
+SettingsPanel	文字	点下面的「登录」时打开哪个浏览器。支持 Edge、Chrome、Brave；软件用的是单独的配置，和你平时用的互不影响。…
+SettingsPanel	文字	用来读取频道、群组（包括你加入的私有频道）、机器人和收藏夹，下载里面的视频、音频和文件 已登录：小明 · @xiaomi…
+SettingsPanel	文字	登录后解锁 NP 高码率 / NK 等大会员画质。长效登录约 N 天，网页登录约 N 天 未登录。登录信息加密保存在本机
+SettingsPanel	文字	登录有效：小明 · SVIP
+SettingsPanel	文字	登录检查
+SettingsPanel	文字	登录用的浏览器
+SettingsPanel	文字	百度、夸克、N 云盘不跟随系统代理，只走这里填的（重启软件后生效）；其它的马上生效
+SettingsPanel	文字	百度网盘
+SettingsPanel	文字	网盘账号
+SettingsPanel	文字	网站登录
+SettingsPanel	文字	网络
+SettingsPanel	文字	腾讯元宝（解析视频号用）
+SettingsPanel	文字	设置
+SettingsPanel	文字	需要登录才能看的其它网站：填网址，在打开的 Edge 窗口里登录；登录信息加密保存在本机
+SettingsPanel	文字	额外的 cookies 来源
+SettingsPanel	文字	高级：其它登录方式
+SettingsPanel	输入	Netscape 格式的 cookies.txt
+SettingsPanel	输入	留空 = 跟随系统代理，例如 http://N.N.N.N:N
+SettingsPanel	输入	网址，例如 https://www.example.com
+
+[CardTest.test_pan_batches]
+Dialog	按钮	取消 ¦ 连同已下载的文件一起删除 ¦ 只删除任务，保留文件
+Dialog	文字	删除「分享的名字」的 N 个下载任务？
+Dialog	文字	没下完的会停止。
+MainWindow	按钮	删除任务
+MainWindow	按钮	收起
+MainWindow	按钮	登录 夸克网盘
+MainWindow	按钮	继续
+MainWindow	按钮	重试失败的文件
+MainWindow	文字	N 个文件 · N MB
+MainWindow	文字	N 个文件失败
+MainWindow	文字	下载中 N · 等待 N · 完成 N · N.N MB/s 保存到 <路径>
+MainWindow	文字	下载中 N · 等待 N · 完成 N · 失败 N · N.N MB/s 保存到 <路径>
+MainWindow	文字	下载中 N · 等待 N · 完成 N · 暂停 N · N.N MB/s 保存到 <路径>
+MainWindow	文字	失败：没有登录
+MainWindow	文字	完成 · N.N MB
+MainWindow	文字	已完成 N/N 个文件
+MainWindow	文字	已完成 N/N 个文件 · N.N MB / N MB
+MainWindow	文字	已完成 N/N 个文件 · N.N MB / N MB · N.N MB/s · 剩余 N 秒
+MainWindow	文字	已暂停
+MainWindow	文字	没有登录
+MainWindow	文字	第N集.mpN
+MainWindow	文字	等待中
+PanBatchView	按钮	收起 ¦ 打开 ¦ 从列表移除（不删文件） ¦ 打开所在文件夹 ¦ 打开所在文件夹 ¦ 打开所在文件夹 ¦ 打开所在文件夹
+PanBatchView	按钮	收起 ¦ 暂停 ¦ 删除任务 ¦ 打开所在文件夹
+PanBatchView	按钮	收起 ¦ 登录 夸克网盘 ¦ 重试失败的文件 ¦ 删除任务 ¦ 打开所在文件夹 ¦ 重试 ¦ 重试 ¦ 重试
+PanBatchView	按钮	收起 ¦ 继续 ¦ 删除任务 ¦ 打开所在文件夹
+PanBatchView	文字	N 个文件 · N MB
+PanBatchView	文字	N 个文件失败
+PanBatchView	文字	N%
+PanBatchView	文字	分享的名字
+PanBatchView	文字	失败：没有登录
+PanBatchView	文字	完成 · N.N MB
+PanBatchView	文字	已存到 <路径>
+PanBatchView	文字	已完成
+PanBatchView	文字	已完成 N/N 个文件
+PanBatchView	文字	已完成 N/N 个文件 · N.N MB / N MB
+PanBatchView	文字	已完成 N/N 个文件 · N.N MB / N MB · N.N MB/s · 剩余 N 秒
+PanBatchView	文字	已暂停
+PanBatchView	文字	没有登录
+PanBatchView	文字	第N集.mpN
+PanBatchView	文字	等待中
+QRLoginDialog	按钮	粘贴凭证登录… ¦ 取消
+QRLoginDialog	文字	用手机 App 扫码
+QRLoginDialog	文字	登录信息加密保存在本机（只有当前 Windows 用户能解开），只用于下载网盘分享。
+QRLoginDialog	文字	登录夸克网盘
+QRLoginDialog	文字	等待扫码…
+
+[CardTest.test_pan_cards]
+Dialog	文字	删除「分享的名字 等 N 项」的 N 个下载任务？
+MainWindow	按钮	全选
+MainWindow	按钮	全选搜到的
+MainWindow	按钮	只选这些
+MainWindow	按钮	确定
+MainWindow	文字	N 个文件
+MainWindow	文字	N 个文件夹 · N 个文件（N MB）
+MainWindow	文字	N 个网盘分享
+MainWindow	文字	https://pan.quark.cn/s/abc
+MainWindow	文字	会先转存到你的网盘
+MainWindow	文字	分享已经取消
+MainWindow	文字	已选 N 个文件（N MB）、N 个文件夹
+MainWindow	文字	找到 N 个
+MainWindow	文字	这个分享需要提取码
+MainWindow	文字	连不上，请检查代理设置
+MainWindow	输入	提取码
+MainWindow	输入	搜索文件名
+PanBatchView	按钮	暂停 ¦ 删除任务 ¦ 打开所在文件夹
+PanBatchView	文字	N 个文件
+QMenu	菜单	<路径> [灰] ¦ 打开文件夹 ¦ 更改保存位置…
+QMenu	菜单	复制分享链接 ¦ 在浏览器里打开 ¦ 重新读取 ¦ 移除
+
+[CardTest.test_parse_failure]
+MainWindow	按钮	重试失败的 N 个
+MainWindow	文字	https://example.com/goneN
+MainWindow	文字	没有找到这个页面（N）
+MainWindow	文字	链接可能复制得不完整，或者视频已经删了。在浏览器里打开这个链接看看；能看到视频的话，点「分享」重新复制一次。
+
+[CardTest.test_result_cards]
+CommentDialog	下拉	前 N 条 ¦ 前 N 条 ¦ 前 N 条 ¦ 前 N 条 ¦ 前 N 条 ¦ 全部 ¦ 自定义…
+CommentDialog	下拉	压缩（推荐，小很多） ¦ 原图
+CommentDialog	下拉	按热度（和 B站 默认一样） ¦ 按时间（最新的在前）
+CommentDialog	下拉	每层全部 ¦ 每层最多… ¦ 不要楼中楼
+CommentDialog	按钮	保存评论里的图片（不含动图） ¦ 保存头像（网页里显示，每个只有几 KB） ¦ 网页 ¦ Excel ¦ CSV ¦ 打开 ¦ 取消 ¦ 开始抓取
+CommentDialog	文字	<路径>
+CommentDialog	文字	B站 显示 N,N 条评论（包括楼中楼）
+CommentDialog	文字	主评论
+CommentDialog	文字	保存到
+CommentDialog	文字	图片
+CommentDialog	文字	导出
+CommentDialog	文字	抓取 B站 评论
+CommentDialog	文字	排序
+CommentDialog	文字	标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长…
+CommentDialog	文字	楼中楼
+CommentDialog	文字	还没有登录 B站：B站只给没登录的人看前几页评论。左下角头像菜单里扫码登录后能抓完整。
+CommentDialog	文字	预计大约 N 分钟（只是估计）。每页之间会停半秒左右，免得被 B站限流。
+CoverDialog	按钮	复制图片 ¦ 保存封面 ¦ 关闭
+CoverDialog	文字	N × N · PNG · N KB
+EpisodeDialog	下拉	投稿（N） ¦ 收藏（N）
+EpisodeDialog	按钮	全选 ¦ 全不选 ¦ 反选 ¦ 当前之后全部 [灰] ¦ 解析完自动下载（按输入框下方「清晰度」的设置） ¦ 取消 ¦ 加入解析 [灰]
+EpisodeDialog	按钮	全选 ¦ 全不选 ¦ 反选 ¦ 当前之后全部 ¦ 解析完自动下载（按输入框下方「清晰度」的设置） ¦ 取消 ¦ 加入解析 [灰]
+EpisodeDialog	文字	主页：合集名字 · 投稿 （共 N 个视频，N 个已失效）
+EpisodeDialog	文字	合集：合集名字 （共 N 个视频，N 个已失效）
+EpisodeDialog	文字	已选 N 个
+EpisodeDialog	输入	搜索标题…
+GalleryPicker	按钮	关闭（Esc） ¦ 全选 ¦ 全不选 ¦ 反选 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 第 N 张 · N×N 单击勾选，双击看大图 ¦ 取消 ¦ 下载选中的 N 张
+GalleryPicker	文字	单击勾选，双击看大图。只下勾选的几张，文件名保留原来的序号（标题_N.jpg），以后补下别的不会重名
+GalleryPicker	文字	已选 N / N 张
+GalleryPicker	文字	标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长…
+GalleryPicker	文字	选择要下载的图片
+MainWindow	下拉	Np · H.N · N.N MB ¦ Np · H.N · N.N MB ¦ Np · H.N · N.N MB ¦ Np · H.N · N.N MB ¦ 仅音频 · 转为 MPN
+MainWindow	按钮	合集 N/N · 选集
+MainWindow	按钮	合集 · 选集
+MainWindow	按钮	录制
+MainWindow	按钮	找网页里的其它视频
+MainWindow	按钮	选择视频…
+MainWindow	文字	主页
+MainWindow	文字	作者 · 投稿 N 个 · 共 N 个列表
+MainWindow	文字	作者 · 正在直播 · 最高 Np
+MainWindow	文字	合集名字
+MainWindow	文字	正在重试
+QMenu	菜单	下载 ¦ 下载片段… ¦ 保存封面 ¦ 预览封面 ¦ 抓取评论… ¦ 重新解析 ¦ 复制链接 ¦ 在浏览器中打开 ¦ 从网页里找视频 ¦ 移除
+QMenu	菜单	下载 ¦ 下载片段… ¦ 保存封面 ¦ 预览封面 ¦ 重新解析 ¦ 复制链接 ¦ 在浏览器中打开 ¦ 从网页里找视频 ¦ 移除
+QMenu	菜单	下载 ¦ 重新解析 ¦ 复制链接 ¦ 在浏览器中打开 ¦ 从网页里找视频 ¦ 移除
+QMenu	菜单	录制 ¦ 保存封面 ¦ 预览封面 ¦ 抓取评论… ¦ 重新解析 ¦ 复制链接 ¦ 在浏览器中打开 ¦ 从网页里找视频 ¦ 移除
+SectionDialog	下拉	Np · H.N · N kbps · N.N MB ¦ Np · H.N · N kbps · N.N MB ¦ Np · H.N · N kbps · N.N MB ¦ Np · H.N · N kbps · N.N MB ¦ 仅音频 · 提取 MNA · 需下载视频 N.N MB ¦ 仅音频 · 转为 MPN
+SectionDialog	按钮	精确剪切（重新编码切点附近，起止时间精确到帧；稍慢） ¦ 取消 ¦ 下载这一段
+SectionDialog	文字	将下载 N:N ～ N:N:N，共 N:N:N
+SectionDialog	文字	开始时间
+SectionDialog	文字	标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长标题很长…
+SectionDialog	文字	清晰度
+SectionDialog	文字	结束时间
+SectionDialog	文字	视频总长 N:N:N。时间可以写成 N:N、N（秒）、N:N:N 或 N分N秒。
+SectionDialog	输入	例如 N:N
+TaskView	按钮	结束录制（录到的存成 MPN） ¦ 不要了（已经录到的会删掉） ¦ 打开所在文件夹
+TaskView	文字	Np
+TaskView	文字	正在连接直播…
+
+[CardTest.test_sniff_cards]
+LoginDialog	文字	已经在 Edge 窗口里打开 abc.com。 在那个窗口里登录，或者做完网站弹出来的验证，看得到视频就行。然后关掉那个…
+LoginDialog	文字	登录 abc.com
+MainWindow	按钮	停止
+MainWindow	按钮	还有 N 个小文件（多半是广告、预览），点这里展开
+MainWindow	按钮	选清晰度
+MainWindow	按钮	重新查找
+MainWindow	文字	a
+MainWindow	文字	https://abc.com/v/N
+MainWindow	文字	受版权保护（DRM），无法下载 · a
+MainWindow	文字	怎么办
+MainWindow	文字	找到 N 个视频 · 网页标题
+MainWindow	文字	最高 Np · N:N:N · N.N MB · a
+MainWindow	文字	正在后台打开这个网页并自动播放，等播放器加载正片（不会弹出窗口，最多半分钟）…
+MainWindow	文字	正在查找 · 网页标题
+MainWindow	文字	正在查找（已找到 N 个）· 网页标题
+MainWindow	文字	正在读取网页 · 网页标题
+MainWindow	文字	正在读取网页源码，找里面写着的视频地址…
+MainWindow	文字	没有找到视频
+MainWindow	文字	网页嗅探
+MainWindow	文字	这个页面的视频加了密（DRM 版权保护），下不了。
+
+[CardTest.test_sniff_prompt]
+Dialog	按钮	取消 ¦ 查找视频
+Dialog	文字	从网页里找视频
+Dialog	文字	有的网站没有专门的解析器：发一个网页地址，软件读网页、必要时在后台打开网页播放一下，把里面的视频地址找出来。不会弹出浏览…
+Dialog	输入	网页地址，例如 https://www.example.com/video/N
+
+[CardTest.test_task_cards]
+Dialog	按钮	继续录 ¦ 删掉
+Dialog	文字	会停止录制，并删掉已经录到的，没法恢复。 想留下的话选「继续录」，再点方块按钮「结束录制」。
+Dialog	文字	录到的 N:N 不要了吗？
+MainWindow	按钮	不要了（已经录到的会删掉）
+MainWindow	按钮	以后两个都留
+MainWindow	按钮	以后只要原视频
+MainWindow	按钮	以后把字幕放进视频文件里
+MainWindow	按钮	任务 vN
+MainWindow	按钮	取消 [灰]
+MainWindow	按钮	就要弹幕版
+MainWindow	按钮	暂停 [灰]
+MainWindow	按钮	知道了，不再提示
+MainWindow	按钮	结束录制（录到的存成 MPN）
+MainWindow	文字	N% · 服务器没响应，正在重试（N/N）
+MainWindow	文字	N.N MB
+MainWindow	文字	N.N MB / N.N MB · N.N MB/s · 剩余 N:N
+MainWindow	文字	N.N MB · 已存 字幕 <路径>
+MainWindow	文字	下到的是弹幕版：弹幕已经画进视频里了，没有另外留原视频。不想要弹幕的话，可以在这里改：
+MainWindow	文字	下载中 N · 处理中 N · 等待 N · 完成 N 保存到 <路径>
+MainWindow	文字	下载中 N · 等待 N · 完成 N · 失败 N 保存到 <路径>
+MainWindow	文字	下载中 N · 等待 N · 完成 N · 暂停 N 保存到 <路径>
+MainWindow	文字	失败：没有网络
+MainWindow	文字	字幕存成了和视频同名的 .srt 文件，放在一起：用 PotPlayer、VLC、MPC-HC 打开视频会自动显示。Wi…
+MainWindow	文字	已取消
+MainWindow	文字	已存在
+MainWindow	文字	服务器上缺了 N 片视频
+MainWindow	文字	正在合并…
+MainWindow	文字	正在录制 N:N
+MainWindow	文字	没有这个.mpN
+TaskView	按钮	打开文件 ¦ 从列表移除 ¦ 打开所在文件夹 ¦ 以后只要原视频 ¦ 以后两个都留 ¦ 就要弹幕版
+TaskView	按钮	打开文件 ¦ 从列表移除 ¦ 打开所在文件夹 ¦ 以后把字幕放进视频文件里 ¦ 知道了，不再提示
+TaskView	按钮	继续 ¦ 取消 ¦ 打开所在文件夹
+TaskView	按钮	重试 ¦ 从列表移除 ¦ 打开所在文件夹
+TaskView	文字	N% · 服务器没响应，正在重试（N/N）
+TaskView	文字	N.N MB / N.N MB · N.N MB/s · 剩余 N:N
+TaskView	文字	N.N MB · 已存 字幕 <路径>
+TaskView	文字	NP
+TaskView	文字	下到的是弹幕版：弹幕已经画进视频里了，没有另外留原视频。不想要弹幕的话，可以在这里改：
+TaskView	文字	任务 vN
+TaskView	文字	失败：没有网络
+TaskView	文字	字幕存成了和视频同名的 .srt 文件，放在一起：用 PotPlayer、VLC、MPC-HC 打开视频会自动显示。Wi…
+TaskView	文字	已取消
+TaskView	文字	已存在
+TaskView	文字	已暂停
+TaskView	文字	旧视频.mpN
+TaskView	文字	服务器上缺了 N 片视频
+TaskView	文字	正在合并…
+TaskView	文字	正在录制 N:N
+TaskView	文字	没有这个.mpN
+TaskView	文字	等待中
+
+[CardTest.test_telegram_cards]
+MainWindow	按钮	下载 [灰]
+MainWindow	按钮	文件 N
+MainWindow	按钮	登录 Telegram
+MainWindow	按钮	继续扫描 N 个
+MainWindow	按钮	音频 N
+MainWindow	按钮	频道名字
+MainWindow	文字	N 个 Telegram 对话
+MainWindow	文字	https://t.me/some_channel
+MainWindow	文字	已扫描 N / N（从最新的开始）
+MainWindow	文字	已扫描全部 N 个
+MainWindow	文字	没有这个频道
+MainWindow	文字	要先登录 Telegram 才能读取（公开频道也要）
+MainWindow	文字	视频 N · 音频 N · 文件 N 频道介绍
+MainWindow	文字	还没有勾选
+MainWindow	文字	频道 · N.N 万 订阅者 · @some_channel
+MainWindow	文字	频道名字
+MainWindow	输入	筛选：标题、说明文字里的字
+QMenu	菜单	复制链接 ¦ 在 Telegram 里打开 ¦ 重新打开 ¦ 移除
+TgLoginDialog	按钮	扫码登录 ¦ 手机号登录 ¦ API 凭据… ¦ 取消
+TgLoginDialog	文字	打开手机上的 Telegram → 设置 → 设备 → 连接桌面设备，扫描下面的二维码。
+TgLoginDialog	文字	登录 Telegram
+TgLoginDialog	文字	登录信息加密保存在本机（只有当前 Windows 用户能解开），只用来读取你打开的频道和下载里面的文件，不会发消息、不会…
+TgLoginDialog	文字	等待扫码…（N 秒后自动换一个新的二维码）
+
+[DialogTest.test_open_avatar]
+AvatarEditor	按钮	缩小 ¦ 放大 ¦ 向右旋转 N° ¦ 换一张图片… ¦ 取消 ¦ 保存
+AvatarEditor	文字	拖动图片，选出圆圈里要显示的部分；滚轮或下面的滑块缩放
+AvatarEditor	文字	最小的那个就是侧边栏左下角的大小
+AvatarEditor	文字	编辑头像
+AvatarEditor	文字	预览
+Dialog	按钮	取消 ¦ 移除
+Dialog	按钮	知道了
+Dialog	文字	test_gui_smoke.py 不支持的图像格式 支持 JPG、PNG、WebP、BMP、GIF、TIFF。
+Dialog	文字	打不开这张图片
+Dialog	文字	移除后左下角恢复显示名字首字母。
+Dialog	文字	移除头像？
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 跟随系统 ¦ 浅色 ¦ 深色 ¦ 更换… ¦ 调整… ¦ 移除
+SettingsPanel	文字	下载在后台继续；右键托盘图标选「退出」才会真正退出
+SettingsPanel	文字	个人
+SettingsPanel	文字	主题
+SettingsPanel	文字	全局快捷键
+SettingsPanel	文字	关掉后，每个选项下面解释它是做什么的小字不再显示，界面更干净；状态（已登录、当前版本、保存位置）、错误和警告不受影响
+SettingsPanel	文字	关闭窗口时缩小到托盘
+SettingsPanel	文字	剪贴板提示
+SettingsPanel	文字	后台与快捷键
+SettingsPanel	文字	在任何地方复制视频链接后按下，软件会弹出来并开始解析；留空 = 不使用
+SettingsPanel	文字	复制了新链接、切回本窗口时，在输入框上方提示是否解析
+SettingsPanel	文字	外观
+SettingsPanel	文字	头像
+SettingsPanel	文字	显示功能说明
+SettingsPanel	文字	显示在首页的问候语里，比如「晚上好，Moyer」；留空就只打招呼
+SettingsPanel	文字	深色时用纯黑（OLED）
+SettingsPanel	文字	背景变成纯黑，OLED 屏上黑色部分不发光、更省电。已针对纯黑做了护眼处理：文字不用纯白、滚动的内容放在深灰卡片上减少拖…
+SettingsPanel	文字	跟随 Windows 的浅色 / 深色设置，或固定一种
+SettingsPanel	文字	选一张图片，拖动、缩放框出圆形区域；显示在侧边栏左下角
+SettingsPanel	文字	首页该怎么称呼你？
+SettingsPanel	输入	例如 Ctrl+Alt+D
+SettingsPanel	输入	例如：Moyer
+
+[DialogTest.test_open_bili_login]
+BiliLoginDialog	按钮	关闭
+BiliLoginDialog	文字	B站扫码登录
+BiliLoginDialog	文字	B站长效登录
+BiliLoginDialog	文字	打开 哔哩哔哩 手机 App，点右上角扫一扫，扫描下方二维码并在手机上确认。网页扫码有效期约 N 天；想更久请用「长效登…
+BiliLoginDialog	文字	打开 哔哩哔哩 手机 App，点右上角扫一扫，扫描下方二维码并在手机上确认。长效登录：有效期约 N 天。手机上会显示「登…
+BiliLoginDialog	文字	登录信息只保存在本机（%APPDATA%\VideoDownloader），仅用于解析 B站 视频。
+BiliLoginDialog	文字	等待扫码…
+
+[DialogTest.test_open_captcha]
+CaptchaDialog	按钮	看不清，换一张 ¦ 取消 ¦ 提交
+CaptchaDialog	文字	百度网盘需要输入验证码
+CaptchaDialog	文字	请输入图里的字
+CaptchaDialog	输入	图片里的字符
+
+[DialogTest.test_open_cloud_help]
+CloudHelpDialog	按钮	复制 ¦ 打开 ¦ 复制 ¦ 打开 ¦ 复制 ¦ 打开 ¦ 复制 ¦ 打开 ¦ 复制 ¦ 打开
+CloudHelpDialog	文字	Google Cloud 项目和这个密钥都是免费的；文件存在你自己的谷歌云盘里，占用你自己的空间。
+CloudHelpDialog	文字	https://console.cloud.google.com/apis/library/drive.googleap…
+CloudHelpDialog	文字	https://console.cloud.google.com/auth/audience
+CloudHelpDialog	文字	https://console.cloud.google.com/auth/clients
+CloudHelpDialog	文字	https://console.cloud.google.com/auth/overview
+CloudHelpDialog	文字	https://console.cloud.google.com/projectcreate
+CloudHelpDialog	文字	「发布应用」按钮是灰的，点不了
+CloudHelpDialog	文字	不会。软件只申请了「本软件创建的文件」这一项权限，只能看到、管理它自己上传的文件和文件夹。 登录信息只保存在你自己的设备…
+CloudHelpDialog	文字	回到软件：设置 → 谷歌云盘 →「导入密钥文件」，选刚下载的 JSON 文件； 再点「连接」，在浏览器里登录谷歌账号并允…
+CloudHelpDialog	文字	多半是在「品牌」页上传了应用徽标：点徽标栏右边的 ✕ 去掉，拉到最下面点「保存」，再回「受众群体」页发布。 还是灰的：在…
+CloudHelpDialog	文字	常见问题
+CloudHelpDialog	文字	打开 Google Auth Platform，点「开始」（Get started）： · 应用名称：随便填，比如「链接…
+CloudHelpDialog	文字	打开「受众群体」页，点「发布应用」（Publish app）并确认。 不发布的话停在「测试」状态，谷歌每 N 天会让登录…
+CloudHelpDialog	文字	打开「客户端」页，点「创建客户端」（Create client）： · 应用类型选「桌面应用」（Desktop app）…
+CloudHelpDialog	文字	打开下面的页面，点「启用」（Enable）。
+CloudHelpDialog	文字	找不到下载的 JSON 文件
+CloudHelpDialog	文字	换电脑、换账号怎么办
+CloudHelpDialog	文字	授权时提示「Google 尚未验证此应用」
+CloudHelpDialog	文字	新电脑、手机上重新「导入密钥文件」再「连接」即可（同一个密钥文件电脑和手机都能用）。想换谷歌账号：先「断开」再「连接」。
+CloudHelpDialog	文字	用你要存视频的那个谷歌账号登录 Google Cloud 控制台（第一次进要同意服务条款）。 项目名称随便填，比如 li…
+CloudHelpDialog	文字	电脑：在浏览器里按 Ctrl + J 打开下载列表，点文件下面的「在文件夹中显示」。 手机：一般在「下载」文件夹里，导入…
+CloudHelpDialog	文字	第 N 步 创建密钥并下载
+CloudHelpDialog	文字	第 N 步 发布应用
+CloudHelpDialog	文字	第 N 步 启用 Google Drive API
+CloudHelpDialog	文字	第 N 步 导入并连接
+CloudHelpDialog	文字	第 N 步 新建项目
+CloudHelpDialog	文字	第 N 步 设置授权页面
+CloudHelpDialog	文字	要不要钱？
+CloudHelpDialog	文字	谷歌云盘 · 使用教程
+CloudHelpDialog	文字	谷歌的网站在国内需要能正常访问谷歌的网络环境。浏览器能打开 drive.google.com，软件就能上传。
+CloudHelpDialog	文字	软件会不会动我云盘里的其它文件？
+CloudHelpDialog	文字	软件需要用你自己的 Google Cloud 项目创建一个「桌面应用」密钥，才能访问你的谷歌云盘。免费，只需要做一次，大…
+CloudHelpDialog	文字	这是你自己建的应用，没有提交谷歌审核，所以会这样提示。点「高级」→「转到 …（不安全）」→「继续」即可。
+CloudHelpDialog	文字	连接或上传失败，提示网络错误
+
+[DialogTest.test_open_comment]
+CommentDialog	下拉	按热度（和 YouTube 默认一样） ¦ 按时间（最新的在前）
+CommentDialog	按钮	保存评论里的图片（不含动图） ¦ 保存头像（网页里显示，每个只有几 KB） ¦ 网页 ¦ Excel ¦ CSV ¦ 打开 ¦ 关闭 ¦ 打开文件夹 ¦ 重新抓取 ¦ 打开网页
+CommentDialog	按钮	保存评论里的图片（不含动图） ¦ 保存头像（网页里显示，每个只有几 KB） ¦ 网页 ¦ Excel ¦ CSV ¦ 打开 ¦ 关闭 ¦ 重新抓取 ¦ 重试
+CommentDialog	按钮	填写官方 API 密钥… ¦ 保存头像（网页里显示，每个只有几 KB） ¦ 网页 ¦ Excel ¦ CSV ¦ 打开 ¦ 关闭 ¦ 打开文件夹 ¦ 重新抓取 ¦ 打开网页
+CommentDialog	按钮	填写官方 API 密钥… ¦ 保存头像（网页里显示，每个只有几 KB） ¦ 网页 ¦ Excel ¦ CSV ¦ 打开 ¦ 关闭 ¦ 重新抓取 ¦ 重试
+CommentDialog	按钮	填写官方 API 密钥… ¦ 保存头像（网页里显示，每个只有几 KB） ¦ 网页 ¦ Excel ¦ CSV ¦ 打开 ¦ 取消 ¦ 开始抓取
+CommentDialog	文字	YouTube 显示 N,N 条评论（包括楼中楼）
+CommentDialog	文字	内置方式（不需要密钥）：时间是估算的，点赞数是约数
+CommentDialog	文字	头像
+CommentDialog	文字	已保存：主评论 N 条、楼中楼 N 条
+CommentDialog	文字	抓取 YouTube 评论
+CommentDialog	文字	方式
+CommentDialog	文字	标题
+CommentDialog	文字	没有网络
+CommentDialog	文字	预计大约 N 分钟（只是估计）。
+TextDialog	按钮	取消 ¦ 保存
+TextDialog	文字	YouTube Data API vN 密钥
+TextDialog	文字	可选。填了以后用官方接口抓 YouTube 评论：时间、点赞数准确，也更快；每天有免费额度（大约能抓几十万条）。 获取：…
+TextDialog	输入	AIza…
+
+[DialogTest.test_open_details]
+DetailsDialog	按钮	复制全部 ¦ 关闭
+DetailsDialog	按钮	复制全部 ¦ 打开所在文件夹 ¦ 关闭
+DetailsDialog	文字	<路径>
+DetailsDialog	文字	AAC
+DetailsDialog	文字	B站
+DetailsDialog	文字	H.N
+DetailsDialog	文字	N B
+DetailsDialog	文字	N-N-N N:N
+DetailsDialog	文字	N.N GB
+DetailsDialog	文字	N.N Mbps
+DetailsDialog	文字	N:N
+DetailsDialog	文字	N×N · N 帧
+DetailsDialog	文字	YouTube
+DetailsDialog	文字	[NP]
+DetailsDialog	文字	https:/​/​example.com/​page
+DetailsDialog	文字	https:/​/​example.com/​video
+DetailsDialog	文字	下载时间
+DetailsDialog	文字	下载的是
+DetailsDialog	文字	作者
+DetailsDialog	文字	分辨率
+DetailsDialog	文字	原链接
+DetailsDialog	文字	声音编码
+DetailsDialog	文字	大小
+DetailsDialog	文字	平台
+DetailsDialog	文字	总码率
+DetailsDialog	文字	文件不在了
+DetailsDialog	文字	文件位置
+DetailsDialog	文字	旧视频
+DetailsDialog	文字	时长
+DetailsDialog	文字	画面编码
+DetailsDialog	文字	简介
+DetailsDialog	文字	这条是旧版本下载的：那时没有记发布时间、简介这些，只有文件本身的信息。
+QMenu	菜单	复制
+
+[DialogTest.test_open_episodes]
+EpisodeDialog	按钮	全选 ¦ 全不选 ¦ 反选 ¦ 当前之后全部 [灰] ¦ 解析完自动下载（按输入框下方「清晰度」的设置） ¦ 取消 ¦ 加入解析（N）
+EpisodeDialog	按钮	全选 ¦ 全不选 ¦ 反选 ¦ 当前之后全部 ¦ 解析完自动下载（按输入框下方「清晰度」的设置） ¦ 取消 ¦ 加入解析（N）
+EpisodeDialog	文字	主页：合集名字 · 收藏 （共 N 个视频）
+EpisodeDialog	文字	合集：合集名字 （N 集，展开分P后共 N 个视频）
+EpisodeDialog	文字	已选 N 个，共 N:N
+
+[DialogTest.test_open_folder]
+FolderDialog	按钮	取消 ¦ 保存
+FolderDialog	按钮	取消 ¦ 创建
+FolderDialog	按钮	取消 ¦ 创建 [灰]
+FolderDialog	按钮	已移除 N ¦ 取消 ¦ 创建 [灰]
+FolderDialog	文字	分区名称
+FolderDialog	文字	图标
+FolderDialog	文字	新建网盘分区
+FolderDialog	文字	新建视频分区
+FolderDialog	文字	编辑分区
+FolderDialog	输入	例如：收藏、学习、音乐、动漫
+QMenu	菜单	点一下放回侧边栏 [灰] ¦ 自己的分区
+TextDialog	文字	只改软件里显示的名字。留空 = 恢复成视频原来的标题。
+TextDialog	文字	只改软件里显示的名字，不会改动电脑上的视频文件。留空 = 恢复成视频原标题。
+TextDialog	文字	重命名
+TextDialog	输入	旧视频
+TextDialog	输入	解析过的视频
+
+[DialogTest.test_open_gallery]
+ImagePreview	按钮	关闭（Esc） ¦ 上一张 [灰] ¦ 下一张 ¦ 取消勾选
+ImagePreview	文字	第 N / N 张 · N×N
+
+[DialogTest.test_open_login]
+Dialog	文字	YouTube 说还没有登录
+Dialog	文字	没有找到能用的浏览器
+Dialog	文字	没有检测到 YouTube 的登录
+Dialog	文字	浏览器里没有这个网站的登录信息：可能还没登录完，窗口就关了。 请再点一次「登录」，在打开的浏览器窗口里看到自己的头像或者…
+Dialog	文字	网站登录要用到电脑上的 Edge、Chrome 或 Brave 浏览器，这台电脑上都没有找到。 可以改用 cookies…
+Dialog	文字	读到了登录信息，但是带着它去问 YouTube，回答是没有登录。多半是最后一步没走完（验证码、邮箱或短信确认）。 请再点…
+LoginDialog	文字	已经在 Edge 窗口里打开 YouTube 的登录页。 在那个窗口里正常登录，看到自己的头像或者网站首页，就是登录好了…
+LoginDialog	文字	登录 YouTube
+
+[DialogTest.test_open_pan_login]
+QRLoginDialog	按钮	在浏览器里登录 ¦ 复制网址 ¦ 取消
+QRLoginDialog	文字	也可以用手机扫码，在手机上授权（手机也要能打开 PikPak）：
+QRLoginDialog	文字	授权是在 PikPak 自己的网页上点的，本软件看不到你的密码。网页上会写这不是 PikPak 发布的应用、没有核实过：…
+QRLoginDialog	文字	登录 PikPak
+QRLoginDialog	文字	登录N云盘
+QRLoginDialog	文字	登录百度网盘
+QRLoginDialog	文字	等你在浏览器里授权…
+TextDialog	文字	备用方式：在浏览器里登录 N云盘网页版，按 FN 打开开发者工具 → 应用（Application）→ 本地存储（Loc…
+TextDialog	文字	备用方式：在浏览器里登录夸克网盘网页版，按 FN 打开开发者工具 → 网络（Network）→ 刷新页面后点任意一个发往…
+TextDialog	文字	备用方式：在浏览器里登录百度网盘网页版，按 FN 打开开发者工具 → 应用（Application）→ Cookie →…
+TextDialog	文字	备用方式：粘贴网页版的登录凭证。
+TextDialog	文字	粘贴N云盘登录凭证
+TextDialog	文字	粘贴PikPak登录凭证
+TextDialog	文字	粘贴夸克网盘登录凭证
+TextDialog	文字	粘贴百度网盘登录凭证
+TextDialog	输入	BDUSS=…; STOKEN=…
+TextDialog	输入	__pus=…; __puus=…; …
+TextDialog	输入	粘贴 authorToken
+
+[DialogTest.test_open_search]
+SearchPanel	按钮	关闭（Esc）
+SearchPanel	文字	B站 · N 种画质 · 刚刚 · 点击重新解析
+SearchPanel	文字	N 个视频
+SearchPanel	文字	[NP] · 自己的分区 · 刚刚
+SearchPanel	文字	分区
+SearchPanel	文字	已下载的视频
+SearchPanel	文字	旧视频
+SearchPanel	文字	最近解析
+SearchPanel	文字	没有找到相关的记录
+SearchPanel	文字	网盘分享 · N 个文件 · 夸克网盘 · 刚刚 · 点击重新解析
+SearchPanel	文字	自己的分区
+SearchPanel	文字	视频号
+SearchPanel	文字	解析记录
+SearchPanel	文字	解析过的分享
+SearchPanel	文字	解析过的视频
+SearchPanel	输入	搜索解析记录、下载好的视频和分区…
+_Row	文字	B站 · N 种画质 · 刚刚 · 点击重新解析
+_Row	文字	N 个视频
+_Row	文字	[NP] · 自己的分区 · 刚刚
+_Row	文字	旧视频
+_Row	文字	视频号
+_Row	文字	解析过的视频
+
+[DialogTest.test_open_section]
+SectionDialog	文字	将下载 N:N ～ N:N，共 N:N
+
+[DialogTest.test_open_settings]
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 跟随系统 ¦ 浅色 ¦ 深色 ¦ 选择图片…
+
+[DialogTest.test_open_tg_login]
+TgLoginDialog	按钮	打开 my.telegram.org ¦ 保存 ¦ API 凭据… ¦ 取消
+TgLoginDialog	按钮	扫码登录 ¦ 手机号登录 ¦ 发送验证码 ¦ 改发短信 ¦ 登录 ¦ API 凭据… ¦ 取消
+TgLoginDialog	按钮	确定 ¦ API 凭据… ¦ 取消
+TgLoginDialog	文字	手机号（带国家代码；中国大陆的 N 位号码可以直接填）
+TgLoginDialog	文字	正在登录…
+TgLoginDialog	文字	软件里已经内置了 API 凭据，一般不用改。 打开 my.telegram.org，用 Telegram 手机号登录（验…
+TgLoginDialog	文字	这个账号开了两步验证，请输入你设置的密码（密码提示：提示）。
+TgLoginDialog	文字	验证码一般不是短信：Telegram 会把它发到你已经登录的 Telegram App 里（一条来自官方账号「Teleg…
+TgLoginDialog	文字	验证码已发到这个号码已经登录的 Telegram App 里（不是短信），请在 App 里查看（N 位）
+TgLoginDialog	输入	+N N N N
+TgLoginDialog	输入	api_hash（N 位）
+TgLoginDialog	输入	api_id（数字）
+TgLoginDialog	输入	两步验证密码
+TgLoginDialog	输入	验证码
+
+[DialogTest.test_open_tg_picker]
+TgPickerDialog	按钮	取消 ¦ 打开
+TgPickerDialog	按钮	取消 ¦ 打开 [灰]
+TgPickerDialog	文字	共 N 个
+TgPickerDialog	文字	我的 Telegram 对话
+TgPickerDialog	文字	读取失败：没有网络
+TgPickerDialog	文字	频道、群组、用过的机器人和收藏夹（Saved Messages）都在这里，勾选后点「打开」。 和朋友的私聊不在这里：想下…
+TgPickerDialog	输入	搜索名称或 @用户名
+
+[DialogTest.test_open_tour]
+Dialog	文字	N. 在 App 或网页里点「分享 → 复制链接」。App 里复制得到的整段分享文字直接粘贴也行，软件会自己找出里面的链…
+Dialog	文字	YouTube 提示人机验证（not a bot）/ 要登录 / 只有 Np
+Dialog	文字	· 卡片上写着「YouTube 拦了一下，自动再试」：不用管。YouTube 时不时把代理节点当成机器人，同一个节点、同…
+Dialog	文字	第一次用：复制 → 粘贴 → 选清晰度 → 下载
+TourPanel	按钮	关闭（Esc） ¦ 上一步 ¦ 开始使用
+TourPanel	按钮	关闭（Esc） ¦ 跳过 ¦ 上一步 ¦ 下一步
+TourPanel	按钮	关闭（Esc） ¦ 跳过 ¦ 下一步
+TourPanel	文字	YouTube、X、TikTok、Instagram、Telegram：先打开代理软件的「系统代理」，再粘贴链接。只在浏…
+TourPanel	文字	· 视频网站：抖音、快手、视频号、B站、YouTube、X（推特）、TikTok、小红书、Instagram、微博……上…
+TourPanel	文字	下载好的文件在哪
+TourPanel	文字	国外网站要开代理，有的内容要登录
+TourPanel	文字	在抖音、B站、网盘等 App 或网页里，打开想下载的那个视频，点「分享 → 复制链接」（整段分享文字也行），粘贴到首页的…
+TourPanel	文字	复制链接，粘贴，就能下载
+TourPanel	文字	新手引导 · N / N
+TourPanel	文字	能下载什么
+TourPanel	文字	默认在「下载\链接解析下载器」文件夹里。输入框下方左边的文件夹按钮 →「打开文件夹」或「更改保存位置」。网盘、种子、Te…
+
+[DialogTest.test_open_update]
+MainWindow	按钮	B站扫码登录
+MainWindow	按钮	打开下载文件夹
+MainWindow	按钮	新版本 N.N.N · 查看
+MainWindow	按钮	粘贴并解析
+MainWindow	文字	问候语
+UpdateDialog	按钮	在 GitHub 查看完整说明 ¦ 下载慢、打不开？用镜像下载 ¦ 跳过此版本 ¦ 以后再说 ¦ 去下载页
+UpdateDialog	按钮	在 GitHub 查看完整说明 ¦ 下载慢、打不开？用镜像下载 ¦ 跳过此版本 ¦ 以后再说 ¦ 重试 ¦ 去下载页
+UpdateDialog	按钮	在 GitHub 查看完整说明 ¦ 取消 ¦ 正在下载… [灰]
+UpdateDialog	文字	•
+UpdateDialog	文字	一条 &nbsp;代码&nbsp; 粗体
+UpdateDialog	文字	从GitHub下载没成功（测试：下不动）。可以点「重试」，或者用镜像下载。
+UpdateDialog	文字	又一条
+UpdateDialog	文字	当前 N.N.N · 发布于 N 年 N 月 N 日 · 安装包 N MB
+UpdateDialog	文字	新功能
+UpdateDialog	文字	正在下载 N% · N MB / N MB
+UpdateDialog	文字	链接解析下载器 N.N.N
+
+[MenuTest.test_account_menu]
+Dialog	按钮	取消 ¦ 退出登录
+Dialog	文字	本机保存的 B站登录信息会被删除。
+Dialog	文字	退出 B站登录？
+QMenu	菜单	B站 · 小明 [灰] ¦ 设置头像… ¦ 设置 ¦ 我的 B站 收藏夹… ¦ 重新扫码登录 B站 ¦ 退出 B站登录 ¦ 网盘账号… ¦ 检查解析内核更新 ¦ 查看日志 ¦ 打开下载文件夹 ¦ 新手帮助 ¦ 关于 ¦ 退出程序
+QMenu	菜单	未登录 B站 [灰] ¦ 设置头像… ¦ 设置 ¦ B站长效登录（电视端扫码，约 N 天） ¦ B站网页扫码登录（约 N 天） ¦ 网盘账号… ¦ 检查解析内核更新 ¦ 查看日志 ¦ 打开下载文件夹 ¦ 新手帮助 ¦ 关于 ¦ 退出程序
+QMenu	菜单	长效登录（电视端扫码，约 N 天，推荐） ¦ 网页扫码登录（约 N 天）
+SettingsPanel	下拉	稳定版 ¦ 预览版
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 复制群号 ¦ 再看一遍新手引导 ¦ 解析失败怎么办？ ¦ 登录过了，为什么还说要登录？怎么知道登录成功没有？ ¦ 提示「连不上 YouTube / X」「网络连接失败」 ¦ X（推特）提示没有找到视频 / 要登录 ¦ 哪些内容下不了？ ¦ 第一次用：复制 → 粘贴 → 选清晰度 → 下载 ¦ 能下载哪些网站、哪些文件 ¦ 选清晰度、只要音频、只下一段 ¦ 录直播 ¦ 图文帖：只下其中几张图片 ¦ X（推特）的动图（GIF） ¦ 微信视频号 ¦ 字幕、弹幕、封面 ¦ 把评论区存下来（B站、YouTube） ¦ 合集、分P、UP 主主页、收藏夹、播放列表、抖音合集 / 短剧 ¦ B站：登录和大会员画质 ¦ 网盘分享：百度网盘、夸克网盘、N云盘、Mega、PikPak ¦ PikPak：哪些要登录、怎么登录 ¦ 网盘分享的二维码（海报、截图） ¦ 磁力链接、种子 ¦ Telegram 频道、群组、机器人 ¦ 网盘或 Telegram 提示这批文件已经加入下载列表 ¦ 网站登录和 Cookie（YouTube、X、TikTok 等） ¦ 文件存在哪 ¦ 移除任务后，文件还在吗 ¦ 后台下载、锁屏、关掉窗口 ¦ 国内要开代理（VPN）的网站 ¦ 解析内核更新（网站改版后解析不了时） ¦ 历史记录、分区、搜索 ¦ 谷歌云盘备份 ¦ YouTube 提示人机验证（not a bot）/ 要登录 / 只有 Np ¦ YouTube 以前能下，突然所有视频都解析失败 ¦ 抖音提示「要求人机验证」/ 一直写着「排队中」 ¦ B站 只有 NP / NK 选不了 / 会员专享下不了 ¦ B站 视频带不带弹幕，在哪里改？ ¦ 下载等很久才开始 / 进度走一段停一段 ¦ 视频下载很慢 ¦ 下载停在 N%～N% 不动 / 重试也下不完 ¦ 下载时显示的大小和最后的文件不一样 ¦ 下载的时候电脑变卡 ¦ 网盘下载很慢 / 被限速 ¦ 百度、夸克提示「网盘剩余空间不足」 ¦ 百度网盘的大文件为什么要先转存、下得这么慢 ¦ PikPak 提示「不给没登录的人下」「只给前 N%」「网盘剩余空间不足」 ¦ 网盘要我输入验证码 ¦ 种子一直 N% / 很慢 ¦ 下载好了找不到文件 ¦ 下载的字幕在播放器里不显示 ¦ 下载的片段在播放器里放不了 / 显示的总长不对 ¦ 更新软件：在哪里更新？下载很慢、打不开怎么办？ ¦ Windows 提示「已保护你的电脑」/ 杀毒软件拦截 / 打开就闪退 ¦ 我的账号、Cookie 安全吗？ ¦ 软件收费吗？ ¦ 这个软件和 yt-dlp、IDM、FDM、直接让 AI 帮我下载有什么不同？ ¦ 出了问题怎么反馈？
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 查看或收起 ¦ 复制群号 ¦ 打开 ¦ 检查更新 ¦ 打开 ¦ 导入旧版数据… ¦ GitHub 项目主页 ¦ 打开程序文件夹
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 检查并更新 ¦ 下载 Deno
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 重新检查 ¦ 登录 ¦ 重新扫码 ¦ 退出登录 ¦ 重新扫码 ¦ 退出登录 ¦ 扫码登录 ¦ 重新扫码 ¦ 退出登录 ¦ 登录 ¦ 我的对话… ¦ 退出登录 ¦ 打开文件夹 ¦ 浏览…
+SettingsPanel	文字	B站、X、YouTube、抖音、快手、视频号、百度网盘、夸克网盘、N云盘、Mega、PikPak 的 logo 是各自的…
+SettingsPanel	文字	FFmpeg
+SettingsPanel	文字	Hanken Grotesk、Source Serif N
+SettingsPanel	文字	PanDL 网盘下载器
+SettingsPanel	文字	QQ 交流群 N
+SettingsPanel	文字	Qt / PySideN
+SettingsPanel	文字	YouTube 组件（Deno）
+SettingsPanel	文字	YouTube 组件：使用电脑上已有的 node
+SettingsPanel	文字	yt-dlp
+SettingsPanel	文字	zxing-cpp
+SettingsPanel	文字	交流与反馈
+SettingsPanel	文字	其它问题
+SettingsPanel	文字	各平台 logo
+SettingsPanel	文字	启动时检查新版本
+SettingsPanel	文字	启动时检查软件新版本
+SettingsPanel	文字	和其他用户、作者一起交流；遇到问题也可以在群里问
+SettingsPanel	文字	已登录：小明 · 年度大会员
+SettingsPanel	文字	当前版本 N.N.N
+SettingsPanel	文字	数据
+SettingsPanel	文字	数据文件夹
+SettingsPanel	文字	新手帮助
+SettingsPanel	文字	新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；免安装版下载新的压缩包，解压成一个新的文件夹来用。设…
+SettingsPanel	文字	更新通道
+SettingsPanel	文字	最常遇到的问题
+SettingsPanel	文字	有新版本时在侧边栏左下角提示，可以选择跳过某个版本
+SettingsPanel	文字	每个功能怎么用、常见问题
+SettingsPanel	文字	版本 N.N.N · 解析内核 yt-dlp N.N.N
+SettingsPanel	文字	用法
+SettingsPanel	文字	电脑上已经装了 JS 运行时，不需要另外下载
+SettingsPanel	文字	界面框架（LGPL）
+SettingsPanel	文字	界面英文字体，截取拉丁字母后改名 VDSans / VDSerif（SIL Open Font License N.N）
+SettingsPanel	文字	粘贴分享链接就能下载：视频支持 抖音、快手、视频号、B站、YouTube、X、TikTok 等上千个网站；网盘支持 百度…
+SettingsPanel	文字	组件版本、版权声明和许可条款，可离线阅读。
+SettingsPanel	文字	网盘解析与下载核心（同一作者的项目，Go 编写，已合并进本软件）
+SettingsPanel	文字	网站改版导致解析失败时，更新内核通常就能恢复。更新后重启软件生效。
+SettingsPanel	文字	致谢
+SettingsPanel	文字	视频解析核心（Unlicense）
+SettingsPanel	文字	解析内核（yt-dlp）
+SettingsPanel	文字	解析失败、看起来像是内核过期时也会马上检查一次
+SettingsPanel	文字	设置、历史记录、登录信息、头像和日志都在这里，卸载或升级软件不会丢： <路径>
+SettingsPanel	文字	识别二维码（Apache N.N）
+SettingsPanel	文字	软件更新
+SettingsPanel	文字	还有问题？加 QQ 交流群 N，和其他用户、作者一起交流。
+SettingsPanel	文字	链接解析下载器
+SettingsPanel	文字	随包许可原文
+SettingsPanel	文字	音视频合并与转换（GPL）
+SettingsPanel	文字	预览版每天更新，网站改版后修得最快，偶尔会有新问题；一般用稳定版就够了
+SettingsPanel	输入	搜索帮助：登录、代理、字幕、限速、找不到文件、验证码…
+
+[MenuTest.test_composer_menus]
+Dialog	按钮	取消 ¦ 清空记录
+Dialog	文字	只清空记录，当前保存位置、文件夹和文件都不变。
+Dialog	文字	清空最近位置记录？
+QMenu	菜单	<路径> [灰] ¦ 打开文件夹 ¦ 更改保存位置… ¦ 最近位置 [灰] ¦ N <路径> ¦ 移除单条记录 ¦ 清空最近位置记录
+QMenu	菜单	N <路径>
+QMenu	菜单	粘贴剪贴板里的链接并解析 ¦ 从文本文件导入链接… ¦ 打开种子文件（.torrent）… ¦ 识别图片里的二维码… ¦ 从网页里找视频… ¦ 我的 Telegram 对话… ¦ 下载选项… ¦ 网盘账号…
+QMenu	菜单	逐个选择 每个视频默认最高画质，可在卡片里单独改 ¦ 全部最高画质 ¦ 全部 Np 没有时取更低一档 ¦ 全部 Np ¦ 全部 Np ¦ 全部 Np ¦ 全部仅音频 只列出音频：无损、杜比全景声、Opus、AAC…，默认选音质最好的 ¦ 全部转为 MPN 只列出音频，默认选转为 MPN
+SettingsPanel	下拉	不分文件夹（全部放在下载目录） ¦ 按平台（如 Download\B站\） ¦ 按平台 + 作者（如 Download\B站\UP主名\）
+SettingsPanel	下拉	兼容优先（H.N，任何播放器都能放） ¦ 体积优先（AVN/VPN/H.N，同画质文件更小） ¦ 画质优先（同一清晰度选码率最高的，文件最大） ¦ 指定 H.N ¦ 指定 H.N ¦ 指定 AVN ¦ 指定 VPN
+SettingsPanel	下拉	标题 [清晰度] ¦ 标题 ¦ 标题 [视频ID] ¦ 作者 - 标题
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 打开 ¦ 更改…
+SettingsPanel	文字	<路径>
+SettingsPanel	文字	下载视频时另存一张与视频同名的 JPG（也可以在输入框下方的「封面」开关切换）
+SettingsPanel	文字	保存
+SettingsPanel	文字	保存位置
+SettingsPanel	文字	分片下载线程
+SettingsPanel	文字	分片格式（HLS / DASH：很多小网站、网页里嗅探到的视频）每个任务同时下几片
+SettingsPanel	文字	同一清晰度有多种编码时优先选哪种（YouTube、B站常见）。编码、码率、大小都写在清晰度选项里。 · 画质优先：只比码…
+SettingsPanel	文字	同时下载的任务数
+SettingsPanel	文字	同时下载的文件数
+SettingsPanel	文字	同时保存封面
+SettingsPanel	文字	图文帖里会动的图（实况），下载时每张另存一段同名的短视频。抖音只在网页版给这一部分，所以解析抖音图文时会在后台用 Edg…
+SettingsPanel	文字	多个视频同时下载；网速一般时 N～N 个最合适
+SettingsPanel	文字	多条连接一起下，能跑满带宽（百度网盘非会员会自动只用 N 条，避免被限速）
+SettingsPanel	文字	失败后自动重试
+SettingsPanel	文字	打开后，清晰度列表里会多出 HDR、杜比视界版本（任何电脑都能下载；在支持 HDR 的屏幕上看颜色更鲜艳，普通屏幕上可能…
+SettingsPanel	文字	把封面写进视频文件
+SettingsPanel	文字	抖音实况图
+SettingsPanel	文字	文件名格式
+SettingsPanel	文字	显示 HDR / 杜比视界版本
+SettingsPanel	文字	格式与封面
+SettingsPanel	文字	每个文件的连接数
+SettingsPanel	文字	直链格式（B站、抖音、YouTube、快手等大部分视频）一个文件同时用几条连接下载：空闲的连接会分走别的连接剩下的部分、…
+SettingsPanel	文字	编码偏好
+SettingsPanel	文字	网盘、种子、Telegram 下载加起来的速度上限（视频不算在内）；N = 不限速
+SettingsPanel	文字	网盘下载
+SettingsPanel	文字	网盘分享里的文件同时下载几个
+SettingsPanel	文字	网络断了、下载地址过期等情况自动重试的次数
+SettingsPanel	文字	自动分文件夹
+SettingsPanel	文字	资源管理器缩略图、播放器里直接显示封面
+SettingsPanel	文字	速度
+SettingsPanel	文字	限速
+
+[MenuTest.test_pan_menus]
+QMenu	菜单	打开所在文件夹 ¦ 复制分享链接 ¦ 重新解析这个分享 ¦ 上传到谷歌云盘 ¦ 重试上传到云盘 ¦ 从列表移除（不删文件） ¦ 删除任务…
+QMenu	菜单	打开所在文件夹 ¦ 复制分享链接 ¦ 重新解析这个分享 ¦ 从列表移除（不删文件） ¦ 删除任务…
+QMenu	菜单	打开所在文件夹 ¦ 暂停 ¦ 复制分享链接 ¦ 重新解析这个分享 ¦ 删除任务…
+QMenu	菜单	打开所在文件夹 ¦ 继续 ¦ 复制分享链接 ¦ 重新解析这个分享 ¦ 删除任务…
+QMenu	菜单	打开所在文件夹 ¦ 重试失败的 N 个文件 ¦ 复制分享链接 ¦ 重新解析这个分享 ¦ 删除任务…
+
+[MenuTest.test_result_menus]
+QMenu	菜单	选择视频… ¦ 重新解析 ¦ 复制链接 ¦ 在浏览器中打开 ¦ 移除
+QMenu	菜单	重新解析 ¦ 复制链接 ¦ 在浏览器中打开 ¦ 从网页里找视频 ¦ 复制错误信息 ¦ 移除
+
+[MenuTest.test_sidebar_menus]
+Dialog	按钮	取消 ¦ 删除分区
+Dialog	文字	删除分区「自己的分区」？
+Dialog	文字	里面的记录和文件不会被删除，会回到所属平台的分区。
+QMenu	菜单	B站 ¦ X ¦ YouTube（当前） [灰] ¦ 抖音 ¦ 快手 ¦ 视频号 ¦ 自己的分区 ¦ 新建分区… ¦ 移出分区
+QMenu	菜单	B站（当前） [灰] ¦ X ¦ YouTube ¦ 抖音 ¦ 快手 ¦ 视频号 ¦ 自己的分区 ¦ 新建分区… ¦ 移出分区
+QMenu	菜单	打开 [灰] ¦ 打开所在文件夹 [灰] ¦ 详细信息… ¦ 重命名… ¦ 移至分区 ¦ 重新解析 ¦ 复制原链接 ¦ 从历史中删除
+QMenu	菜单	打开 ¦ 打开所在文件夹 ¦ 详细信息… ¦ 重命名… ¦ 移至分区 ¦ 重新解析 ¦ 复制原链接 ¦ 从历史中删除
+QMenu	菜单	新建网盘分区…
+QMenu	菜单	新建视频分区… ¦ 移除过的分区（点一下放回侧边栏） [灰] ¦ B站
+QMenu	菜单	查看全部（N） ¦ 编辑分区… ¦ 删除分区
+QMenu	菜单	查看全部（N） ¦ 重命名分区… ¦ 从侧边栏移除 ¦ B站 的视频下载后会自动放进来 [灰]
+QMenu	菜单	百度网盘 ¦ 夸克网盘（当前） [灰] ¦ N云盘 ¦ Mega ¦ Telegram ¦ BT 种子 ¦ PikPak ¦ 新建分区… ¦ 移出分区
+QMenu	菜单	重新解析 ¦ 复制链接 ¦ 重命名… ¦ 删除这条记录
+QMenu	菜单	重新解析 ¦ 复制链接 ¦ 重命名… ¦ 移至分区 ¦ 删除这条记录
+TextDialog	文字	只改软件里显示的名字。留空 = 恢复成网盘分享原来的标题。
+TextDialog	输入	文件不在了
+TextDialog	输入	解析过的分享
+
+[MenuTest.test_task_menus]
+QMenu	菜单	打开所在文件夹 ¦ 复制原链接
+QMenu	菜单	打开所在文件夹 ¦ 重试 / 继续 ¦ 复制原链接
+QMenu	菜单	打开所在文件夹 ¦ 重试 / 继续 ¦ 复制原链接 ¦ 从列表移除
+QMenu	菜单	打开所在文件夹 ¦ 重试 / 继续 ¦ 复制原链接 ¦ 复制错误信息 ¦ 从列表移除
+QMenu	菜单	打开文件 ¦ 打开所在文件夹 ¦ 复制原链接 ¦ 上传到谷歌云盘 ¦ 重试上传到云盘 ¦ 从列表移除
+QMenu	菜单	打开文件 ¦ 打开所在文件夹 ¦ 复制原链接 ¦ 从列表移除
+
+[MenuTest.test_telegram_menus]
+QMenu	菜单	只勾选这一个 ¦ 复制消息链接 ¦ 在 Telegram 里打开 ¦ 复制说明文字
+
+[PageTest.test_click_around]
+Composer	按钮	粘贴、从文件导入链接、识别二维码… ¦ 解析（Enter） [灰] ¦ 封面 ¦ 弹幕 ¦ 字幕 ¦ HDR
+Dialog	按钮	取消 ¦ 清空
+Dialog	文字	只删除记录，不会删除已下载的文件。侧边栏「最近下载」和视频分区里的记录也会清空。
+Dialog	文字	清空全部视频下载记录？
+Dialog	文字	清空全部解析记录？
+Dialog	文字	网盘分区里保存的分享链接也会清空
+HistoryRow	按钮	打开 [灰] ¦ 打开所在文件夹 [灰] ¦ 重新解析 ¦ 删除这条记录（不删文件） ¦ 详细信息、重命名、移至分区…
+HistoryRow	按钮	打开 ¦ 打开所在文件夹 ¦ 重新解析 ¦ 删除这条记录（不删文件） ¦ 详细信息、重命名、移至分区…
+HistoryRow	文字	NP · N B · 刚刚
+HistoryRow	文字	[NP] · N B · 刚刚
+HistoryRow	文字	[NP] · N.N GB · 刚刚 · 文件已不在原位置
+HistoryRow	文字	任务 vN
+HistoryRow	文字	文件不在了
+HistoryRow	文字	旧视频
+PanBatchView	按钮	查看每个文件 ¦ 打开 ¦ 从列表移除（不删文件） ¦ 打开所在文件夹
+ParseRow	按钮	重新解析 ¦ 复制链接 ¦ 删除这条记录 ¦ 重命名、移至分区…
+ParseRow	文字	网盘分享 · N 个文件 · 刚刚
+ParseRow	文字	视频 · N 种画质 · 刚刚
+ParseRow	文字	解析过的分享
+ParseRow	文字	解析过的视频
+QMenu	菜单	B站 ¦ X ¦ YouTube ¦ 抖音 ¦ 快手 ¦ 视频号 ¦ 自己的分区（当前） [灰] ¦ 新建分区… ¦ 移出分区
+QMenu	菜单	打开 ¦ 打开所在文件夹 ¦ 详细信息… ¦ 重命名… ¦ 移至分区 ¦ 重新解析 ¦ 复制原链接 ¦ 抓取评论… ¦ 从历史中删除
+SideHeader	按钮	新建网盘分区
+SideHeader	按钮	新建视频分区
+VideoCard	按钮	打开所在文件夹、详细信息、重命名…
+
+[PageTest.test_history_views]
+MainWindow	按钮	BT 种子 N
+MainWindow	按钮	Mega N
+MainWindow	按钮	N云盘 N
+MainWindow	按钮	PikPak N
+MainWindow	按钮	Telegram N
+MainWindow	按钮	多选解析
+MainWindow	按钮	夸克网盘 N
+MainWindow	按钮	查看全部下载好的视频
+MainWindow	按钮	清空历史
+MainWindow	按钮	百度网盘 N
+MainWindow	文字	「自己的分区」分区 N 个下载好的视频
+MainWindow	文字	共 N 条网盘分享解析记录，点一下重新解析
+MainWindow	文字	共 N 条视频解析记录，点一下重新解析
+MainWindow	文字	共 N 条解析记录，点一下重新解析
+MainWindow	文字	网盘分享 · N 个文件 · 刚刚
+MainWindow	文字	视频 N
+MainWindow	文字	视频 · N 种画质 · 刚刚
+MainWindow	文字	解析过的分享
+MainWindow	文字	解析过的视频
+
+[PageTest.test_import_legacy]
+Dialog	按钮	取消 ¦ 导入
+Dialog	按钮	稍后 ¦ 退出软件
+Dialog	文字	会换成这个文件夹里的设置、历史记录、网站登录信息和头像。 旧文件夹里的文件不会动。导入后需要重新打开软件。
+Dialog	文字	导入了 N 项，重新打开软件后生效。
+Dialog	文字	已准备好，现在退出软件吗？
+Dialog	文字	没有找到旧版的数据
+Dialog	文字	用旧版的数据替换现在的？
+Dialog	文字	这个文件夹里没有 config.json / history.db。 请选择旧版软件 exe 所在的那个文件夹。
+
+[PageTest.test_pages]
+MainWindow	按钮	复制全部
+MainWindow	按钮	清空
+MainWindow	文字	在「解析新链接」里粘贴视频、网盘或 Telegram 链接
+MainWindow	文字	日志
+MainWindow	文字	解析、下载的详细过程和报错。反馈问题时可以把这里的内容发过去（QQ 交流群 N，或 GitHub）。登录信息已经打码。
+MainWindow	文字	还没有下载任务
+
+[PageTest.test_settings_accounts]
+Dialog	按钮	取消 ¦ 断开
+Dialog	文字	删除本机保存的 YouTube 登录信息？软件用的浏览器配置里也会退出这个网站。
+Dialog	文字	密钥文件没有导入
+Dialog	文字	已经上传的文件不受影响；没传完的会暂停，重新连接后继续。
+Dialog	文字	断开谷歌账号？
+Dialog	文字	本机保存的登录信息会被删除，Telegram 的「设备」列表里也不会再有这台电脑。正在下载的 Telegram 文件会暂…
+Dialog	文字	这不是有效的密钥文件（应该是 client_secret_….json）
+Dialog	文字	退出 Telegram 登录？（小明）
+Dialog	文字	退出 YouTube
+LoginDialog	文字	已经在 Edge 窗口里打开 Instagram 的登录页。 在那个窗口里正常登录，看到自己的头像或者网站首页，就是登录…
+LoginDialog	文字	已经在 Edge 窗口里打开 TikTok 的登录页。 在那个窗口里正常登录，看到自己的头像或者网站首页，就是登录好了。…
+LoginDialog	文字	已经在 Edge 窗口里打开 Vimeo 的登录页。 在那个窗口里正常登录，看到自己的头像或者网站首页，就是登录好了。然…
+LoginDialog	文字	已经在 Edge 窗口里打开 X 的登录页。 在那个窗口里正常登录，看到自己的头像或者网站首页，就是登录好了。然后关掉那…
+LoginDialog	文字	微信不在网页上放视频号的视频，要借腾讯元宝的网页来解析，所以要登录一次元宝。 已经在 Edge 窗口里打开元宝的网页：弹…
+LoginDialog	文字	登录 Instagram
+LoginDialog	文字	登录 TikTok
+LoginDialog	文字	登录 Vimeo
+LoginDialog	文字	登录 X
+LoginDialog	文字	登录 腾讯元宝
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 重新导入… ¦ 断开 ¦ 在浏览器中打开 ¦ 查看教程
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 重新登录 ¦ 退出登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 重新检查 ¦ 登录 ¦ 重新扫码 ¦ 退出登录 ¦ 扫码登录 ¦ 扫码登录 ¦ 重新扫码 ¦ 退出登录 ¦ 登录 ¦ 我的对话… ¦ 退出登录 ¦ 打开文件夹 ¦ 浏览…
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 重新登录 ¦ 退出登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 重新检查 ¦ 登录 ¦ 长效登录 ¦ 网页登录 ¦ 扫码登录 ¦ 扫码登录 ¦ 重新扫码 ¦ 退出登录 ¦ 登录 ¦ 我的对话… ¦ 退出登录 ¦ 打开文件夹 ¦ 浏览…
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 重新登录 ¦ 退出登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 登录 ¦ 重新检查 ¦ 登录 ¦ 长效登录 ¦ 网页登录 ¦ 重新扫码 ¦ 退出登录 ¦ 扫码登录 ¦ 重新扫码 ¦ 退出登录 ¦ 登录 ¦ 我的对话… ¦ 退出登录 ¦ 打开文件夹 ¦ 浏览…
+SettingsPanel	文字	上传
+SettingsPanel	文字	上传后保留本地文件
+SettingsPanel	文字	云盘里的位置
+SettingsPanel	文字	使用教程与常见问题
+SettingsPanel	文字	关闭后，上传成功的文件会移到回收站（可以从回收站恢复）
+SettingsPanel	文字	密钥文件：已导入
+SettingsPanel	文字	已登录：小明 · SVIP · 有效期至 N-N-N · 没连上百度网盘，不知道登录还有没有效
+SettingsPanel	文字	已登录：小明 · SVIP · 没连上百度网盘，不知道登录还有没有效
+SettingsPanel	文字	已登录：小明 · 大会员
+SettingsPanel	文字	已连接：b@example.com
+SettingsPanel	文字	帮助
+SettingsPanel	文字	怎么上传
+SettingsPanel	文字	想换一个 Google Cloud 项目的密钥，可以重新导入（需要重新连接账号）
+SettingsPanel	文字	打开输入框下方的「云盘」开关，之后的下载完成后会自动上传； 已经下好的视频、网盘文件，右键选「上传到谷歌云盘」。进度显示…
+SettingsPanel	文字	有登录信息，刚才没连上 YouTube，没法确认 · 来自导入的 cookies
+SettingsPanel	文字	有登录信息，这个网站没法确认有没有效。解析一个要登录才能看的视频就知道了 · 来自导入的 cookies
+SettingsPanel	文字	登录后解锁 NP 高码率 / NK 等大会员画质。长效登录约 N 天，网页登录约 N 天 登录已失效，请重新扫码。登录信…
+SettingsPanel	文字	登录已失效，请重新登录 · 来自导入的 cookies
+SettingsPanel	文字	登录已经失效（小明）：点右边的「重新扫码」再登一次
+SettingsPanel	文字	登录有效（小明） · 来自导入的 cookies
+SettingsPanel	文字	第一次用要先在 Google Cloud 创建一个自己的密钥（免费，约 N 分钟，只需做一次）
+SettingsPanel	文字	账号
+SettingsPanel	文字	软件只能看到、管理它自己上传的文件，碰不到你云盘里的其它内容
+SettingsPanel	文字	链接解析下载器 / 视频分区 / 平台 / 年-月 链接解析下载器 / 网盘分区 / 网盘名 / 年-月 认不出来源平台…
+
+[PageTest.test_settings_core]
+SettingsPanel	文字	内核已是最新版本。
+SettingsPanel	文字	已更新到 yt-dlp N.N.N，重启软件后生效。
+SettingsPanel	文字	已经是最新版本（N）。
+SettingsPanel	文字	更新失败：没有网络
+SettingsPanel	文字	更新失败：没有网络（请检查网络或代理设置）
+
+[PageTest.test_settings_pages]
+Dialog	文字	本机保存的登录信息会被删除。
+Dialog	文字	退出N云盘登录？
+Dialog	文字	退出百度网盘登录？
+SettingsPanel	下拉	N 帧 ¦ N 帧（高刷屏更顺，文件更大）
+SettingsPanel	下拉	N%（更小） ¦ N% ¦ N%（默认） ¦ N% ¦ N% ¦ N% ¦ N% ¦ N% ¦ N%（最大）
+SettingsPanel	下拉	中文 + 原语言（推荐） ¦ 只要中文（没有中文时用原语言） ¦ 全部人工字幕
+SettingsPanel	下拉	最上面一小条（N%） ¦ N/N 屏 ¦ 半屏 ¦ N/N 屏（默认） ¦ 全屏
+SettingsPanel	下拉	默认（VDSans，开源） ¦ VDSans ¦ VDSerif
+SettingsPanel	下拉	默认（VDSerif，开源） ¦ VDSans ¦ VDSerif
+SettingsPanel	下拉	默认（微软雅黑）
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 复制群号 ¦ 再看一遍新手引导
+SettingsPanel	按钮	关闭（Esc） ¦ 常规 ¦ 字体 ¦ 下载 ¦ 字幕与弹幕 ¦ 通知 ¦ 网络与登录 ¦ 解析内核 ¦ 谷歌云盘 ¦ 新手帮助 ¦ 关于 ¦ 导入密钥文件… ¦ 连接 [灰] ¦ 在浏览器中打开 [灰] ¦ 查看教程
+SettingsPanel	文字	B站 CC 字幕、YouTube 字幕等，保存为与视频同名的 SRT
+SettingsPanel	文字	B站弹幕
+SettingsPanel	文字	NK N 帧要用软件逐帧编码，非常慢；生成的文件（H.N Level N）很多手机、电视也硬件解码不了。关闭后 NK 视…
+SettingsPanel	文字	NK 视频的弹幕版最高 N 帧
+SettingsPanel	文字	「中文 + 原语言」：外语视频同时得到中文和原文两份字幕
+SettingsPanel	文字	一批任务全部完成时响一声
+SettingsPanel	文字	一批任务全部完成时打开
+SettingsPanel	文字	下载字幕
+SettingsPanel	文字	下载完成后
+SettingsPanel	文字	下载弹幕
+SettingsPanel	文字	中文字体
+SettingsPanel	文字	今天想下载点什么？ What shall we download?
+SettingsPanel	文字	侧边栏字号
+SettingsPanel	文字	先按下面的「使用教程」在 Google Cloud 创建「桌面应用」密钥，下载 JSON 文件后在这里导入
+SettingsPanel	文字	关着时下到的是没有弹幕的原视频；打开后下成什么样，由下面几项决定。和输入框下面的「弹幕」是同一个开关
+SettingsPanel	文字	关着时只留弹幕版，省空间；打开后同时保留原视频和外挂弹幕文件
+SettingsPanel	文字	在整体字号的基础上，再单独调侧边栏（分区、最近下载、左下角头像）
+SettingsPanel	文字	字体
+SettingsPanel	文字	字号
+SettingsPanel	文字	字幕
+SettingsPanel	文字	字幕放进视频文件里，不再另存 .srt：PotPlayer、VLC 等打开就有字幕，在播放器的字幕菜单里可以关掉、换语言…
+SettingsPanel	文字	字幕语言
+SettingsPanel	文字	密钥文件：未导入
+SettingsPanel	文字	导入密钥文件后才能连接
+SettingsPanel	文字	弹幕挡画面就调小：滚动和顶部的弹幕只出现在画面上方这么大的范围里，底部弹幕还在最下面、行数一样变少；放不下的不显示。只影…
+SettingsPanel	文字	弹幕显示范围
+SettingsPanel	文字	弹幕版帧率
+SettingsPanel	文字	把字幕嵌入视频
+SettingsPanel	文字	把弹幕按高帧率画进视频，任何播放器都和网页一样顺滑。关掉后另存一份 .danmaku.ass 弹幕文件，PotPlaye…
+SettingsPanel	文字	提示音
+SettingsPanel	文字	改了字号或字体后，重启软件才会完全生效（窗口底部会出现「立即重启」）。字体文件不会随软件分发：选的是你自己电脑上装好的字…
+SettingsPanel	文字	整个软件的文字大小（侧边栏、解析结果、设置、菜单……），按钮和列表会跟着变大
+SettingsPanel	文字	整体字号
+SettingsPanel	文字	标题字体
+SettingsPanel	文字	格式不对：需要 Ctrl / Alt / Win + 字母、数字或 FN~FN，例如 Ctrl+Alt+D
+SettingsPanel	文字	没有找到相关的帮助。换个词试试，或者加 QQ 群 N 问问。
+SettingsPanel	文字	生成「弹幕版」视频
+SettingsPanel	文字	生成弹幕版后保留原视频
+SettingsPanel	文字	界面里的中文用这个字体
+SettingsPanel	文字	界面里的英文和数字用这个字体；中文不受影响。可以选电脑上已经安装的任何字体
+SettingsPanel	文字	窗口不在前台时，在屏幕右下角弹出通知
+SettingsPanel	文字	系统通知
+SettingsPanel	文字	自动打开下载文件夹
+SettingsPanel	文字	英文字体
+SettingsPanel	文字	解析结果 · NpN HDR · VPN · N.N Mbps · N.N MB The quick brown fox…
+SettingsPanel	文字	谷歌账号：未连接
+SettingsPanel	文字	预览
+SettingsPanel	文字	首页问候语、页面标题等用的衬线字体（英文部分）
+
+[QuitTest.test_quit_and_reopen]
+Dialog	按钮	取消 ¦ 退出
+Dialog	文字	已下载的部分会保留：视频下次下载同一清晰度时自动续传，网盘文件下次打开软件自动继续。 正在录的直播会停在这里，录到的留着…
+Dialog	文字	还有 N 个任务没下完，确定退出吗？
+MainWindow	按钮	改过的名字 未登录 B站 · 设置与更多
+
+[WindowTest.test_bili_check]
+MainWindow	按钮	B站 · 小明
+MainWindow	按钮	B站 · 已登录
+MainWindow	按钮	B站 · 已登录 连不上 B站，稍后自动重试
+MainWindow	按钮	B站登录已失效 点这里重新扫码登录
+MainWindow	按钮	小明 B站 · 大会员
+
+[WindowTest.test_home]
+MainWindow	按钮	忽略
+MainWindow	按钮	解析
+MainWindow	文字	剪贴板里有新链接：https://example.com/video
+
+[WindowTest.test_look]
+MainWindow	按钮	展开侧边栏
+MainWindow	按钮	还原
+MainWindow	文字	N / N 个视频 · N 个网盘分享 · N 个 Telegram 对话
+MainWindow	文字	下载中 N · 处理中 N · 等待 N · 完成 N · 暂停 N · 失败 N · N.N MB/s 保存到 <路径…
+MainWindow	文字	下载中 N 个 · 处理中 N 个 · N.N MB/s
+MainWindow	文字	网盘分享 · N 个文件夹 · N 个文件 · N MB · 刚刚
+MainWindow	文字	网盘分享 · 视频 N · 音频 N · 文件 N · 刚刚
+MainWindow	文字	视频 · N 张图片 · 刚刚
+MainWindow	文字	视频 · N:N:N · 最高 Np · 刚刚
+
+[WindowTest.test_notices]
+MainWindow	按钮	小明 B站 · 非大会员
+MainWindow	按钮	立即重启
+MainWindow	文字	解析内核已更新到 N.N.N，重启后生效
+
+[WindowTest.test_sidebar]
+MainWindow	按钮	查看全部（N）
+MainWindow	按钮	解析过的分享
+MainWindow	按钮	解析过的网盘分享会放进来
+MainWindow	按钮	还没有视频，右键视频可以移进来

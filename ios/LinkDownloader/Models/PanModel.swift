@@ -212,6 +212,13 @@ struct PanCaptcha: Identifiable {
     let image: UIImage?
 }
 
+struct DuplicateBatchPrompt: Identifiable {
+    let id = UUID().uuidString
+    let title: String
+    let message: String
+    let onConfirm: () -> Void
+}
+
 @MainActor
 final class PanModel: ObservableObject {
     @Published var shares: [PanShare] = []
@@ -221,6 +228,7 @@ final class PanModel: ObservableObject {
     @Published var captcha: PanCaptcha?
     @Published var captchaBusy: Bool = false
     @Published var settingsVersion: Int = 0
+    @Published var duplicatePrompt: DuplicateBatchPrompt?
 
     weak var vm: AppViewModel?
     private let batchesKey = "pan_batches_v1"
@@ -716,7 +724,7 @@ final class PanModel: ObservableObject {
         return StorageManager.panDownloadRootURL.appendingPathComponent(PAN_PROVIDERS[provider] ?? provider, isDirectory: true)
     }
 
-    func download(_ s: PanShare) {
+    func download(_ s: PanShare, repeatBatch: String = "") {
         if s.adding || s.state != "list" { return }
         if visible(s).contains(where: { $0.loading && $0.state == .indeterminate }) {
             vm?.toast("文件夹还在读取，读完再点下载")
@@ -751,11 +759,15 @@ final class PanModel: ObservableObject {
         }
 
         let entries = chosen.map { $0.entry }
-        s.reqId = PanEngine.shared.call("addShareTasks", params: [
+        var reqParams: [String: Any] = [
             "sessionId": s.session,
             "entries": entries,
             "saveDir": dirURL.path,
-        ]) { [weak self, weak s] res, err in
+        ]
+        if !repeatBatch.isEmpty {
+            reqParams["repeatBatch"] = repeatBatch
+        }
+        s.reqId = PanEngine.shared.call("addShareTasks", params: reqParams) { [weak self, weak s] res, err in
             guard let self, let s else { return }
             s.reqId = 0
             s.adding = false
@@ -770,6 +782,17 @@ final class PanModel: ObservableObject {
                 return
             }
             guard let o = res as? [String: Any] else { return }
+            if let dup = o["duplicate"] as? String, !dup.isEmpty {
+                self.duplicatePrompt = DuplicateBatchPrompt(
+                    title: "这批文件已在下载列表中",
+                    message: "「\(title)」刚刚已经添加过一次，是否再下一份？",
+                    onConfirm: { [weak self, weak s] in
+                        guard let self, let s else { return }
+                        self.download(s, repeatBatch: dup)
+                    }
+                )
+                return
+            }
             let added = (o["added"] as? [[String: Any]]) ?? []
             let errors = (o["errors"] as? [String]) ?? []
             if added.isEmpty {
@@ -894,16 +917,37 @@ final class PanModel: ObservableObject {
     }
 
     func retryTask(_ t: PanTask) {
+        if NetGuard.shared.blocked {
+            NetGuard.shared.promptIfBlocked()
+            return
+        }
         _ = PanEngine.shared.call("resume", params: ["id": t.id])
         BackgroundKeeper.shared.updateActiveState(hasActiveWork: true, keepAwake: true)
     }
 
     func delete(_ b: PanBatch, deleteFiles: Bool) {
         let paths = deleteFiles ? b.tasks().compactMap { $0.filePath.isEmpty ? nil : $0.filePath } : []
-        _ = PanEngine.shared.call("removeMany", params: ["ids": b.taskIds, "deleteFile": deleteFiles]) { [weak self] _, _ in
+        _ = PanEngine.shared.call("removeMany", params: ["ids": b.taskIds, "deleteFile": deleteFiles]) { [weak self] res, err in
             Task { @MainActor in
+                guard let self else { return }
                 if !paths.isEmpty {
-                    self?.vm?.tg.onFilesDeleted(paths)
+                    self.vm?.tg.onFilesDeleted(paths)
+                }
+                if !err.isEmpty {
+                    self.vm?.toast("移除任务时出错：\(err)")
+                    return
+                }
+                if deleteFiles, let report = res as? [String: Any] {
+                    let deleted = (report["deleted"] as? NSNumber)?.intValue ?? 0
+                    let kept = (report["kept"] as? NSNumber)?.intValue ?? 0
+                    let failed = (report["failed"] as? NSNumber)?.intValue ?? 0
+                    if kept > 0 || failed > 0 {
+                        var bits: [String] = []
+                        if deleted > 0 { bits.append("已删 \(deleted) 个") }
+                        if kept > 0 { bits.append("保留 \(kept) 个无法确认归属") }
+                        if failed > 0 { bits.append("\(failed) 个删除失败") }
+                        self.vm?.toast("移除完成：" + bits.joined(separator: "，"))
+                    }
                 }
             }
         }
@@ -934,8 +978,10 @@ final class PanModel: ObservableObject {
         }
     }
 
-    private func checkAccount(_ provider: String) {
-        _ = PanEngine.shared.call("refreshAccount", params: ["provider": provider]) { [weak self] res, err in
+    func checkAccount(_ provider: String, force: Bool = false, manual: Bool = false) {
+        var params: [String: Any] = ["provider": provider]
+        if force { params["force"] = true }
+        _ = PanEngine.shared.call("refreshAccount", params: params) { [weak self] res, err in
             guard let self else { return }
             let got: PanAccount? = (err.isEmpty ? (res as? [String: Any]).map { PanAccount.from($0) } : nil)
             let was = self.accounts.first(where: { $0.provider == provider && $0.loggedIn })
@@ -945,6 +991,14 @@ final class PanModel: ObservableObject {
                 var copy = acc
                 copy.offline = true
                 return copy
+            }
+            if manual {
+                let name = PAN_PROVIDERS[provider] ?? provider
+                if let got {
+                    self.vm?.toast(got.expired ? "\(name)登录已失效，请重新登录" : "✓ \(name)登录有效")
+                } else {
+                    self.vm?.toast("\(name)暂时连不上，已保留登录状态")
+                }
             }
             if let got, let was, was.expired != got.expired {
                 self.recheckShares(provider: provider)
@@ -1071,7 +1125,12 @@ final class PanModel: ObservableObject {
             .filter { $0.provider == provider && $0.status == "failed" && $0.needLogin }
             .map { $0.id }
         if !again.isEmpty {
-            _ = PanEngine.shared.call("resumeMany", params: ["ids": again])
+            if NetGuard.shared.blocked {
+                vm?.toast("已重新登录，当前为移动数据，等待 Wi-Fi 后继续")
+                NetGuard.shared.promptIfBlocked()
+            } else {
+                _ = PanEngine.shared.call("resumeMany", params: ["ids": again])
+            }
         }
         recheckShares(provider: provider)
     }

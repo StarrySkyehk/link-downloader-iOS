@@ -40,7 +40,7 @@ _NAMES = {'kuaishou.com': '快手', 'pinterest.com': 'Pinterest', 'threads.net':
           'soundcloud.com': 'SoundCloud', 'google.com': '谷歌', 'bsky.app': 'Bluesky', 'tumblr.com': 'Tumblr', 'qq.com': 'QQ'}
 _SHORT = {'youtu.be': 'youtube.com', 'b23.tv': 'bilibili.com', 'bili2233.cn': 'bilibili.com', 'bilibili.tv': 'bilibili.com',
           'fb.watch': 'facebook.com', 'redd.it': 'reddit.com', 't.co': 'x.com', 't.cn': 'weibo.com',
-          'xhslink.com': 'xiaohongshu.com', 'xhslink.cn': 'xiaohongshu.com'}
+          'xhslink.com': 'xiaohongshu.com', 'xhslink.cn': 'xiaohongshu.com', 'rednote.com': 'xiaohongshu.com'}
 _CHANNELS_RE = re.compile(r'https?://(?:weixin\.qq\.com/sph/|channels\.weixin\.qq\.com/)', re.I)
 # 两段式的公共后缀（a.example.co.uk 的主域名是 example.co.uk，不是 co.uk）
 _SUFFIX2 = {'co.uk', 'org.uk', 'ac.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'com.hk', 'com.tw', 'co.jp', 'ne.jp', 'or.jp',
@@ -56,6 +56,7 @@ class Login:
     who: str = ''
     offline: bool = False
     when: float = 0.0
+    detail: str = ''
 
     @property
     def text(self):
@@ -64,6 +65,8 @@ class Login:
         if self.state == BAD:
             return '登录已失效，请重新登录'
         if self.state == SAVED:
+            if self.detail:
+                return f'有登录信息，{self.detail}'
             return f'有登录信息，刚才没连上 {self.name}，没法确认' if self.offline else '有登录信息，这个网站没法确认有没有效'
         return '未登录'
 
@@ -89,11 +92,16 @@ def key_of(url):
         host = (urllib.parse.urlsplit(url or '').hostname or '').lower()
     except ValueError:
         return ''
-    for key, (_name, domains, _names) in SITES.items():
-        if any(match(host, d) for d in domains if d != 'google.com'):
-            return key
+    return host_key(host)
+
+
+# 同一个主域名下的别名和短链只用于判断归属，不放宽发送 Cookie 的域名限制。
+ALIASES = {**_SHORT, **{d: key for key, (_, domains, _) in SITES.items() for d in domains if d not in (key, 'google.com')}}
+
+
+def host_key(host):
     key = main_domain(host)
-    return _SHORT.get(key, key)
+    return ALIASES.get(key, key)
 
 
 def name_of(key):
@@ -157,13 +165,21 @@ def _youtube(net):
 def _x(net):
     from yt_dlp.extractor.twitter import TwitterBaseIE
     auth = getattr(TwitterBaseIE, '_AUTH', '') or getattr(TwitterBaseIE, '_LEGACY_AUTH', '')
-    code, text, _ = net.get('https://api.x.com/1.1/account/multi/list.json', {
+    code, text, final = net.get('https://api.x.com/1.1/account/multi/list.json', {
         'Authorization': f'Bearer {auth}', 'x-csrf-token': net.cookie('x.com', 'ct0'),
         'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-active-user': 'yes'})
-    users = [u for u in _json(text).get('users') or [] if isinstance(u, dict)]
-    if code == 200 and users:
-        return OK, '@' + users[0]['screen_name'] if users[0].get('screen_name') else ''
-    return BAD if code == 401 else SAVED
+    data = _json(text) if urllib.parse.urlsplit(final).hostname == 'api.x.com' else {}
+    users = data.get('users')
+    if code == 200 and isinstance(users, list) and users and isinstance(users[0], dict):
+        handle = users[0].get('screen_name')
+        if isinstance(handle, str) and re.fullmatch(r'[A-Za-z0-9_]{1,15}', handle):
+            return OK, '@' + handle
+    errors = data.get('errors')
+    if code == 401 and isinstance(errors, list) and any(
+            isinstance(e, dict) and e.get('code') in (32, 89) for e in errors):
+        return BAD
+    detail = 'X 暂未允许检查' if code in (401, 403, 429) or code >= 500 else '无法识别 X 的检查结果'
+    return Login('x.com', 'X', SAVED, detail=detail + '，登录状态未确认，请稍后重新检查', when=time.time())
 
 
 def _tiktok(net):
@@ -259,15 +275,25 @@ def check(key, settings, saved=False, force=False, log=None, net=None):
             return old[1]
         try:
             res = ask(net)
-            state, who = res if isinstance(res, tuple) else (res, '')
-            got = Login(key, name, state, who, when=time.time())
-        except Exception as e:  # noqa: BLE001 - 没连上：不能说成「失效」
+            if isinstance(res, Login):
+                got = res
+            else:
+                state, who = res if isinstance(res, tuple) else (res, '')
+                got = Login(key, name, state, who, when=time.time())
+        except Exception as e:  # noqa: BLE001 - 检查失败不代表登录失效，异常正文可能含网址或账号
             if log:
-                log('warning', f'检查 {name} 的登录时没连上：{str(e)[:160]}')
-            got = Login(key, name, SAVED, offline=True, when=time.time())
+                log('warning', f'检查 {name} 的登录未完成（{type(e).__name__}）')
+            timeout = isinstance(e, TimeoutError) or isinstance(e, OSError) and 'timed out' in str(e).lower()
+            offline = key != 'x.com' or timeout or isinstance(e, ConnectionError)
+            detail = ''
+            if key == 'x.com':
+                detail = ('检查超时' if timeout else '检查未完成') + '，登录状态未确认，请稍后重新检查'
+            got = Login(key, name, SAVED, offline=offline, when=time.time(), detail=detail)
         if log:
             log('info', f'{name}：{replace(got, who="").text}')         # 日志会被复制出去反馈问题：不写账号名
-        if not got.offline:
+        if key == 'x.com' and got.state == SAVED:
+            _cache.pop(key, None)       # 强制检查未确认时，不能再显示上次的有效或失效
+        elif not got.offline:
             _cache[key] = (mark, got)
         return got
 

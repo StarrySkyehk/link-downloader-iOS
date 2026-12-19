@@ -18,6 +18,7 @@ import (
 	"pandl/internal/config"
 	"pandl/internal/core"
 	"pandl/internal/engine"
+	"pandl/internal/problem"
 	"pandl/internal/provider/telegram"
 	"pandl/internal/queue"
 	"pandl/internal/share"
@@ -92,7 +93,12 @@ func Start(opts Options) (*Engine, error) {
 
 	s := &server{core: c, out: out, inflight: map[int64]context.CancelFunc{}}
 	s.base, s.stop = context.WithCancel(context.Background())
-	out.send(event{Event: "ready", Data: map[string]any{"version": Version, "settings": c.Queue.Settings()}})
+	out.send(event{Event: "ready", Data: map[string]any{
+		"version":      Version,
+		"settings":     c.Queue.Settings(),
+		"loginWarning": c.LoginWarning,
+		"cleanup":      c.Queue.CleanupCounts(),
+	}})
 
 	return &Engine{core: c, bridge: br, srv: s, out: out}, nil
 }
@@ -127,6 +133,7 @@ func (e *Engine) Shutdown() {
 // ---------------------------------------------------------------- 输出
 
 type reply struct {
+	Code   string `json:"code,omitempty"`
 	ID     int64  `json:"id"`
 	Result any    `json:"result"`
 	Error  string `json:"error,omitempty"`
@@ -162,6 +169,7 @@ type request struct {
 	ID     int64           `json:"id"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
+	SendBy int64           `json:"sendBy,omitempty"` // 同机客户端发送截止时间（Unix 毫秒），0 兼容原协议
 }
 
 // params 是所有方法参数的并集（各方法只用到其中几个）。
@@ -174,6 +182,7 @@ type params struct {
 	Entries    []share.Entry    `json:"entries"`
 	SaveDir    string           `json:"saveDir"`
 	Provider   string           `json:"provider"`
+	LoginID    string           `json:"loginId"`
 	QRID       string           `json:"qrId"`
 	Token      string           `json:"token"`
 	ID         string           `json:"id"`
@@ -185,6 +194,8 @@ type params struct {
 	Request    int64            `json:"request"`
 	Sizes      []int64          `json:"sizes"`
 	Folders    int              `json:"folders"`
+	// 下载重复时，仅明确同意再下一份才回传之前的批次编号。
+	RepeatBatch string `json:"repeatBatch"`
 	// Telegram
 	URL      string `json:"url"`
 	Kind     string `json:"kind"`
@@ -197,49 +208,63 @@ type params struct {
 }
 
 type server struct {
-	core     *core.Core
-	out      *writer
-	base     context.Context
-	stop     context.CancelFunc
-	mu       sync.Mutex
-	inflight map[int64]context.CancelFunc
-	wg       sync.WaitGroup
-	once     sync.Once
-}
-
-// 很快就能返回的方法按收到的顺序直接执行（例如先暂停再继续，顺序不能乱）；其余的放到后台，不阻塞后面的请求。
-var inline = map[string]bool{
-	"ping": true, "cancel": true, "detect": true, "closeShare": true, "accounts": true, "logout": true,
-	"listTasks": true, "pause": true, "resume": true, "pauseMany": true, "resumeMany": true,
-	"pauseAll": true, "resumeAll": true, "clearCompleted": true, "retryFailed": true,
-	"getSettings": true, "saveSettings": true, "pendingCaptchas": true, "submitCaptcha": true, "cancelCaptcha": true, "refreshCaptcha": true,
-	"debugStacks": true, "tgStatus": true, "tgConfig": true, "tgLoginState": true, "tgCancelLogin": true, "tgDetect": true, "tgClose": true,
+	core         *core.Core
+	out          *writer
+	base         context.Context
+	stop         context.CancelFunc
+	mu           sync.Mutex
+	inflight     map[int64]context.CancelFunc
+	wg           sync.WaitGroup
+	once         sync.Once
+	settingsDone chan struct{} // 收请求的线程维护，按收到的顺序写入和读取设置
 }
 
 func (s *server) handle(req request) {
-	if inline[req.Method] {
-		s.run(req)
+	// 读取下一行前就要能找到这条请求。否则同一批到达的 cancel 会先于后台登记。
+	if req.SendBy > 0 && time.Now().UnixMilli() >= req.SendBy {
+		s.reply(req.ID, nil, errors.New("网盘指令已过期，请核对任务状态后重试"))
 		return
 	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.run(req)
-	}()
-}
-
-func (s *server) run(req request) {
 	ctx, cancel := context.WithCancel(s.base)
-	defer cancel()
 	if req.ID != 0 {
 		s.mu.Lock()
 		s.inflight[req.ID] = cancel
 		s.mu.Unlock()
+	}
+	if methods[req.Method].inline {
+		s.run(ctx, cancel, req)
+		return
+	}
+	var previous, done chan struct{}
+	if req.Method == "saveSettings" || req.Method == "getSettings" {
+		previous, done = s.settingsDone, make(chan struct{})
+		s.settingsDone = done
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if done != nil {
+			defer close(done)
+		}
+		if previous != nil {
+			<-previous
+		}
+		s.run(ctx, cancel, req)
+	}()
+}
+
+func (s *server) run(ctx context.Context, cancel context.CancelFunc, req request) {
+	defer cancel()
+	if req.ID != 0 {
 		defer func() {
 			s.mu.Lock()
 			delete(s.inflight, req.ID)
 			s.mu.Unlock()
 		}()
+	}
+	if err := ctx.Err(); err != nil {
+		s.reply(req.ID, nil, err)
+		return
 	}
 	var p params
 	if len(req.Params) > 0 {
@@ -248,7 +273,15 @@ func (s *server) run(req request) {
 			return
 		}
 	}
-	res, err := s.dispatch(ctx, req.Method, p)
+	var res any
+	err := engine.Guard("引擎请求", func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		res, err = s.dispatch(ctx, req.Method, p)
+		return err
+	})
 	s.reply(req.ID, res, err)
 }
 
@@ -265,22 +298,28 @@ func (s *server) reply(id int64, res any, err error) {
 		if errors.Is(err, context.Canceled) {
 			msg = "已取消"
 		}
-		s.out.send(reply{ID: id, Error: msg})
+		s.out.send(reply{ID: id, Error: msg, Code: problem.Code(shown)})
 		return
 	}
 	s.out.send(reply{ID: id, Result: res})
 }
 
-func (s *server) dispatch(ctx context.Context, method string, p params) (any, error) {
-	c := s.core
-	q := c.Queue
-	switch method {
-	case "ping":
+// 快速请求按收到的顺序直接执行（先暂停再继续不能乱），慢请求放到后台。
+// shutdown 由读取循环处理，要等已经接收的请求结束。
+type method struct {
+	inline bool
+	run    func(*server, context.Context, params) (any, error)
+}
+
+var methods = map[string]method{
+	"ping": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		return Version, nil
-	case "debugStacks": // 排查卡住的问题：返回所有 goroutine 的调用栈
+	}},
+	"debugStacks": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) { // 排查卡住的问题：返回所有 goroutine 的调用栈
 		buf := make([]byte, 4<<20)
 		return string(buf[:runtime.Stack(buf, true)]), nil
-	case "cancel": // 取消一个还在进行的请求（例如关掉了还在读取的分享）
+	}},
+	"cancel": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) { // 取消一个还在进行的请求（例如关掉了还在读取的分享）
 		s.mu.Lock()
 		cancel := s.inflight[p.Request]
 		s.mu.Unlock()
@@ -288,148 +327,200 @@ func (s *server) dispatch(ctx context.Context, method string, p params) (any, er
 			cancel()
 		}
 		return nil, nil
+	}},
 
 	// 链接识别与分享解析
-	case "detect":
-		return c.Detect(p.Text), nil
-	case "openShare":
-		return c.OpenShare(ctx, p.Link, p.Pwd)
-	case "listDir":
-		return c.ListShareDir(ctx, p.SessionID, p.DirID)
-	case "listTree":
-		return c.ListShareTree(ctx, p.SessionID, p.IDs)
-	case "addShareTasks":
-		return c.AddShareTasks(ctx, p.SessionID, p.Entries, p.SaveDir)
-	case "closeShare":
-		c.CloseShare(p.SessionID)
+	"detect": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Detect(p.Text), nil
+	}},
+	"openShare": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.OpenShare(ctx, p.Link, p.Pwd)
+	}},
+	"listDir": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.ListShareDir(ctx, p.SessionID, p.DirID)
+	}},
+	"listTree": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.ListShareTree(ctx, p.SessionID, p.IDs)
+	}},
+	"addShareTasks": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.SubmitShareTasks(ctx, p.SessionID, p.Entries, p.SaveDir, p.RepeatBatch)
+	}},
+	"closeShare": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.CloseShare(p.SessionID)
 		return nil, nil
-	case "downloadNote":
-		return c.ShareDownloadNote(p.SessionID)
-	case "stageNote":
-		return c.ShareStageNote(ctx, p.SessionID, p.Sizes, p.Folders)
+	}},
+	"downloadNote": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.ShareDownloadNote(p.SessionID)
+	}},
+	"stageNote": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.ShareStageNote(ctx, p.SessionID, p.Sizes, p.Folders)
+	}},
 
 	// 账号
-	case "accounts":
-		return c.Accounts(), nil
-	case "startQR":
-		return c.StartQRLogin(ctx, p.Provider)
-	case "pollQR":
-		return c.PollQRLogin(ctx, p.Provider, p.QRID)
-	case "loginToken":
-		return c.LoginWithToken(ctx, p.Provider, p.Token)
-	case "refreshAccount": // 问网盘登录还有没有效（expired）；10 分钟内问过的不再问，force 除外
-		return c.RefreshAccount(ctx, p.Provider, p.Force)
-	case "logout":
-		return nil, c.Logout(p.Provider)
+	"accounts": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Accounts(), nil
+	}},
+	"startQR": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.StartQRLogin(ctx, p.Provider)
+	}},
+	"pollQR": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.PollQRLogin(ctx, p.Provider, p.QRID)
+	}},
+	"loginToken": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.LoginWithToken(ctx, p.Provider, p.Token)
+	}},
+	"refreshAccount": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) { // 问网盘登录还有没有效（expired）；10 分钟内问过的不再问，force 除外
+		return s.core.RefreshAccount(ctx, p.Provider, p.Force)
+	}},
+	"logout": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.Logout(p.Provider)
+	}},
 
 	// 下载队列
-	case "listTasks":
-		return q.List(), nil
-	case "pause":
-		return nil, q.Pause(p.ID)
-	case "resume":
-		return nil, q.Resume(p.ID)
-	case "pauseMany":
-		return nil, each(p.IDs, q.Pause)
-	case "resumeMany":
-		return nil, each(p.IDs, q.Resume)
-	case "removeMany":
-		return nil, each(p.IDs, func(id string) error { return q.Remove(id, p.DeleteFile) })
-	case "pauseAll":
-		q.PauseAll()
+	"listTasks": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Queue.List(), nil
+	}},
+	"pause": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.Queue.Pause(p.ID)
+	}},
+	"resume": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.Queue.Resume(p.ID)
+	}},
+	"pauseMany": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Provider != "" {
+			return nil, s.core.AfterLogin(p.Provider, p.LoginID, p.IDs, true)
+		}
+		return nil, each(p.IDs, s.core.Queue.Pause)
+	}},
+	"resumeMany": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Provider != "" {
+			return nil, s.core.AfterLogin(p.Provider, p.LoginID, p.IDs, false)
+		}
+		return nil, each(p.IDs, s.core.Queue.Resume)
+	}},
+	"removeMany": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Queue.RemoveManyWithReport(ctx, p.IDs, p.DeleteFile)
+	}},
+	"pauseAll": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.Queue.PauseAll()
 		return nil, nil
-	case "resumeAll":
-		q.ResumeAll()
+	}},
+	"resumeAll": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.Queue.ResumeAll()
 		return nil, nil
-	case "clearCompleted":
-		q.ClearCompleted()
+	}},
+	"clearCompleted": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.Queue.ClearCompleted()
 		return nil, nil
-	case "retryFailed":
-		return q.RetryFailed(), nil
-	case "getSettings":
-		return q.Settings(), nil
-	case "saveSettings":
+	}},
+	"retryFailed": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Queue.RetryFailed(), nil
+	}},
+	"getSettings": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Queue.Settings(), nil
+	}},
+	"saveSettings": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
 		if p.Settings == nil {
 			return nil, errors.New("缺少设置")
 		}
-		return q.UpdateSettings(*p.Settings)
+		return s.core.Queue.UpdateSettings(*p.Settings)
+	}},
 
 	// 验证码
-	case "pendingCaptchas":
-		return c.PendingCaptchas(), nil
-	case "submitCaptcha":
-		return nil, c.SubmitCaptcha(p.ID, p.Code)
-	case "cancelCaptcha":
-		return nil, c.CancelCaptcha(p.ID)
-	case "refreshCaptcha":
-		return nil, c.RefreshCaptcha(p.ID)
-	}
-	if strings.HasPrefix(method, "tg") {
-		return s.telegram(ctx, method, p)
-	}
-	return nil, fmt.Errorf("未知的方法：%s", method)
-}
+	"pendingCaptchas": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.PendingCaptchas(), nil
+	}},
+	"submitCaptcha": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.SubmitCaptcha(p.ID, p.Code)
+	}},
+	"cancelCaptcha": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.CancelCaptcha(p.ID)
+	}},
+	"refreshCaptcha": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.RefreshCaptcha(p.ID)
+	}},
 
-// telegram 处理 Telegram 相关的请求。
-func (s *server) telegram(ctx context.Context, method string, p params) (any, error) {
-	t := s.core.Telegram
-	switch method {
-	case "tgStatus":
-		return t.Status(), nil
-	case "tgConfig": // 连接 Telegram 和国外网盘（Mega、PikPak）用的代理（界面算好的：自己填的代理，或者系统代理）
-		t.SetProxy(p.Proxy)
+	// Telegram
+	"tgStatus": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.Status(), nil
+	}},
+	"tgConfig": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) { // 连接 Telegram 和国外网盘（Mega、PikPak）用的代理（界面算好的：自己填的代理，或者系统代理）
+		s.core.Telegram.SetProxy(p.Proxy)
 		return nil, engine.SetAbroadProxy(p.Proxy)
-	case "tgSetApi":
-		if err := t.SetAPI(ctx, p.APIID, p.APIHash); err != nil {
+	}},
+	"tgSetApi": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if err := s.core.Telegram.SetAPI(ctx, p.APIID, p.APIHash); err != nil {
 			return nil, err
 		}
-		return t.Status(), nil
-	case "tgDetect":
+		return s.core.Telegram.Status(), nil
+	}},
+	"tgDetect": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
 		links := telegram.FindLinks(p.Text)
 		if links == nil {
 			links = []telegram.Link{}
 		}
 		return links, nil
+	}},
 
 	// 登录
-	case "tgLoginQR":
-		return t.StartQR(ctx)
-	case "tgLoginState":
-		return t.LoginState(), nil
-	case "tgSendCode":
-		return t.SendCode(ctx, p.Phone)
-	case "tgResendCode":
-		return t.ResendCode(ctx)
-	case "tgSignIn":
-		return t.SignIn(ctx, p.Code)
-	case "tgPassword":
-		return t.Password(ctx, p.Password)
-	case "tgCancelLogin":
-		t.CancelLogin()
+	"tgLoginQR": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.StartQR(ctx)
+	}},
+	"tgLoginState": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.LoginState(), nil
+	}},
+	"tgSendCode": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.SendCode(ctx, p.Phone)
+	}},
+	"tgResendCode": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.ResendCode(ctx)
+	}},
+	"tgSignIn": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.SignIn(ctx, p.Code)
+	}},
+	"tgPassword": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.Password(ctx, p.Password)
+	}},
+	"tgCancelLogin": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.Telegram.CancelLogin()
 		return nil, nil
-	case "tgLogout":
-		return nil, t.Logout(ctx)
+	}},
+	"tgLogout": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.Telegram.Logout(ctx)
+	}},
 
 	// 频道
-	case "tgDialogs":
-		return t.Dialogs(ctx)
-	case "tgOpen":
+	"tgDialogs": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.Dialogs(ctx)
+	}},
+	"tgOpen": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
 		l, ok := telegram.ParseLink(p.URL)
 		if !ok {
 			return nil, errors.New("不是 Telegram 频道 / 消息链接")
 		}
-		return t.Open(ctx, l)
-	case "tgScan":
-		return t.Scan(ctx, p.SessionID, p.Kind, p.Limit)
-	case "tgThumbs":
-		return t.Thumbs(ctx, p.SessionID, p.IDs)
-	case "tgDownload":
-		return s.core.AddTelegramTasks(p.SessionID, p.IDs, p.SaveDir)
-	case "tgClose":
-		t.CloseSession(p.SessionID)
+		return s.core.Telegram.Open(ctx, l)
+	}},
+	"tgScan": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.Scan(ctx, p.SessionID, p.Kind, p.Limit)
+	}},
+	"tgThumbs": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.Telegram.Thumbs(ctx, p.SessionID, p.IDs)
+	}},
+	"tgDownload": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return s.core.SubmitTelegramTasks(ctx, p.SessionID, p.IDs, p.SaveDir, p.RepeatBatch)
+	}},
+	"tgClose": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.Telegram.CloseSession(p.SessionID)
 		return nil, nil
+	}},
+}
+
+func (s *server) dispatch(ctx context.Context, name string, p params) (any, error) {
+	m, ok := methods[name]
+	if !ok {
+		return nil, fmt.Errorf("未知的方法：%s", name)
 	}
-	return nil, fmt.Errorf("未知的方法：%s", method)
+	return m.run(s, ctx, p)
 }
 
 // each 对每个任务执行操作，返回第一个错误（任务已不存在之类的不影响其它任务）。
@@ -446,6 +537,7 @@ func each(ids []string, fn func(string) error) error {
 func (s *server) shutdown(b *bridge) {
 	s.once.Do(func() {
 		s.stop() // 取消还在进行的解析请求
+		s.wg.Wait()
 		s.core.Close()
 		b.close()
 	})
@@ -477,8 +569,14 @@ type bridge struct {
 }
 
 func newBridge(out *writer) *bridge {
-	b := &bridge{out: out, index: map[string]int{}, gone: map[string]bool{},
-		wake: make(chan struct{}, 1), quit: make(chan struct{}), done: make(chan struct{})}
+	b := &bridge{
+		out:   out,
+		index: map[string]int{},
+		gone:  map[string]bool{},
+		wake:  make(chan struct{}, 1),
+		quit:  make(chan struct{}),
+		done:  make(chan struct{}),
+	}
 	go b.loop()
 	return b
 }

@@ -179,29 +179,13 @@ def _maybe(state):
     return ('如果这个网站要登录才能看视频，先点「登录这个网站」。', MAYBE) if state.state == NONE else ('', '')
 
 
-# 报错里有这些字：(标题, 怎么办)。{node}：要代理的网站才有的后半句
-_RULES = [
-    (r'IP address is blocked|blocked from accessing', '网站不让当前的网络看这个视频', '多半是代理 / VPN 节点的地区不对：换一个节点再点「重试」（TikTok 用美国、日本、新加坡的，香港的不行）。'),
-    (r'HTTP Error 404', '没有找到这个页面（404）', '链接可能复制得不完整，或者视频已经删了。在浏览器里打开这个链接看看；能看到视频的话，点「分享」重新复制一次。'),
-    (r'HTTP Error 410', '这个视频已经删除（410）', ''),
-    (r'HTTP Error 429|Too Many Requests', '请求太频繁，网站暂时不让访问（429）', '等几分钟再点「重试」{node}。'),
-    (r'HTTP Error 412', '解析得太频繁，被网站拦下了（412）', '等几分钟再点「重试」{node}。'),
-    (r'HTTP Error 403|Forbidden', '网站不让访问（403）', '过一会儿再点「重试」{node}。'),
-    (r'HTTP Error 5\d\d', '网站的服务器出错了', '不是软件的问题：过一会儿再点「重试」。在浏览器里也打不开的话，就是网站那边坏了。'),
-    (r'HTTP Error 4\d\d', '网站不让访问', '链接可能复制得不完整：在浏览器里打开看看，能看到视频的话，点「分享」重新复制一次{node}。'),
-    (r'geo.?restrict|not available in your (?:country|region)|in your country', '这个地区看不了', '视频限制了地区：把代理 / VPN 换成能看这个视频的国家，再点「重试」。'),
-    (r'unavailable|has been (?:removed|deleted)|was deleted|not available|no longer (?:available|exist)|does not exist|doesn.t exist|已删除|不存在',
-     '这个视频看不了', '可能已经删除、设成了私密，或者当前的地区不能看。在浏览器里打开这个链接看看{node2}。'),
-    (r'\b\w*(?:Type|Key|Index|Attribute|Value|Assertion)Error\b|object is not|object has no attribute|list index out of range', '没有解析出来',
-     '网站给的内容和平时不一样：链接可能不对、视频可能已经删了，也可能是网站改版了。在浏览器里打开这个链接看看。'),
-]
-
-
 def explain(url, msg, raw, settings, saved=False, log=None, check=login_check.check, looked=False):
     """解析失败：core.friendly_error 给的 (提示, 原始报错) → Why。会联网问一下登录还有没有效，别在界面线程里叫。
     saved(主域名)：保存过这个网站的登录信息没有；looked：已经从网页里找过视频了，没有找到"""
     from . import core
+    from .core.errors import matching
     raw = raw or ''
+    host, path, _ = _split(url)
     key = login_check.key_of(url)
     name = login_check.name_of(key)
     foreign = bool(core._PROXY_HOST_RE.search(_split(url)[0]))
@@ -247,16 +231,18 @@ def explain(url, msg, raw, settings, saved=False, log=None, check=login_check.ch
     if msg in (core.OUTDATED_TEXT, core.FORMAT_GONE):
         return Why(core.OUTDATED_TEXT)
     ours = re.search(r'[一-鿿]', msg) and msg not in core.HINTS         # 自己的提取器说的话，已经很具体了
-    rule = None if ours else next((r for r in _RULES if re.search(r[0], raw, re.I)), None)
+    rule = None if ours else next((r for r in matching(raw) if r.head), None)
     if rule:
-        pattern, head, body = rule
+        if rule.key == 'missing' and match(host, 'tiktok.com') and re.fullmatch(r'(?:@[^/]+/)?photo/\d+', path):
+            return Why('没能读取这条 TikTok 图集', '请在 TikTok 里确认图集能打开，再点「重试」。')
+        head, body = rule.head, rule.body
         body = body.replace('{node}', '，或者换一个代理 / VPN 节点' if foreign else '').replace(
             '{node2}', '；提示地区限制的话，换一个代理 / VPN 节点' if foreign else '')
         if raw.startswith('[generic]') and re.search(r'HTTP Error (?:403|503)', raw):
             if not looked:                      # 不认识的网站，只是不让软件直接读：像浏览器那样打开，常常就能找到
                 return Why(head, body, SNIFF)
             body += '也可以用电脑版试试。' if PHONE else ''
-        more, act = _maybe(state()) if re.search(r'403|4\\d\\d|unavailable|Type', pattern) else ('', '')
+        more, act = _maybe(state()) if 'maybe' in rule.tags else ('', '')
         return Why(head, body + more, act, key if act else '')
     if not re.search(r'[一-鿿]', msg):            # 没有现成的中文说法：至少说清楚这是原话
         more, act = _maybe(state())

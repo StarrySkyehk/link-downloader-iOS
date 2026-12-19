@@ -1,5 +1,6 @@
 package com.videodl.app
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.ParcelFileDescriptor
 import androidx.javascriptengine.IsolateStartupParameters
@@ -13,6 +14,8 @@ import java.util.concurrent.TimeUnit
  *
  * Python 端（android_bridge.py 里的 AndroidV8JCP）在后台线程调用 [evaluate]。
  */
+@SuppressLint("StaticFieldLeak")      // app 是 applicationContext，沙盒也是用它建的，不会把关掉的界面留在内存里。
+//                                       这一条管着整个 object：以后往这里加变量，lint 不会提醒，要自己看
 object JsEngine {
     private lateinit var app: Context
     private var sandbox: JavaScriptSandbox? = null

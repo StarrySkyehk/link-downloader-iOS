@@ -5,6 +5,7 @@ Cookie 和续期令牌都加密保存（bilibili.bin / bilibili_meta.bin，见 s
 第一次读取时自动加密并删除。
 B站网页登录的 SESSDATA 有效期较短，网页版靠 refresh_token 定期换新；这里按同样的流程自动续期。
 """
+import logging
 import http.cookiejar
 import json
 import os
@@ -191,8 +192,8 @@ def refresh(force=False, timeout=12):
         try:   # 让旧的 refresh_token 失效（网页端同样会做这一步）
             s.post('https://passport.bilibili.com/x/passport-login/web/confirm/refresh',
                    data={'csrf': new_csrf, 'refresh_token': token}, timeout=timeout)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as fallback:  # noqa: BLE001
+            logging.getLogger(__name__).info('确认刷新登录失败：%s', type(fallback).__name__)
         meta.update(refresh_token=new_token, last_refresh=time.time())
         _save_meta(meta)
         return 'ok'
@@ -212,8 +213,8 @@ def ensure_fresh():
         try:     # 已经过期时再强制试一次续期
             if refresh(force=True) == 'ok':
                 info = account_info()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as fallback:  # noqa: BLE001
+            logging.getLogger(__name__).info('读取登录信息失败：%s', type(fallback).__name__)
     if info is None:
         return {'expired': True}
     info['refresh'] = result
@@ -249,8 +250,8 @@ class QrLogin:
             for name, key in (('buvid3', 'b_3'), ('buvid4', 'b_4')):
                 if spi.get(key):
                     self.session.cookies.set(name, spi[key], domain='.bilibili.com')
-        except Exception:  # noqa: BLE001 - 拿不到指纹也能扫码，只是有效期可能较短
-            pass
+        except Exception as fallback:  # noqa: BLE001 - 拿不到指纹也能扫码，只是有效期可能较短
+            logging.getLogger(__name__).info('扫码前获取设备信息失败：%s', type(fallback).__name__)
         r = self.session.get('https://passport.bilibili.com/x/passport-login/web/qrcode/generate',
                              params={'source': 'main-fe-header'}, headers=self.headers, timeout=10).json()
         data = r.get('data') or {}
@@ -345,8 +346,8 @@ def logout():
         try:
             _session_with_cookies().post('https://passport.bilibili.com/login/exit/v2',
                                          data={'biliCSRF': csrf}, timeout=8)
-        except Exception:  # noqa: BLE001 - 注销失败也要删本地信息
-            pass
+        except Exception as fallback:  # noqa: BLE001 - 注销失败也要删本地信息
+            logging.getLogger(__name__).info('远端注销失败，仍会清除本地信息：%s', type(fallback).__name__)
     with _lock:
         for path in (COOKIE_PATH, META_PATH, _OLD_META, *_OLD_PATHS):
             secure_store.remove(path)

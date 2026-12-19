@@ -99,6 +99,8 @@ func TestTransferSourceSurvivesHardExit(t *testing.T) {
 				t.Fatal(err)
 			}
 			sameFile(t, got.FilePath, data)
+			// 标记完成后，先写盘再在后台清理。等这轮清理结束，再核对次数和 ID。
+			m.Close()
 			n, finished, _ := r.snapshot()
 			if n != 0 || len(finished) != 1 || finished[0] != "T-child" {
 				t.Fatalf("恢复应复用旧文件且清理正确ID：transfers=%d finished=%v", n, finished)

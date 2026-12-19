@@ -6,9 +6,8 @@ QQ、微信里太大的 GIF 别人看到的只是一张静图，所以默认压�
 """
 import json
 import os
-import shutil
 import subprocess
-import tempfile
+from . import render_files
 
 from .proc_job import run_ffmpeg
 
@@ -62,33 +61,41 @@ def _probe(ffmpeg, src):
             float((d.get('format') or {}).get('duration') or 0))
 
 
-def make(ffmpeg, src, dst, limit=LIMIT, should_stop=None):
+def make(ffmpeg, src, dst, limit=LIMIT, should_stop=None, *, original=None):
     """转成 GIF 存到 dst。limit：压到多少字节以内，0 = 不压（原尺寸）。
+    只在传入本任务旧成品的签名 original 时允许覆盖。
     返回 (宽, 高, 字节数, 要告诉用户的话)；被取消时抛 InterruptedError。"""
     src = os.path.abspath(src)
     w, h, src_fps, duration = _probe(ffmpeg, src)
     if not w or not h:
         raise RuntimeError('读不出视频的画面')
     colors, fps, scale = first_try(w, h, src_fps, duration, limit)
-    work = tempfile.mkdtemp(prefix='vd_gif_')
+    work = render_files.work_dir(dst, 'vd_gif_')
+    files = render_files.RenderFiles(work, dst, original)
     base = [ffmpeg, '-nostdin', '-hide_banner', '-v', 'error', '-y', '-i', src]
     try:
+        palette = files.reserve('pal.png')
+        result = files.reserve('out.gif')
         for n in range(TRIES):
             scale = min(1.0, max(scale, MIN_SIDE / min(w, h)))
             gw, gh = max(1, round(w * scale)), max(1, round(h * scale))
             vf = ([f'fps={fps:.3f}'] if fps < src_fps * 0.98 else []) + \
                 ([f'scale={gw}:{gh}:flags=lanczos'] if scale < 1 else [])
             # 先算调色板再转（两遍）：一遍做完要把所有画面都留在内存里
+            files.check(palette)
             run_ffmpeg([*base, '-vf', ','.join(vf + [f'palettegen=max_colors={colors}']), '-frames:v', '1', '-update', '1',
                         'pal.png'], work, should_stop)
+            files.check(palette)
+            files.check(result)
             run_ffmpeg([*base, '-i', 'pal.png', '-lavfi', (','.join(vf) if vf else 'null') +
                         '[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle', '-loop', '0', 'out.gif'],
                        work, should_stop)
-            size = os.path.getsize(os.path.join(work, 'out.gif'))
+            files.check(result)
+            size = os.path.getsize(result)
             if not limit or size <= limit or n == TRIES - 1 or (fps <= MIN_FPS and min(gw, gh) <= MIN_SIDE):
                 break
             colors, fps, scale = shrink(colors, fps, scale, size / limit)
-        shutil.move(os.path.join(work, 'out.gif'), dst)
+        files.publish(result)
         return gw, gh, size, note(w, h, min(src_fps, MAX_FPS), gw, gh, fps) if limit else ''
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        files.close()

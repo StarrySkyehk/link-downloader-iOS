@@ -1,4 +1,5 @@
 """「已下载的视频」：大封面网格（和列表可以切换）、「详细信息」窗口（电脑版）。"""
+import logging
 import glob
 import hashlib
 import html
@@ -101,8 +102,8 @@ class LibraryCovers(QObject):
                     os.makedirs(CACHE, exist_ok=True)
                     img.convertToFormat(QImage.Format_RGB32).save(path + '.tmp', 'JPG', 88)
                     os.replace(path + '.tmp', path)
-        except Exception:  # noqa: BLE001 - 没有封面就显示图标
-            pass
+        except Exception as fallback:  # noqa: BLE001 - 没有封面就显示图标
+            logging.getLogger(__name__).info('缓存视频库封面失败：%s', type(fallback).__name__)
         self._made.emit(key, img)
 
     def _find(self, rec, meta):
@@ -176,7 +177,7 @@ class VideoCard(QWidget):
         self.setAttribute(Qt.WA_Hover)
         title = rec.get('title') or rec.get('url') or ''
         self.title = ' '.join(title.split())
-        self.setToolTip(f'{title}\n{rec.get("filepath") or ""}' + ('' if self.exists else '\n（文件已被移动或删除）'))
+        self.setToolTip(ui.plain_tip(f'{title}\n{rec.get("filepath") or ""}' + ('' if self.exists else '\n（文件已被移动或删除）')))
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(lambda pos: win._item_menu(rec, self.mapToGlobal(pos)))
         self.more = ui.IconButton('more', '打开所在文件夹、详细信息、重命名…', size=28, icon_size=17, parent=self)
@@ -332,7 +333,7 @@ class DetailsDialog(ui.Dialog):
 
     def __init__(self, win, rec, meta):
         super().__init__(win.central, rec.get('title') or rec.get('url') or '', width=640)
-        from .gui import clear_widget, reveal_in_explorer, scroll_area
+        from .ui_kit import clear_widget, reveal_in_explorer, scroll_area
         self.win, self.rec, self.meta = win, rec, meta
         self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box = clear_widget()

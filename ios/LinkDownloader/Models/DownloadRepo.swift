@@ -49,6 +49,7 @@ struct FormatOption: Identifiable, Hashable {
     let vcodec: String
     let fps: Double
     let save: String
+    var preview: Bool = false
 }
 
 struct GalleryImageItem: Identifiable, Hashable {
@@ -360,6 +361,20 @@ final class DownloadRepo: ObservableObject {
         startWorker(for: task)
     }
 
+    func pauseAll() {
+        tasks.filter { $0.status == "running" || $0.status == "queued" }.forEach { pause($0, byNet: false) }
+    }
+
+    func resumeAll() {
+        let resumable = tasks.filter { $0.status == "paused" }
+        guard !resumable.isEmpty else { return }
+        if NetGuard.shared.blocked {
+            NetGuard.shared.promptIfBlocked()
+            return
+        }
+        resumable.forEach { resume($0) }
+    }
+
     func retry(_ task: DownloadTask) {
         resume(task)
     }
@@ -408,9 +423,13 @@ final class DownloadRepo: ObservableObject {
 
     private func runTask(_ task: DownloadTask) async {
         await downloadGate.acquire()
-        defer {
+        var gateHeld = true
+        let releaseGate: () -> Void = { [weak self] in
+            guard gateHeld, let self else { return }
+            gateHeld = false
             Task { await self.downloadGate.release() }
         }
+        defer { releaseGate() }
 
         if task.isCancelledFlag || Task.isCancelled {
             if task.status != "paused" {
@@ -506,6 +525,9 @@ final class DownloadRepo: ObservableObject {
                 }
             }
 
+            // 下载阶段结束，立即释放下载并发名额（合并/提取音频/弹幕合成/保存到相册不再占着排队名额）
+            releaseGate()
+
             if task.isCancelledFlag || (dlRes["cancelled"] as? Bool) == true {
                 if task.status != "paused" {
                     task.status = "cancelled"
@@ -515,6 +537,9 @@ final class DownloadRepo: ObservableObject {
                 return
             }
 
+            if (dlRes["restart"] as? Bool) == true {
+                try? FileManager.default.removeItem(at: wDir)
+            }
             if let err = dlRes["error"] as? String, !err.isEmpty {
                 throw NSError(domain: "DownloadRepo", code: 1, userInfo: [NSLocalizedDescriptionKey: err])
             }
@@ -618,6 +643,13 @@ final class DownloadRepo: ObservableObject {
                     video: URL(fileURLWithPath: files[0]),
                     audio: URL(fileURLWithPath: files[1]),
                     output: mergedURL,
+                    onProgress: { [weak task] p, eta in
+                        Task { @MainActor in
+                            task?.progress = p
+                            let pct = Int((p * 100).rounded())
+                            task?.phase = eta.isEmpty ? "正在合并音视频 \(pct)%" : "正在合并音视频 \(pct)% · \(eta)"
+                        }
+                    },
                     isCancelled: { task.isCancelledFlag }
                 )
                 mediaURL = mergedURL
@@ -645,6 +677,27 @@ final class DownloadRepo: ObservableObject {
                     try MediaMuxer.remuxTsToMp4(input: mediaURL, output: remuxedURL, isCancelled: { task.isCancelledFlag })
                 }.value
                 mediaURL = remuxedURL
+            }
+
+            if (dlRes["extractAudio"] as? Bool) == true {
+                task.status = "merging"
+                task.phase = "正在提取音频…"
+                task.progress = 0
+                task.speedText = ""
+                let audioOut = wDir.appendingPathComponent("audio.m4a")
+                try await MediaMuxer.extractAudio(
+                    input: mediaURL,
+                    output: audioOut,
+                    onProgress: { [weak task] p, eta in
+                        Task { @MainActor in
+                            task?.progress = p
+                            let pct = Int((p * 100).rounded())
+                            task?.phase = eta.isEmpty ? "正在提取音频 \(pct)%" : "正在提取音频 \(pct)% · \(eta)"
+                        }
+                    },
+                    isCancelled: { task.isCancelledFlag }
+                )
+                mediaURL = audioOut
             }
 
             if let gifLimitNum = dlRes["gif"] as? NSNumber {

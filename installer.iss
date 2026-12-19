@@ -1,5 +1,5 @@
 ﻿; 链接解析下载器 安装包（Inno Setup 6）
-; 由 打包.bat 调用：ISCC /DAppVersion=x.y.z installer.iss
+; 由 tools/build_release.py 指定本次目录、版本和打包标记
 ; 先运行 PyInstaller 生成 dist\链接解析下载器，再打成安装包 dist\installer\LinkDownloader-x.y.z-windows-setup.exe
 ;
 ; 装在当前用户的 %LOCALAPPDATA%\Programs 下，不需要管理员权限。
@@ -14,7 +14,9 @@
 #define AppExe "LinkDownloader.exe"
 ; 2.7.0 及以前的 exe 名：升级时删掉
 #define OldExe "链接解析下载器.exe"
+#ifndef SrcDir
 #define SrcDir "dist\链接解析下载器"
+#endif
 ; 升级时删不掉的旧文件先挪到这里（见 [Code] 的 ClearOld），下次升级或卸载时删
 #define AsideDir "旧版文件（可以删除）"
 ; 和软件里的 APP_ID（app\gui.py）一致：系统通知最上面显示软件名、任务栏把固定的图标和打开的窗口认成同一个，都靠它
@@ -53,6 +55,9 @@ CloseApplicationsFilter={#AppExe},{#OldExe},pan-engine.exe
 RestartApplications=no
 VersionInfoVersion={#AppVersion}
 VersionInfoProductName={#AppName}
+#ifdef BuildStamp
+VersionInfoDescription={#AppName} {#BuildStamp}
+#endif
 
 [Languages]
 Name: "chs"; MessagesFile: "installer\ChineseSimplified.isl"

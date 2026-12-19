@@ -1,6 +1,7 @@
 """图文帖：卡片上的一排小缩略图 + 选图片的网格（只下勾选的几张）。
 
 缩略图用各平台的小图地址（extractors.gallery_info 里的 thumb），滚到哪加载到哪：格子第一次画出来时才去下载。"""
+import logging
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -79,7 +80,8 @@ class GalleryImages(QObject):
             if not big:
                 img = _square(img, THUMB_PX)
             self._done.emit(('B' if big else 'T') + url, img)
-        except Exception:  # noqa: BLE001 - 缩略图失败只显示占位
+        except Exception as fallback:  # noqa: BLE001 - 缩略图失败只显示占位
+            logging.getLogger(__name__).info('获取图文缩略图失败：%s', type(fallback).__name__)
             self._done.emit(('B' if big else 'T') + url, None)
 
     def _on_done(self, key, img):
@@ -246,7 +248,9 @@ class GalleryPicker(ui.Overlay):
         x.clicked.connect(self.close_panel)
         head.addWidget(x)
         v.addLayout(head)
-        sub = QLabel(title)
+        sub = QLabel()
+        sub.setTextFormat(Qt.PlainText)
+        sub.setText(title)
         sub.setObjectName('meta')
         v.addWidget(sub)
         v.addSpacing(10)
@@ -277,7 +281,7 @@ class GalleryPicker(ui.Overlay):
             grid.addWidget(tile, k // self.COLS, k % self.COLS)
             self.tiles.append(tile)
         grid.setRowStretch(len(items) // self.COLS + 1, 1)
-        from .gui import scroll_area
+        from .ui_kit import scroll_area
         v.addWidget(scroll_area(body), 1)
         v.addSpacing(12)
         foot = QHBoxLayout()

@@ -26,10 +26,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.SupervisorJob
 import com.chaquo.python.Python
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -39,7 +44,7 @@ import java.io.File
 
 /**
  * 谷歌云盘备份（手机版）：登录、上传队列都在 Python 端（cloud_bridge.py → 电脑版的 app/gdrive.py）。
- * 上传组：task:<任务ID> / rec:<下载记录ID> / batch:<网盘批次ID>，每秒刷新一次进度。
+ * 上传组：task:<上传组编号> / rec:<下载记录ID> / batch:<网盘批次ID>，每秒刷新一次进度。
  */
 object CloudKeepAlive {
     /** 登录中或还有没传完的：前台服务不要停（切到浏览器授权、锁屏时 App 不会被系统冻结） */
@@ -52,7 +57,44 @@ object CloudKeepAlive {
     fun signingIn(name: String) { signIn = name; signInEnd = SystemClock.elapsedRealtime() + 10 * 60_000 }
     fun signedIn() { signInEnd = 0 }
     val waitingSignIn get() = SystemClock.elapsedRealtime() < signInEnd
-    val active get() = busy || pending > 0 || waitingSignIn
+    private val py by lazy {
+        check(PyBridge.initialized) { AppInit.ERROR }
+        Python.getInstance().getModule("cloud_bridge")
+    }
+    // Python 会在后台线程恢复旧队列、分段发送文件。等系统第一次确认网络后才放行。
+    private val paused = MutableStateFlow(true)
+    var waitingForCopy = 0
+        private set
+    @Volatile var initialized = false
+    fun blocked() = paused.value
+    val held get() = (pending > 0 && blocked()) || waitingForCopy > 0
+    val active get() = busy || (pending > 0 && !blocked()) || waitingSignIn
+
+    /** 没有真实路径的自选文件夹可能要联网才能读，复制到缓存也要等用户允许。 */
+    suspend fun beforeRead() {
+        if (!blocked()) return
+        try {
+            withContext(NonCancellable + Dispatchers.Main) {
+                waitingForCopy++
+                NetGuard.cloudPending(pending)
+            }
+            paused.first { !it }
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) {
+                waitingForCopy--
+                NetGuard.cloudPending(pending)
+            }
+        }
+    }
+
+    fun setBlocked(stop: Boolean) {
+        if (paused.value == stop) return
+        paused.value = stop
+        if (!stop && initialized) CoroutineScope(Dispatchers.IO).launch {
+            runCatching { py.callAttr("wake") }
+        }
+    }
+
     // 通知栏显示的上传进度（正在传、等待传的部分）
     @Volatile var done = 0L
     @Volatile var total = 0L
@@ -62,6 +104,8 @@ object CloudKeepAlive {
 
 data class CloudGroup(val state: String, val done: Long, val total: Long, val ndone: Int, val n: Int, val error: String,
                       val title: String = "")
+
+internal fun CloudGroup.partialText() = "云盘只上传了 $ndone/$n 个文件，请核对原文件"
 
 /** 给 Python 用：打开浏览器授权页 */
 class CloudOpener(private val ctx: Context) {
@@ -73,6 +117,8 @@ class CloudOpener(private val ctx: Context) {
 /** 给 Python 用：上传完不保留本地文件时，移到系统回收站（安卓 11 起；做不到就保留文件） */
 class CloudTrash(private val ctx: Context) {
     fun trash(path: String): Boolean {
+        // 自选目录的缓存是单独生成的副本。永远不把原 URI 交给回收站。
+        if (Storage.dropUpload(ctx.cacheDir, File(path))) return true
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
         return runCatching {
             val files = MediaStore.Files.getContentUri("external")
@@ -85,8 +131,31 @@ class CloudTrash(private val ctx: Context) {
     }
 }
 
-class CloudModel(private val vm: MainViewModel, private val app: Application) {
-    private val py by lazy { Python.getInstance().getModule("cloud_bridge") }
+internal class PendingBackups(private val owners: MutableMap<Long, String>, private val save: () -> Unit) {
+    // 只在主线程变更。一次启动只自动尝试一次，磁盘满时不能每次进度刷新都重试。
+    private val attempted = mutableSetOf<Long>()
+
+    fun send(id: Long, submit: (String, (Boolean) -> Unit) -> Unit) {
+        val owner = owners[id] ?: return
+        if (!attempted.add(id)) return
+        submit(owner) { confirmed ->
+            if (confirmed && owners[id] == owner) {
+                owners.remove(id)
+                save()
+            }
+        }
+    }
+}
+
+class CloudModel(private val app: Application) {
+    // 上传队列归进程。页面关闭只断开提示，仍要等最后一个文件结束才能归还唤醒锁。
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    var onMessage: ((String) -> Unit)? = null
+    private var started = false
+    private val py by lazy {
+        check(PyBridge.initialized) { AppInit.ERROR }
+        Python.getInstance().getModule("cloud_bridge")
+    }
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     var hasKey by mutableStateOf(false)
@@ -104,19 +173,32 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
     var showGuide by mutableStateOf(false)
     val groups = mutableStateMapOf<String, CloudGroup>()
     private val announced = mutableSetOf<String>()
-    private val flagged = (prefs.getStringSet("cloud_batches", emptySet()) ?: emptySet()).toMutableSet()
+    // 旧 cloud_batches 只有批次编号，无法确认归属，不能按当前登录自动上传。
+    private val flagged = prefs.getStringSet("cloud_batch_owners", emptySet()).orEmpty().mapNotNull { row ->
+        val id = row.substringBefore(':').toLongOrNull()
+        val owner = row.substringAfter(':', "")
+        if (id != null && owner.isNotBlank()) id to owner else null
+    }.toMap().toMutableMap()
+    private val ready = CompletableDeferred<Unit>()
+    private var account by mutableStateOf("")
     private var poller: Job? = null
     private var lastDone = 0L
     private var lastAt = 0L
 
     /** 现在开始的下载要不要同时上传 */
-    val wanted get() = loggedIn && uploadOnDownload
+    val wantedAccount get() = if (loggedIn && uploadOnDownload) account else ""
 
+    @Synchronized
     fun start() {
-        vm.viewModelScope.launch(Dispatchers.IO) {
-            runCatching { py.callAttr("setup", CloudTrash(app)) }
+        if (started) return
+        started = true
+        scope.launch {
+            runCatching {
+                CloudKeepAlive.initialized = true
+                py.callAttr("setup", CloudTrash(app), CloudKeepAlive)
+            }
+            ready.complete(Unit)
             refreshState()
-            poll()
         }
     }
 
@@ -126,7 +208,17 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
             hasKey = o.optBoolean("has_key")
             loggedIn = o.optBoolean("logged_in")
             email = o.optString("email")
-            DownloadRepo.wantCloud = wanted
+            val owner = o.optString("account")
+            if (owner != account) {
+                poller?.cancel()
+                groups.clear()
+                announced.clear()
+                lastAt = 0
+                account = owner
+                NetGuard.cloudPending(0)
+            }
+            DownloadRepo.cloudAccount = wantedAccount
+            poll()
         }
     }
 
@@ -134,7 +226,7 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
     fun chooseUploadOnDownload(on: Boolean) {
         uploadOnDownload = on
         prefs.edit().putBoolean("cloud_upload", on).apply()
-        DownloadRepo.wantCloud = on && loggedIn
+        DownloadRepo.cloudAccount = wantedAccount
     }
 
     fun chooseKeepLocal(on: Boolean) {
@@ -143,7 +235,7 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     fun importKey(uri: Uri) {
-        vm.viewModelScope.launch(Dispatchers.IO) {
+        scope.launch {
             val tmp = File(app.cacheDir, "client_secret.json")
             val err = runCatching {
                 app.contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it) } }
@@ -152,7 +244,7 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
             tmp.delete()
             refreshState()
             withContext(Dispatchers.Main) {
-                vm.toast(if (err.isEmpty()) "已导入密钥文件，接下来点「连接」登录谷歌账号" else err)
+                onMessage?.invoke(if (err.isEmpty()) "已导入密钥文件，接下来点「连接」登录谷歌账号" else err)
             }
         }
     }
@@ -162,111 +254,171 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
         busy = true
         CloudKeepAlive.busy = true
         DownloadService.start(app)          // 切到浏览器授权时，App 不能被系统冻结（要接收谷歌跳回来的授权码）
-        vm.viewModelScope.launch(Dispatchers.IO) {
+        scope.launch {
             val r = runCatching { JSONObject(py.callAttr("login", CloudOpener(app)).toString()) }
                 .getOrElse { JSONObject().put("error", it.message ?: "未知错误") }
             CloudKeepAlive.busy = false
             refreshState()
             withContext(Dispatchers.Main) {
                 busy = false
-                DownloadRepo.wantCloud = wanted
-                vm.toast(if (r.has("error")) "没有连接成功：${r.optString("error")}" else "已连接谷歌云盘：${r.optString("email")}")
+                onMessage?.invoke(if (r.has("error")) "没有连接成功：${r.optString("error")}" else "已连接谷歌云盘：${r.optString("email")}")
             }
         }
     }
 
     fun logout() {
-        vm.viewModelScope.launch(Dispatchers.IO) {
+        scope.launch {
             runCatching { py.callAttr("logout") }
             refreshState()
-            withContext(Dispatchers.Main) { DownloadRepo.wantCloud = false; vm.toast("已断开谷歌账号") }
+            withContext(Dispatchers.Main) { onMessage?.invoke("已断开谷歌账号") }
         }
     }
 
     // ------------------------------------------------------------ 上传
-    private fun enqueue(group: String, title: String, manual: Boolean, add: () -> Int) {
-        if (!loggedIn) { vm.toast("请先在 设置 → 谷歌云盘 里连接谷歌账号"); return }
-        vm.viewModelScope.launch(Dispatchers.IO) {
-            val n = runCatching { add() }.getOrDefault(0)
+    private fun enqueue(group: String, title: String, manual: Boolean, owner: String,
+                        acknowledge: ((Boolean) -> Unit)? = null, add: suspend () -> JSONObject) {
+        if (owner.isEmpty()) {
+            if (manual) onMessage?.invoke("请先在 设置 → 谷歌云盘 里连接谷歌账号")
+            return
+        }
+        scope.launch {
+            ready.await()
+            val result = runCatching { add() }.getOrNull()
+            val n = result?.optInt("added") ?: 0
             withContext(Dispatchers.Main) {
+                val confirmed = result?.optBoolean("confirmed") == true
+                acknowledge?.invoke(confirmed)
+                if (owner != account) return@withContext
+                if (result != null && !confirmed) {
+                    onMessage?.invoke("云盘队列未能保存，请检查剩余空间和备份进度")
+                }
                 if (n > 0) {
                     announced.remove(group)
-                    CloudKeepAlive.pending += n
-                    DownloadService.start(app)
-                    if (manual) vm.toast("开始上传到谷歌云盘：$title")
-                } else if (manual) vm.toast("已经在云盘里了，或者本地文件已经不在了")
+                    NetGuard.cloudPending(CloudKeepAlive.pending + n)
+                    if (manual) onMessage?.invoke("开始上传到谷歌云盘：$title")
+                } else if (manual || result == null || result.optInt("skipped") > 0) {
+                    val text = result?.optString("message") ?: "未上传，请检查云盘连接和本地文件"
+                    onMessage?.invoke(text) ?: Notifier.cloudDone(app, CloudGroup(TaskStatus.FAILED, 0, 0, 0, 0, text, title))
+                }
+                poll()
             }
-            poll()
         }
+    }
+
+    private suspend fun addOutputs(outputs: List<SavedOutput>, platform: String, ts: Double, title: String, group: String, owner: String): JSONObject {
+        val paths = JSONArray()
+        for (output in outputs) {
+            if (output.identity.isEmpty()) continue
+            val uri = Uri.parse(output.uri)
+            val cache = output.identity.startsWith("sha256:")
+            val path = if (cache) cachePath(uri, title) else Storage.pathOf(app, uri)
+            if (path == null) continue
+            val identity = if (cache) {
+                val copy = File(path)
+                if (runCatching { copy.inputStream().use { Storage.digest(it) } }.getOrNull() != output.identity) {
+                    Storage.dropUpload(app.cacheDir, copy)
+                    continue
+                }
+                PyBridge.outputIdentity(path)
+            } else output.identity
+            if (identity.isNotEmpty()) paths.put(JSONObject().put("path", path).put("cache", cache).put("identity", identity))
+        }
+        return JSONObject(py.callAttr("add_video", paths.toString(), platform, ts, title, group, keepLocal, owner,
+            outputs.size.coerceAtLeast(1)).toString())
     }
 
     /** 视频下载完（开着「同时上传」时） */
     fun uploadTask(task: DownloadTask) {
-        val uri = task.savedUri ?: return
-        enqueue("task:${task.id}", task.title, false) {
-            val (path, keep) = localPath(uri, task.title) ?: return@enqueue 0
-            py.callAttr("add_video", path, task.item.platform, System.currentTimeMillis() / 1000.0, task.title,
-                "task:${task.id}", keep).toInt()
+        val group = task.cloudGroup
+        val owner = task.cloudAccount
+        enqueue(group, task.title, false, owner) {
+            addOutputs(task.outputs, task.platform, System.currentTimeMillis() / 1000.0, task.title, group, owner)
         }
     }
 
     /** 已下载的视频（侧边栏、历史记录里长按） */
     fun uploadRecord(h: HistoryRecord) {
-        val uri = Uri.parse(h.uri)
-        if (!vm.uriExists(h.uri)) { vm.toast("找不到本地文件"); return }
-        enqueue("rec:${h.id}", h.title, true) {
-            val (path, keep) = localPath(uri, h.title) ?: return@enqueue 0
-            py.callAttr("add_video", path, h.platform, h.ts, h.title, "rec:${h.id}", keep).toInt()
+        val group = "rec:${h.id}"
+        val owner = account
+        enqueue(group, h.title, true, owner) {
+            // 旧记录的本机文件现在就核对，不能等 Wi-Fi 恢复后才把替换件认成原件。
+            val outputs = PyBridge.historyOutputs(h.id) ?: listOf(SavedOutput.capture(app, Uri.parse(h.uri), "main", ""))
+            addOutputs(outputs, h.platform, h.ts, h.title, group, owner)
         }
     }
 
     /** 上传用的本地路径和「传完留不留」。自选文件夹里的文件读不到路径：复制一份到缓存再传，传完删掉缓存（原文件留着） */
-    private fun localPath(uri: Uri, title: String): Pair<String, Boolean>? {
-        Storage.pathOf(app, uri)?.let { return it to keepLocal }
+    private suspend fun cachePath(uri: Uri, title: String): String? {
+        CloudKeepAlive.beforeRead()
         val name = runCatching {
             app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { if (it.moveToFirst()) it.getString(0) else null }
         }.getOrNull() ?: "$title.mp4"
-        return Storage.cacheCopy(app, uri, name)?.let { it to false }
+        return Storage.cacheCopy(app, uri, name, CloudKeepAlive::beforeRead)
     }
 
-    fun uploadBatch(b: PanBatch, manual: Boolean = true) {
-        val paths = b.tasks().filter { it.status == "completed" && it.filePath.isNotEmpty() }.map { it.filePath }
-        enqueue("batch:${b.id}", b.title, manual) {
-            py.callAttr("add_files", JSONArray(paths).toString(), b.name, b.ts / 1000.0, b.saveDir, b.title,
-                "batch:${b.id}", keepLocal).toInt()
+    fun uploadBatch(b: PanBatch, manual: Boolean = true, owner: String = account, acknowledge: ((Boolean) -> Unit)? = null) {
+        val tasks = b.tasks().filter { it.status == TaskStatus.COMPLETED }
+        enqueue("batch:${b.id}", b.title, manual, owner, acknowledge) {
+            val paths = JSONArray(tasks.map { t ->
+                JSONObject().put("status", t.status).put("filePath", t.filePath).apply {
+                    t.outputs?.let { put("outputs", JSONArray(it)) }
+                }
+            })
+            JSONObject(py.callAttr("add_files", paths.toString(), b.name, b.ts / 1000.0, b.saveDir, b.title,
+                "batch:${b.id}", keepLocal, owner, true).toString())
         }
     }
 
     /** 开着「同时上传」时开始的网盘批次：下完再传 */
-    fun flagBatch(id: Long) {
-        flagged += id.toString()
-        prefs.edit().putStringSet("cloud_batches", flagged.toSet()).apply()
+    fun flagBatch(id: Long, owner: String) {
+        if (owner.isEmpty()) return
+        flagged[id] = owner
+        saveOwners()
     }
+
+    private fun saveOwners() {
+        prefs.edit().putStringSet("cloud_batch_owners", flagged.map { "${it.key}:${it.value}" }.toSet()).apply()
+    }
+
+    private val backups = PendingBackups(flagged, ::saveOwners)
 
     fun batchFinished(b: PanBatch) {
-        if (flagged.remove(b.id.toString())) {
-            prefs.edit().putStringSet("cloud_batches", flagged.toSet()).apply()
-            uploadBatch(b, manual = false)
-        }
+        backups.send(b.id) { owner, ack -> uploadBatch(b, manual = false, owner = owner, acknowledge = ack) }
     }
 
-    fun isFlagged(id: Long) = id.toString() in flagged
+    fun needsBackup(id: Long) = id in flagged
+
+    fun forgetBatch(id: Long) {
+        if (flagged.remove(id) != null) saveOwners()
+    }
+
+    fun isFlagged(id: Long) = account.isNotEmpty() && flagged[id] == account
 
     fun uploadedId(uri: String): String = runCatching {
         Storage.pathOf(app, Uri.parse(uri))?.let { py.callAttr("uploaded", it).toString() } ?: ""
     }.getOrDefault("")
 
     fun retry(group: String) {
-        vm.viewModelScope.launch(Dispatchers.IO) { runCatching { py.callAttr("retry", group) }; poll() }
+        val owner = account
+        scope.launch {
+            runCatching { py.callAttr("retry", group, owner) }
+            withContext(Dispatchers.Main) { if (owner == account) poll() }
+        }
     }
 
-    /** 每秒刷新进度，直到全部传完 */
+    /** 新的一批唤醒进度刷新。只在主线程交接，免得上一轮刚要退出时漏掉。 */
     private fun poll() {
-        if (poller?.isActive == true) return
-        poller = vm.viewModelScope.launch(Dispatchers.IO) {
+        poller?.cancel()
+        poller = scope.launch {
             while (true) {
-                val o = runCatching { JSONObject(py.callAttr("summary").toString()) }.getOrNull() ?: break
+                val o = runCatching { JSONObject(py.callAttr("summary").toString()) }.getOrNull()
+                if (o == null) {
+                    if (CloudKeepAlive.pending == 0) break
+                    delay(3000L)
+                    continue
+                }
+                if (o.optString("account") != account) break
                 val gs = o.getJSONObject("groups")
                 val map = gs.keys().asSequence().associateWith { k ->
                     val g = gs.getJSONObject(k)
@@ -274,28 +426,31 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
                         g.optString("error"), g.optString("title"))
                 }
                 val pending = o.optInt("pending")
-                val busy = map.values.filter { it.state == "running" || it.state == "queued" }
+                val busy = map.values.filter { it.state == TaskStatus.RUNNING || it.state == TaskStatus.QUEUED }
                 val doneNow = busy.sumOf { it.done }
                 val now = System.currentTimeMillis()
-                if (lastAt > 0 && now > lastAt && doneNow >= lastDone)
-                    CloudKeepAlive.speed = (CloudKeepAlive.speed + (doneNow - lastDone) * 1000 / (now - lastAt)) / 2
-                lastDone = doneNow; lastAt = now
-                CloudKeepAlive.done = doneNow
-                CloudKeepAlive.total = busy.sumOf { it.total }
-                CloudKeepAlive.titles = busy.map { it.title }
-                CloudKeepAlive.pending = pending
                 withContext(Dispatchers.Main) {
+                    if (o.optString("account") != account) return@withContext
+                    if (lastAt > 0 && now > lastAt && doneNow >= lastDone)
+                        CloudKeepAlive.speed = (CloudKeepAlive.speed + (doneNow - lastDone) * 1000 / (now - lastAt)) / 2
+                    lastDone = doneNow; lastAt = now
+                    CloudKeepAlive.done = doneNow
+                    CloudKeepAlive.total = busy.sumOf { it.total }
+                    CloudKeepAlive.titles = busy.map { it.title }
+                    NetGuard.cloudPending(pending)
+                    if (groups == map) return@withContext
                     groups.clear(); groups.putAll(map)
                     for ((k, g) in map) {
-                        if (g.state != "done" && g.state != "failed" || k in announced) continue
+                        if (g.state !in setOf(TaskStatus.DONE, TaskStatus.FAILED, "partial") || k in announced) continue
                         announced += k
                         Notifier.cloudDone(app, g)
-                        vm.toast(if (g.state == "done") "✓ 已上传到谷歌云盘" + if (g.n > 1) "（${g.n} 个文件）" else ""
+                        onMessage?.invoke(if (g.state == TaskStatus.DONE) "✓ 已上传到谷歌云盘" + if (g.n > 1) "（${g.n} 个文件）" else ""
+                                 else if (g.state == "partial") g.partialText()
                                  else "上传到谷歌云盘失败：${g.error}")
                     }
                 }
                 if (pending == 0) break
-                delay(1000)
+                delay(if (busy.any { it.state == TaskStatus.RUNNING }) 1000L else 3000L)
             }
         }
     }
@@ -306,9 +461,10 @@ class CloudModel(private val vm: MainViewModel, private val app: Application) {
         val g = groups[group] ?: return null
         val many = if (g.n > 1) " ${g.ndone}/${g.n}" else ""
         return when (g.state) {
-            "done" -> "已传到云盘" to P.ok
-            "failed" -> "云盘上传失败$many" to P.err
-            "queued" -> if (g.done == 0L) "等待上传云盘$many" to P.text3 else "云盘 ${pct(g)}%$many" to P.accent
+            "partial" -> g.partialText() to P.err
+            TaskStatus.DONE -> "已传到云盘" to P.ok
+            TaskStatus.FAILED -> "云盘上传失败$many" to P.err
+            TaskStatus.QUEUED -> if (g.done == 0L) "等待上传云盘$many" to P.text3 else "云盘 ${pct(g)}%$many" to P.accent
             else -> "云盘 ${pct(g)}%$many" to P.accent
         }
     }

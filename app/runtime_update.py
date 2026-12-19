@@ -6,6 +6,7 @@ YouTube 就会少清晰度或者直接失败。Deno 约 40 MB（解压后 110 MB
 解压到 %APPDATA%\\VideoDownloader\\runtime\\deno.exe；之后每周检查一次新版本。
 启动后第一次使用前还会核对 deno.exe 的哈希（数据目录用户可写，文件被换掉就删除重下，不运行来路不明的程序）。
 """
+import logging
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import time
 import urllib.request
 import zipfile
 
+from . import fsutil
 from .config import DATA
 
 RUNTIME_DIR = os.path.join(DATA, 'runtime')
@@ -35,8 +37,8 @@ def _log(level, msg):
     if log:
         try:
             log(level, msg)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as fallback:  # noqa: BLE001
+            logging.getLogger(__name__).info('记录运行环境更新消息失败：%s', type(fallback).__name__)
 
 
 def _asset_name():
@@ -65,18 +67,7 @@ def _load_meta():
 
 def _save_meta(meta):
     os.makedirs(RUNTIME_DIR, exist_ok=True)
-    tmp = META + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(meta, f)
-    os.replace(tmp, META)
-
-
-def _sha256(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
+    fsutil.write_json(META, meta)
 
 
 def installed_version():
@@ -98,7 +89,7 @@ def deno_path():
             return DENO
         want = (_load_meta().get('deno') or {}).get('sha256')
         try:
-            ok = bool(want) and _sha256(DENO) == want
+            ok = bool(want) and fsutil.sha256(DENO) == want
         except OSError:
             ok = False
         if not ok:
@@ -161,7 +152,7 @@ def install(progress=None, proxy=''):
         with zipfile.ZipFile(part) as z, z.open('deno.exe') as src, open(tmp_exe, 'wb') as dst:
             while chunk := src.read(1024 * 1024):
                 dst.write(chunk)
-        exe_sha = _sha256(tmp_exe)
+        exe_sha = fsutil.sha256(tmp_exe)
         os.replace(tmp_exe, DENO)           # 正在被使用时会失败：下次再装
     finally:
         for p in (part, DENO + '.new'):

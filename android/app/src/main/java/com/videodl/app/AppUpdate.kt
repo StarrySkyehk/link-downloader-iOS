@@ -1,5 +1,6 @@
 package com.videodl.app
 
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -132,7 +133,7 @@ object AppUpdate {
     /** 正在抓评论吗（MainViewModel 填） */
     var commenting: () -> Boolean = { false }
 
-    private lateinit var app: Context
+    private lateinit var app: Application
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val main = Handler(Looper.getMainLooper())
     private var job: Job? = null
@@ -159,9 +160,9 @@ object AppUpdate {
     fun phaseOf(rel: AppRelease) = if (release?.version == rel.version) phase else Phase.IDLE
 
     /** 打开 App 时：上次下好还没装的接着用；清掉用不上的安装包 */
-    fun attach(ctx: Context) {
+    fun attach(ctx: Application) {
         if (::app.isInitialized) return
-        app = ctx.applicationContext
+        app = ctx
         val current = version()
         val rel = runCatching { AppRelease.of(JSONObject(prefs.getString(READY, "").orEmpty())) }.getOrNull()
         val f = rel?.let { File(dir, it.name) }
@@ -186,7 +187,7 @@ object AppUpdate {
 
     private fun version() = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull().orEmpty()
 
-    private fun newer(a: String, b: String): Boolean {
+    internal fun newer(a: String, b: String): Boolean {
         val x = a.split('.').map { it.toIntOrNull() ?: 0 }
         val y = b.split('.').map { it.toIntOrNull() ?: 0 }
         for (i in 0 until maxOf(x.size, y.size)) {
@@ -319,7 +320,7 @@ object AppUpdate {
 
     /** 安装时手机会把软件关掉：有没做完的就返回要提醒用户的话（视频、评论、上传不保存，重开就没有了；网盘、种子的还能接着下） */
     fun interrupts(): String {
-        val videos = DownloadRepo.tasks.count { it.active || it.status == "paused" }
+        val videos = DownloadRepo.tasks.count { it.active || it.status == TaskStatus.PAUSED }
         return when {
             videos > 0 -> "还有 $videos 个视频没下完。安装时软件会关掉，它们要重新下载，建议下完再装。"
             commenting() -> "评论还没抓完。安装时软件会关掉，要重新抓，建议抓完再装。"

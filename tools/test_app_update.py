@@ -68,6 +68,22 @@ class ParseRelease(unittest.TestCase):
     def test_no_digest(self):
         self.assertEqual(app_update.parse_release(release(digest=None), 'windows', '1.0')['digest'], '')
 
+    def test_malformed_digest_is_missing(self):
+        for digest in ('sha256:BAD', 'sha256:' + 'z' * 64, 'sha256:' + '0' * 65, 123):
+            with self.subTest(digest=digest):
+                rel = app_update.parse_release(release(digest=digest), 'windows', '1.0')
+                self.assertEqual((rel['digest'], rel['zip_digest']), ('', ''))
+
+    def test_mirror_uses_digest_for_its_asset(self):
+        data = release()
+        for item in data['assets']:
+            if item['name'].endswith('.zip'):
+                item['digest'] = None
+        info = app_update.parse_release(data, 'windows', '1.0')
+        self.assertTrue(info['digest'])
+        self.assertEqual(info.get('zip_digest'), '')
+        self.assertEqual(app_update.parse_release(release(), 'windows', '1.0')['zip_digest'], 'ab' * 32)
+
     def test_mirror(self):
         """镜像的地址 = 根地址 + 附件的文件名（镜像上的文件和 GitHub 上的同名）"""
         rel = app_update.parse_release(release(), 'windows', '2.4.1')
@@ -157,6 +173,7 @@ class DownloadInstaller(unittest.TestCase):
         cls.connect.set()
         cls.rest.set()
         cls.srv.shutdown()
+        cls.srv.server_close()
 
     def start(self, path, folder, cancelled=None):
         """在后台下载；返回 (线程, 结果列表)"""

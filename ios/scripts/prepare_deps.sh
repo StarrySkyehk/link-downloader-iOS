@@ -53,17 +53,20 @@ ls -la "$VENDOR_DIR/Python.xcframework"
 
 echo "==> Step 2: Syncing shared Python core (app/ -> Generated/pycore/app)..."
 rm -rf "$PYCORE_DIR"
-mkdir -p "$PYCORE_DIR/app/fonts"
+mkdir -p "$PYCORE_DIR/app/core" "$PYCORE_DIR/app/fonts"
 CORE_FILES=(
-  __init__.py core.py extractors.py collection.py bilibili.py danmaku.py config.py
-  explain.py login_check.py history.py details.py fastdl.py fastfd.py fragfix.py
-  clip.py bili_lists.py core_update.py app_update.py gdrive.py cloud_guide.py
-  secure_store.py runtime_update.py page_sniff.py sniffer.py browser.py
-  motion_photo.py comments.py comment_page.py help_guide.py
+  __init__.py app_update.py bili_lists.py bilibili.py browser.py clip.py
+  cloud_guide.py collection.py comment_page.py comments.py config.py
+  core_update.py danmaku.py details.py explain.py extractors.py fastdl.py
+  fastfd.py ffdl.py ffmpeg_runner.py ffprog.py fmt.py fragfix.py fsutil.py
+  gdrive.py gif.py help_guide.py history.py login_check.py logsafe.py
+  motion_photo.py page_sniff.py proc_job.py render_files.py runtime_update.py
+  secure_store.py site_login.py sniffer.py task_files.py
 )
 for f in "${CORE_FILES[@]}"; do
   cp "$ROOT_DIR/app/$f" "$PYCORE_DIR/app/$f"
 done
+cp "$ROOT_DIR/app/core/"*.py "$PYCORE_DIR/app/core/"
 cp "$ROOT_DIR/app/fonts/VDSans-Regular.ttf" \
    "$ROOT_DIR/app/fonts/VDSans-SemiBold.ttf" \
    "$ROOT_DIR/app/fonts/VDSerif-Regular.ttf" \

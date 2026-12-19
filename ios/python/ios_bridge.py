@@ -181,7 +181,9 @@ def set_codec_pref(pref):
 
 
 def _is_aac(a):
-    return (a.get('acodec') or '').lower().startswith('mp4a') or a.get('ext') == 'm4a'
+    """没写编码的（HLS 里单独放的声音）当成 AAC：绝大多数都是"""
+    c = (a.get('acodec') or '').lower()
+    return c.startswith('mp4a') or a.get('ext') == 'm4a' or (not c and _core._is_audio(a))
 
 
 def _media_container_for(fam, w, h, fps, hdr):
@@ -215,7 +217,7 @@ def _phone_formats(info):
 
 
 def _phone_options(info):
-    """iOS 版的清晰度列表：MP4 容器配 AAC 音轨，过滤掉需要 ffmpeg 转换的选项（GIF 由 Swift GifMaker 制作）。"""
+    """iOS 版的清晰度列表：MP4 容器配 AAC 音轨，过滤掉需要 ffmpeg 转换的选项（GIF 由 Swift GifMaker 制作，M4A 由 AVAssetExportSession 提取）。"""
     core = _core
     info = _phone_formats(info)
     formats = info.get('formats') or []
@@ -241,9 +243,9 @@ _GALLERY_SAVE = {'gallery+live': '图片 + 视频', 'gallery+motion': '实况照
 
 
 def _usable(info, opt):
-    """iOS 端能处理的选项：不需要 ffmpeg 转换（转 GIF 由 Swift GifMaker 做），且两条流都能被系统合并。"""
+    """iOS 端能处理的选项：不需要 ffmpeg 转换（转 GIF 由 Swift GifMaker 做，提取音轨由 AVAssetExportSession 做），且两条流都能被系统合并。"""
     if opt.convert:
-        return opt.convert == 'gif'
+        return opt.convert in ('gif', 'm4a')
     if len(opt.streams) == 1:
         return True
     fmts = {f.get('format_id'): f for f in info.get('formats') or []}
@@ -306,10 +308,17 @@ def parse(url, probe=True, token=0):
         msg, raw = plain_fn(e, url)
         why, raw_info = explain.explain(url, core.parse_message(msg, raw), raw, s, _login_saved, _print), None
         if why.act == explain.SNIFF:
-            raw_info, drm, title = _sniff_page(url, opts) if url.startswith(('http://', 'https://')) else (None, False, '')
-            if raw_info is None:
-                why = (explain.nothing_found(url, s, _login_saved, _print, drm=drm, title=title) if msg.startswith('暂不支持') or title else
-                       explain.explain(url, core.parse_message(msg, raw), raw, s, _login_saved, _print, looked=True))
+            from app import page_sniff
+            try:
+                raw_info, drm, title = _sniff_page(url, opts, again) if url.startswith(('http://', 'https://')) else (None, False, '')
+            except page_sniff.AudioOnly:
+                why = explain.Why(page_sniff.AUDIO_NOTE)
+            except InterruptedError:
+                return json.dumps({'error': '已停止'}, ensure_ascii=False)
+            else:
+                if raw_info is None:
+                    why = (explain.nothing_found(url, s, _login_saved, _print, drm=drm, title=title) if msg.startswith('暂不支持') or title else
+                           explain.explain(url, core.parse_message(msg, raw), raw, s, _login_saved, _print, looked=True))
         if raw_info is None:
             return json.dumps(_failed(why, raw, logger), ensure_ascii=False)
     if raw_info.get('_type') == 'playlist':
@@ -483,33 +492,49 @@ def _video_result(info, url, s, logger, probe=True):
         'images': [[it['i'], it['thumb'], it['live'], it['url']] for it in core.gallery_items(info)]
         if core.is_gallery(info) else [],
         'options': [{'label': o.label, 'tag': o.tag, 'kind': o.kind, 'size': o.size, 'res': o.res,
+                     'preview': bool(getattr(o, 'preview', False)),
                      'streams': len(o.streams), 'save': _GALLERY_SAVE.get(o.format, '')} for o in options],
     }
 
 
-def _sniff_page(url, opts):
+def _sniff_page(url, opts, again=None):
     from app import page_sniff
-    title, locked = '', False
-    for look in (lambda: (*page_sniff.sniff_static(url, log=_print), False),
-                 lambda: page_sniff.from_browser(_page_watch(url), url, _print) if _page_watch else ('', [], False)):
+    title, locked, audio = '', False, False
+
+    def stopped():
+        return again is not None and not again('正在从网页里找视频…')
+
+    for look in (lambda: (*page_sniff.sniff_static(url, log=_print, stopped=stopped), False),
+                 lambda: page_sniff.from_browser(_page_watch(url), url, _print, stopped=stopped) if _page_watch else ('', [], False)):
+        if stopped():
+            raise InterruptedError
         try:
             name, found, drm = look()
         except Exception as e:  # noqa: BLE001
             print(f'网页嗅探：{str(e)[:200]}')
             continue
+        if stopped():
+            raise InterruptedError
         info = _first_video(found, name or title, opts)
         if info is not None:
             return info, False, name
-        title, locked = name or title, drm or bool(found) and all(r.protected for r in found)
+        title = name or title
+        locked = locked or drm or any(r.protected for r in found)
+        audio = audio or page_sniff.audio_only(found)
+    if audio and not locked:
+        raise page_sniff.AudioOnly(page_sniff.AUDIO_NOTE)
     return None, locked, title
 
 
 def _first_video(found, title, opts):
-    from app import page_sniff
+    from app import page_sniff, sniffer
     cands = [r for r in page_sniff.ordered(found) if not r.protected and not r.small]
     cands.sort(key=lambda r: r.codec == 'H.265')
     core = _core
+    first = source = None
     for res in cands[:3]:
+        if first and (res.kind != 'file' or not res.heights or sniffer.media_group(res.url) != source):
+            continue
         o = dict(opts, http_headers=dict(res.headers))
         o.pop('extract_flat', None)
         try:
@@ -522,8 +547,20 @@ def _first_video(found, title, opts):
         info = dict(info, title=title or res.host, id=res.stable_id(), webpage_url=res.page_url,
                     extractor_key='Generic')
         core._apply_sniff_hint(info, {'codec': res.codec, 'height': res.heights[0] if len(res.heights) == 1 else 0})
-        return info
-    return None
+        formats = info.get('formats') or []
+        if formats and all(f.get('vcodec') == 'none' for f in formats):
+            res.mime = 'audio/unknown'
+            continue
+        if res.kind != 'file' or not res.heights or len(formats) != 1 or formats[0].get('fragments'):
+            if not first:
+                return info
+            continue
+        height = res.heights[0]
+        if not first:
+            first, source = info, sniffer.media_group(res.url)
+        elif not any(f.get('height') == height for f in first['formats']):
+            first['formats'].append(dict(formats[0], format_id=f'sniff-{height}'))
+    return first
 
 
 def collection_entries(key):
@@ -649,7 +686,8 @@ def download(key, index, out_dir, token, want_subs=True, pick=''):
                            'count': len(info.get('vd_gallery') or []),
                            'images': len(chosen) if chosen else len(info.get('vd_gallery') or [])},
                           ensure_ascii=False)
-    cands = [opt] + _fallback_options(options, opt)
+    from app import fastdl
+    cands = [opt] if info.get('extractor_key') == 'DouyinShare' else [opt] + _fallback_options(options, opt)
     left = _halfway.pop(out_dir, None)
     i, frag = left if left and _half_done(out_dir) else (0, core.fragfix.FragState())
     first_error = None
@@ -667,13 +705,15 @@ def download(key, index, out_dir, token, want_subs=True, pick=''):
         except _Cancelled:
             _halfway[out_dir] = i, frag
             return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
+        except fastdl.ChangedPart:
+            return json.dumps({'error': '原来的进度无法核实，请确认后重新下载。', 'restart': True}, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
             now = time.monotonic()
             if callback.top > got:
                 idle = 0 if callback.top else idle
                 got, tries, stuck, since = callback.top, 0, 0, now
             why = None
-            if _EXPIRED_RE.search(str(e)) and not idle and reparsed < 20:
+            if (isinstance(e, fastdl.ChangedStream) or _EXPIRED_RE.search(str(e))) and not idle and reparsed < 20:
                 callback.say('下载地址过期，重新解析')
                 try:
                     new = _refresh_info(key, cand, callback, True)
@@ -730,11 +770,11 @@ def download(key, index, out_dir, token, want_subs=True, pick=''):
                 if f.lower().endswith('.mp4'):
                     extractors.fix_mp4_ctts(f)
         subs = _download_subs(info, cand, out_dir, callback, sum(os.path.getsize(f) for f in files)) if want_subs and cand.kind == 'video' else []
-        ext = os.path.splitext(files[0])[1].lstrip('.') if len(files) == 1 else _merged_ext(info, cand)
+        ext = os.path.splitext(files[0].removesuffix('.part'))[1].lstrip('.') if len(files) == 1 else _merged_ext(info, cand)
         return json.dumps({'files': files, 'subs': subs, 'title': info.get('title') or info.get('id'),
                            'tag': cand.tag, 'index': options.index(cand),
                            'fallback': opt.tag if cand is not opt else '', 'note': frag.note(info.get('duration')),
-                           'ext': ext or 'mp4', 'nodes': nodes,
+                           'ext': ext or 'mp4', 'nodes': nodes, 'extractAudio': cand.convert == 'm4a',
                            **({'gif': cand.limit} if cand.convert == 'gif' else {})}, ensure_ascii=False)
     return json.dumps({'error': core.friendly_error(first_error, info.get('webpage_url'))[0]}, ensure_ascii=False)
 
@@ -1737,12 +1777,21 @@ def _register_jsc_provider():
 
 def core_info():
     from app import core_update as cu
+    if _core_override:
+        _core.yt()
+    active = cu.override_active()
+    warning = ''
+    if not active:
+        if _core_override:
+            warning = '更新的解析内核未通过自检，已自动回到内置版。可以重新检查更新。'
+        elif _core_override_error[0]:
+            warning = '更新的解析内核未能启用，已使用内置版。可以重新检查更新。'
     return json.dumps({
         'version': cu.current_version(block=False),
         'bundled': cu.bundled_version() or '',
-        'downloaded': cu.override_version() or '',
-        'active': bool(_core_override),
-        'error': _core_override_error[0],
+        'downloaded': (cu.override_version() if active else cu.pending_version()) or '',
+        'active': active,
+        'error': warning,
     })
 
 

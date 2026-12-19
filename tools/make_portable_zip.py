@@ -1,9 +1,9 @@
-"""打包.bat 的最后一步：把 dist\\链接解析下载器 打成免安装版 zip（dist\\installer\\LinkDownloader-版本-windows.zip）。
+"""免安装版 zip。新打包流程由 build_release.py 调用 find_personal 和 make_zip。
 
 zip 里只能有程序文件。设置、登录信息、下载历史、日志、头像这类个人数据从 2.1 起都放在 %APPDATA%\\VideoDownloader，
 程序文件夹里本来不该有；万一有（比如手动拷进去过），这里会列出来并且不生成 zip，免得发布出去。
 
-用法：.venv\\Scripts\\python.exe tools\\make_portable_zip.py
+用法：.venv\\Scripts\\python.exe tools\\make_portable_zip.py --dist <本次打包目录>
 """
 import os
 import re
@@ -54,8 +54,22 @@ def make_zip(folder, out_path):
     os.replace(tmp, out_path)
 
 
+def output_root(args):
+    if '--dist' in args:
+        index = args.index('--dist') + 1
+        if index < len(args):
+            folder = os.path.abspath(args[index])
+            return os.path.dirname(folder) if os.path.basename(folder).lower() == 'installer' else folder
+        raise SystemExit('--dist 后面需要本次打包目录')
+    old = os.path.join(ROOT, 'dist')
+    if os.path.isdir(old) and any(re.fullmatch('[0-9a-f]{8}-.+', f) for f in os.listdir(old)):
+        raise SystemExit('有多次打包的目录，请用 --dist 指定打包脚本打印的路径')
+    return old
+
+
 def main():
-    folder = os.path.join(ROOT, 'dist', FOLDER_NAME)
+    out_dir = output_root(sys.argv[1:])
+    folder = os.path.join(out_dir, FOLDER_NAME)
     if not os.path.isfile(os.path.join(folder, EXE_NAME)):
         print(f'没有找到 {folder}\\{EXE_NAME}：先打包')
         return 1
@@ -68,7 +82,10 @@ def main():
         for h in hits:
             print('  ' + h)
         return 1
-    out = os.path.join(ROOT, 'dist', 'installer', f'LinkDownloader-{version()}-windows.zip')
+    out = os.path.join(out_dir, 'installer', f'LinkDownloader-{version()}-windows.zip')
+    if os.path.lexists(out) or os.path.lexists(out + '.tmp'):
+        print('已有同名压缩包或临时文件，未覆盖')
+        return 1
     make_zip(folder, out)
     print(f'免安装版：{os.path.relpath(out, ROOT)}（{os.path.getsize(out) / 1048576:.0f} MB）')
     return 0

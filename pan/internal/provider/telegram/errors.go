@@ -11,15 +11,17 @@ import (
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/tgerr"
+
+	"pandl/internal/problem"
 )
 
 var (
 	// ErrNotLoggedIn 表示还没有登录 Telegram（或登录已失效）。
-	ErrNotLoggedIn = errors.New("请先登录 Telegram")
+	ErrNotLoggedIn = problem.With(problem.Login, errors.New("请先登录 Telegram"))
 	// ErrNoAPI 表示没有可用的 api_id / api_hash。
-	ErrNoAPI = errors.New("还没有设置 Telegram 的 API ID（在登录窗口的「API 凭据」里填写）")
-	// ErrSessionExpired 表示打开的频道太久没用、已经丢弃（界面看到「过期」两个字会重新打开）。
-	ErrSessionExpired = errors.New("解析结果过期了，请重新打开频道")
+	ErrNoAPI = problem.With(problem.API, errors.New("还没有设置 Telegram 的 API ID（在登录窗口的「API 凭据」里填写）"))
+	// ErrSessionExpired 表示打开的频道太久没用、已经丢弃（界面按 session_expired 重新打开）。
+	ErrSessionExpired = problem.With(problem.Session, errors.New("解析结果过期了，请重新打开频道"))
 )
 
 // 常见错误 → 中文说明
@@ -90,16 +92,22 @@ func friendly(err error) error {
 		return &friendlyError{msg: "操作太频繁，Telegram 要求等" + humanWait(d) + "后再试", err: err}
 	}
 	if rpc, ok := tgerr.As(err); ok {
+		switch rpc.Type {
+		case "AUTH_KEY_UNREGISTERED", "SESSION_REVOKED", "SESSION_EXPIRED":
+			err = problem.With(problem.LoginExpired, err)
+		case "API_ID_INVALID", "CONNECTION_API_ID_INVALID", "API_ID_PUBLISHED_FLOOD":
+			err = problem.With(problem.API, err)
+		}
 		if msg, ok := rpcMessages[rpc.Type]; ok {
 			return &friendlyError{msg: msg, err: err}
 		}
 		if strings.HasPrefix(rpc.Type, "AUTH_KEY_DROP") {
-			return &friendlyError{msg: rpcMessages["AUTH_KEY_UNREGISTERED"], err: err}
+			return &friendlyError{msg: rpcMessages["AUTH_KEY_UNREGISTERED"], err: problem.With(problem.LoginExpired, err)}
 		}
 		return &friendlyError{msg: fmt.Sprintf("Telegram 返回错误：%s（%d）", rpc.Type, rpc.Code), err: err}
 	}
 	if telegram.IsAuthLost(err) {
-		return &friendlyError{msg: rpcMessages["AUTH_KEY_UNREGISTERED"], err: err}
+		return &friendlyError{msg: rpcMessages["AUTH_KEY_UNREGISTERED"], err: problem.With(problem.LoginExpired, err)}
 	}
 	if errors.Is(err, context.DeadlineExceeded) || isNetErr(err) {
 		return &friendlyError{msg: "连不上 Telegram，请检查网络（国内需要代理，可在 设置 → 网络 里填写）", err: err}

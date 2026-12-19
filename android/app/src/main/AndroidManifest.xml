@@ -31,7 +31,7 @@
     </queries>
 
     <application
-        android:name="com.chaquo.python.android.PyApplication"
+        android:name=".LinkApplication"
         android:label="链接解析下载器"
         android:allowBackup="false"
         android:fullBackupContent="false"
@@ -58,6 +58,11 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
             <!-- 点网页里的磁力链接（或包着它的迅雷链接）、在文件管理里点种子文件：可以选本应用打开（BT 下载） -->
+            <intent-filter android:label="查看分享文件">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="text/plain" />
+            </intent-filter>
             <intent-filter android:label="BT 下载">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

@@ -70,6 +70,9 @@ if __name__ == '__main__':
         instance = SingleInstance()
         try:
             if instance.primary:
+                from app import logsafe
+                from app.config import DATA
+                logsafe.enable_crash_log(DATA)
                 from app.gui import run
                 run(instance)
         finally:

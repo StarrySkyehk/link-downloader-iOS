@@ -5,17 +5,10 @@
 """
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
+from .ui_kit import selectable_label as _label
 from .cloud_guide import FAQ, INTRO, STEPS
-
-def _label(text, name, wrap=True):
-    lab = QLabel(text)
-    lab.setObjectName(name)
-    lab.setWordWrap(wrap)
-    lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    return lab
-
 
 class CloudHelpDialog(QDialog):
     def __init__(self, parent, notify=None):
@@ -23,7 +16,7 @@ class CloudHelpDialog(QDialog):
         self.notify = notify or (lambda text, kind='info': None)
         self.setWindowTitle('谷歌云盘 · 使用教程')
         self.resize(720, 760)
-        from .gui import scroll_area
+        from .ui_kit import scroll_area
         body = QWidget()
         v = QVBoxLayout(body)
         v.setContentsMargins(28, 22, 28, 24)

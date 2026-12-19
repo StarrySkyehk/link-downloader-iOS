@@ -182,6 +182,8 @@ class SniffCard(Card):
             head = f'正在读取网页 · {name}'
         elif state == 'running':
             head = f'正在查找（已找到 {n} 个）· {name}' if n else f'正在查找 · {name}'
+        elif sn and page_sniff.audio_only(sn.resources) and not self.cancelled and not sn.drm:
+            head = page_sniff.AUDIO_NOTE
         elif self.why is not None:
             head = self.why.head
         elif state == 'failed':
@@ -196,7 +198,7 @@ class SniffCard(Card):
         self.login_btn.setVisible(act in (explain.MAYBE, explain.AGAIN, explain.LOGIN))
         self.login_btn.setText('重新登录' if act == explain.AGAIN else '登录这个网站')
         tips = {'starting': '正在读取网页源码，找里面写着的视频地址…',
-                'running': '网页源码里没有直接写视频地址：正在后台打开这个网页并自动播放，找播放器请求的视频地址'
+                'running': '正在后台打开这个网页并自动播放，等播放器加载正片'
                            '（不会弹出窗口，最多半分钟）…'}
         self.tip.setText(tips.get(state, ''))
         self.tip.setVisible(state in tips and ui.tips_on())
@@ -214,7 +216,7 @@ class SniffCard(Card):
             note = self.why.body
         elif sn and (sn.drm or any(r.protected for r in res)):
             note = '这个页面的视频加了密（DRM 版权保护），下不了。'
-        elif state in ('stopped', 'failed') and not res:
+        elif state in ('stopped', 'failed') and not res and not (sn and page_sniff.audio_only(sn.resources)):
             note = '已停止。' if self.cancelled else '没有找到视频。'
         self.note.setText(note)
         self.note.setVisible(bool(note))
@@ -278,13 +280,13 @@ class SniffMixin:
 
         def work():
             try:
-                title, found = page_sniff.sniff_static(url, cookies=self._sniff_cookies(url), log=log)
+                title, found = page_sniff.sniff_static(url, cookies=self._sniff_cookies(url), log=log, stopped=lambda: card.cancelled)
             except page_sniff.SniffError as e:
                 title, found, err = '', [], str(e)
             else:
                 err = ''
             card.sn = _Found(title, found)
-            if found or card.cancelled:
+            if page_sniff.has_main(found) or card.cancelled or found and not browser.available():
                 emit(lambda: card.set_state('stopped'))
                 return
             if not browser.available():
@@ -299,7 +301,12 @@ class SniffMixin:
                                                        stopped=lambda: card.cancelled, log=log,
                                                        _attach=lambda s: setattr(card, 'sn', s))
                 card.cookies = cookies
-                if not [r for r in sn.resources if not r.protected]:
+                if card.cancelled:
+                    emit(lambda: card.set_state('stopped'))
+                    return
+                keys = {r.key for r in sn.resources}
+                sn.resources.extend(r for r in found if r.key not in keys)
+                if not page_sniff.audio_only(sn.resources) and not [r for r in sn.resources if not r.protected]:
                     nothing(drm=bool(sn.drm or sn.resources), title=sn.title)
                 emit(lambda: card.set_state('stopped'))
             except Exception as e:  # noqa: BLE001

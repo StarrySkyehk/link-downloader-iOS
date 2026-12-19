@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -104,28 +103,24 @@ func Open(path string, prot Protector) (*Store, error) {
 		prot = DefaultProtector()
 	}
 	s := &Store{path: path, prot: prot, accounts: map[string]Account{}, expired: map[string]bool{}}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return s, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	text := strings.TrimSpace(string(data))
-	if !strings.HasPrefix(text, fileMagic) {
-		return s, fmt.Errorf("账号文件格式不对，已忽略")
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(text, fileMagic))
-	if err != nil {
-		return s, fmt.Errorf("账号文件损坏，已忽略")
-	}
-	plain, err := prot.Unprotect(raw)
-	if err != nil {
-		return s, fmt.Errorf("账号文件无法解密（可能是换了电脑或 Windows 用户），需要重新登录")
-	}
 	var list []Account
-	if err := json.Unmarshal(plain, &list); err != nil {
-		return s, fmt.Errorf("账号文件损坏，已忽略")
+	if err := ReadLogin(path, fileMagic, "网盘登录信息", prot, func(plain []byte) bool {
+		if json.Unmarshal(plain, &list) != nil || list == nil {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, a := range list {
+			if a.Provider == "" || seen[a.Provider] {
+				return false
+			}
+			seen[a.Provider] = true
+		}
+		return true
+	}); err != nil {
+		if errors.Is(err, ErrPreserved) {
+			return s, err
+		}
+		return nil, err
 	}
 	for _, a := range list {
 		s.accounts[a.Provider] = a
@@ -208,6 +203,9 @@ func (s *Store) Delete(provider string) error {
 }
 
 func (s *Store) saveLocked() error {
+	if s.prot == nil {
+		return nil
+	} // 无平台密钥的库调用仅保存在内存里
 	list := make([]Account, 0, len(s.accounts))
 	for _, a := range s.accounts {
 		list = append(list, a)

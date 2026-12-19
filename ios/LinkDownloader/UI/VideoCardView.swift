@@ -219,7 +219,8 @@ struct VideoCardView: View {
                             }
                         } label: {
                             let sz = opt.sizeText.isEmpty ? "" : " · \(opt.sizeText)"
-                            let txt = (opt.locked ? "🔒 " : "") + "\(opt.label)\(sz)"
+                            let prev = opt.preview ? " · 预览" : ""
+                            let txt = (opt.locked ? "🔒 " : "") + "\(opt.label)\(prev)\(sz)"
                             if opt.index == item.selected {
                                 Label(txt, systemImage: "checkmark")
                             } else {
@@ -236,6 +237,9 @@ struct VideoCardView: View {
                             .font(typo.sans(13.5, weight: .medium))
                             .foregroundColor(P.text)
                             .lineLimit(1)
+                        if currentOpt.preview {
+                            PlatformTag(text: "预览", color: P.accent, bg: P.tintAccent)
+                        }
                         if !currentOpt.sizeText.isEmpty {
                             Text("· \(currentOpt.sizeText)")
                                 .font(typo.sans(12.5))

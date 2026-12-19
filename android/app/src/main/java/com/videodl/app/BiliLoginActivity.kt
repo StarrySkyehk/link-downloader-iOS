@@ -60,6 +60,10 @@ class BiliLoginActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppInit.login(this) { openLogin() }
+    }
+
+    private fun openLogin() {
         CookieManager.getInstance().setAcceptCookie(true)
         val mode = getSharedPreferences("settings", MODE_PRIVATE).getString("theme", "system") ?: "system"
         setContent {

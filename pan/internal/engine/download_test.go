@@ -342,6 +342,45 @@ func TestRetryOnDroppedConnections(t *testing.T) {
 	checkFile(t, path, ts.data)
 }
 
+func TestRejectShiftedResume(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "one.pandl")
+	other := filepath.Join(dir, "one.mp4")
+	for _, p := range []string{path, other} {
+		if err := os.WriteFile(p, []byte("ABCD...."), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wrong atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Range") {
+		case "bytes=0-0":
+			w.Header().Set("Content-Range", "bytes 0-0/8")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "A")
+		case "bytes=4-7":
+			wrong.Add(1)
+			w.Header().Set("Content-Range", "bytes 3-6/8")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "DEFG")
+		default:
+			t.Errorf("unexpected range: %s", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	st := State{Size: 8, Started: true, Segments: []Segment{{Start: 0, End: 8, Done: 4}}}
+	d := New(Options{Path: path, Conns: 1, MaxRetries: 1, Client: testClient(t)}, staticSource(srv.URL, -1), st)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	err := d.Run(ctx)
+	if err == nil || !strings.Contains(err.Error(), "范围不对") || wrong.Load() == 0 || d.Downloaded() != 4 {
+		t.Fatalf("错位续传未拦住，已写 %d 请求 %d 错误 %v", d.Downloaded(), wrong.Load(), err)
+	}
+	checkFile(t, path, []byte("ABCD...."))
+	checkFile(t, other, []byte("ABCD...."))
+}
+
 func TestPauseAndResume(t *testing.T) {
 	// 每条连接约 1.6MB/s，4 条连接下完 8MB 约需 1.3 秒，400ms 时一定还没下完
 	ts := &testServer{data: randomData(t, 8<<20), slow: 20 * time.Millisecond}

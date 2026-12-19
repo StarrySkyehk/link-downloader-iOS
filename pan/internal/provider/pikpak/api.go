@@ -26,6 +26,7 @@ import (
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
+	"pandl/internal/problem"
 )
 
 // 接口地址（测试时替换）。.net 是官方的备用域名，.com 连不上时换它。
@@ -222,7 +223,7 @@ func (c *client) captcha(ctx context.Context, old string) (string, error) {
 			continue
 		}
 		if err == nil {
-			err = errors.New("PikPak 要求人机验证（网络环境被风控了）：换个代理节点，过一会儿再试")
+			err = problem.With(problem.Proxy, errors.New("PikPak 要求人机验证（网络环境被风控了）：换个代理节点，过一会儿再试"))
 		}
 		return "", err
 	}

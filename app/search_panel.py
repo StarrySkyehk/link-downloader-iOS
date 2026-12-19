@@ -88,7 +88,7 @@ class SearchPanel(ui.Overlay):
         self.list = QVBoxLayout(body)
         self.list.setContentsMargins(0, 6, 0, 6)
         self.list.setSpacing(0)
-        from .gui import scroll_area
+        from .ui_kit import scroll_area
         self.scroll = scroll_area(body)
         v.addWidget(self.scroll, 1)
         self.timer = QTimer(self)

@@ -17,6 +17,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -207,8 +211,20 @@ private fun TagLine(name: String, info: @Composable () -> String) {
 }
 
 @Composable
+internal fun RepeatBatchDialog(batch: String, title: String, close: () -> Unit, repeat: (String) -> Unit) {
+    if (batch.isEmpty()) return
+    AlertDialog(onDismissRequest = close, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
+        title = { Text("这批文件已经加入下载列表", color = P.text, fontSize = 18.sp) },
+        text = { Text("「$title」可以在「下载」页查看进度、继续或重试。再下一份会新建任务，原任务和文件都会保留。",
+            color = P.text2, fontSize = 14.sp, lineHeight = 21.sp) },
+        confirmButton = { TextButton(onClick = { close(); repeat(batch) }) { Text("再下一份", color = P.accent) } },
+        dismissButton = { TextButton(onClick = close) { Text("取消", color = P.text2) } })
+}
+
+@Composable
 private fun PanShareBody(s: PanShare, vm: MainViewModel) {
     val pan = vm.pan
+    RepeatBatchDialog(s.repeatBatch, s.title, { s.repeatBatch = "" }) { pan.download(s, it) }
     if (s.note.isNotEmpty()) {
         Row(Modifier.fillMaxWidth().padding(top = 10.dp)) {
             LIcon(LineIcons.Alert, P.warn, 15.dp, Modifier.padding(top = 2.dp))
@@ -287,7 +303,7 @@ private fun PanShareBody(s: PanShare, vm: MainViewModel) {
         Text(if (s.adding) s.addNote else "", fontSize = 12.sp, color = P.brand, maxLines = 2, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f))
         Spacer(Modifier.width(6.dp))
-        PrimaryButton("下载", icon = LineIcons.Download, enabled = picked.isNotEmpty() && !s.adding && s.note.isEmpty()) {
+        PrimaryButton("下载", icon = LineIcons.Download, enabled = picked.isNotEmpty() && !s.adding && s.note.isEmpty() && !s.stageBlocked) {
             pan.download(s)
         }
     }
@@ -323,6 +339,7 @@ private fun PanTreeRow(s: PanShare, n: PanNode, vm: MainViewModel) {
         Spacer(Modifier.width(6.dp))
         val info = when {         // 右边那一列：文件大小 / 文件夹的读取进度
             n.loading -> n.loadNote.ifEmpty { "读取中…" }
+            n.loadNote.isNotEmpty() -> n.loadNote
             n.isDir && n.loaded && n.children.isEmpty() -> "空文件夹"
             n.isDir -> ""
             else -> fmtSize(n.size)
@@ -343,8 +360,12 @@ private fun PanTreeRow(s: PanShare, n: PanNode, vm: MainViewModel) {
 // ================================================================ 下载进度
 
 @Composable
-private fun batchStatus(st: BatchStats): Pair<String, Color> = when {
-    st.total == 0 -> (if (PanEngine.alive) "任务已删除" else "等待中") to P.text3
+private fun batchStatus(b: PanBatch, st: BatchStats): Pair<String, Color> = when {
+    b.removal.waiting -> "正在移除" to P.text3
+    st.listFailed -> "任务列表读取失败" to P.err
+    b.removal.failed && st.total == 0 -> "未确认移除，请重试" to P.err
+    st.waitingForList(b.taskIds.size, PanEngine.alive, PanEngine.tasksLoaded) -> "等待中" to P.text3
+    st.total == 0 -> "任务已删除" to P.text3
     st.active > 0 -> ("${(st.progress * 100).toInt()}%" + if (st.phase.isNotEmpty() && !longPhase(st)) " · ${st.phase}" else "") to P.brand
     st.failed > 0 -> (if (st.total > 1) "${st.failed} 个文件失败" else "下载失败") to P.err
     st.paused > 0 && st.heldByNet > 0 -> "已暂停 · 等连上 Wi-Fi" to P.warn
@@ -380,7 +401,7 @@ fun PanBatchLine(b: PanBatch, vm: MainViewModel) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(P.border))
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val (status, color) = batchStatus(st)
+            val (status, color) = batchStatus(b, st)
             // 一行放得下就一行；放不下时（字体大、状态文字长）大小和速度换到下一行，状态文字完整显示
             FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(status, fontSize = 13.sp, lineHeight = 18.sp, color = color)
@@ -400,6 +421,9 @@ fun PanBatchLine(b: PanBatch, vm: MainViewModel) {
 private fun BatchReason(b: PanBatch, st: BatchStats, vm: MainViewModel) {
     val text = if (st.active > 0) (if (longPhase(st)) st.phase else "") else if (st.failed > 0) st.error else ""
     if (text.isNotEmpty()) Text(text, fontSize = 13.sp, lineHeight = 18.sp, color = P.text2, modifier = Modifier.padding(top = 6.dp))
+    b.tasks().firstOrNull { it.notice.isNotBlank() }?.let {
+        Text(it.notice, fontSize = 13.sp, lineHeight = 18.sp, color = P.text2, modifier = Modifier.padding(top = 6.dp))
+    }
     if (st.active == 0 && st.needLogin) Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
         PrimaryButton("登录 ${b.name}", icon = LineIcons.User) { vm.pan.startLogin(b.provider) }
     }
@@ -408,6 +432,7 @@ private fun BatchReason(b: PanBatch, st: BatchStats, vm: MainViewModel) {
 @Composable
 private fun BatchPrimaryButton(b: PanBatch, st: BatchStats, vm: MainViewModel, ctx: Context) {
     when {
+        st.listFailed -> RoundIcon(LineIcons.Refresh, { PanEngine.retryIfNeeded() }, size = 32.dp, iconSize = 17.dp)
         st.active > 0 -> RoundIcon(LineIcons.Pause, { vm.pan.pause(b) }, size = 32.dp, iconSize = 17.dp)
         st.failed > 0 -> RoundIcon(LineIcons.Refresh, { vm.pan.resume(b) }, size = 32.dp, iconSize = 17.dp)
         st.paused > 0 -> RoundIcon(LineIcons.Play, { vm.pan.resume(b) }, size = 32.dp, iconSize = 17.dp)
@@ -416,7 +441,7 @@ private fun BatchPrimaryButton(b: PanBatch, st: BatchStats, vm: MainViewModel, c
 }
 
 private fun openBatch(b: PanBatch, ctx: Context, vm: MainViewModel) {
-    val done = b.tasks().filter { it.status == "completed" && it.filePath.isNotEmpty() }
+    val done = b.tasks().filter { it.status == TaskStatus.COMPLETED && it.filePath.isNotEmpty() }
     // BT 种子下下来常常是一个文件夹：打开系统的「下载」
     if (done.size == 1 && File(done[0].filePath).isFile) openPanFile(ctx, done[0].filePath, vm) else openDownloads(ctx, vm)
 }
@@ -426,8 +451,12 @@ private fun openBatch(b: PanBatch, ctx: Context, vm: MainViewModel) {
 fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
     val ctx = LocalContext.current
     val st = vm.pan.stats(b)
-    var showFiles by remember(b.id) { mutableStateOf(false) }
-    var confirm by remember(b.id) { mutableStateOf(false) }
+    var showFiles by rememberSaveable(b.id) { mutableStateOf(false) }
+    var page by rememberSaveable(b.id) { mutableIntStateOf(0) }
+    val filesState = key(b.id, page) { rememberLazyListState() }
+    // 移除会提交整批任务，重连期间不能按零星更新的文件数量确认。
+    val waiting = st.waitingForList(b.taskIds.size, PanEngine.alive, PanEngine.tasksLoaded)
+    var confirm by remember(b.id, waiting) { mutableStateOf(false) }
     CardBox(padding = 12.dp) {
         Row {
             ProviderTile(b.provider, 96.dp, 54.dp)
@@ -440,7 +469,7 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
         }
         Spacer(Modifier.height(10.dp))
         ProgressLine(st.progress, batchColor(st), height = 6.dp)
-        val (status, color) = batchStatus(st)
+        val (status, color) = batchStatus(b, st)
         Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(status, color = color, fontSize = 13.sp, lineHeight = 18.sp)
@@ -452,7 +481,7 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
                 cloud?.let { (t, col) -> Text(t, color = col, fontSize = 12.sp) }
                 // 「传到云盘」放在状态下面（和「移除」「打开」挤在一行时，状态文字会被挤成很窄的一条）
                 val cloudAction = when {
-                    vm.cloud.groups["batch:${b.id}"]?.state == "failed" -> Triple<String, Color, () -> Unit>("重传云盘", P.err, { vm.cloud.retry("batch:${b.id}") })
+                    vm.cloud.groups["batch:${b.id}"]?.state == TaskStatus.FAILED -> Triple<String, Color, () -> Unit>("重传云盘", P.err, { vm.cloud.retry("batch:${b.id}") })
                     vm.cloud.loggedIn && st.total > 0 && st.active == 0 && st.done > 0 && vm.cloud.groups["batch:${b.id}"] == null ->
                         Triple<String, Color, () -> Unit>("传到云盘", P.accent, { vm.cloud.uploadBatch(b) })
                     else -> null
@@ -462,8 +491,11 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
                         .clickable(onClick = go).padding(vertical = 4.dp))
                 }
             }
-            TextButton(onClick = { confirm = true }) { Text(if (st.active > 0) "删除" else "移除", color = P.text3) }
+            TextButton(onClick = { confirm = true }, enabled = !waiting) {
+                Text(if (st.active > 0) "删除" else "移除", color = if (waiting) P.text4 else P.text3)
+            }
             when {
+                st.listFailed -> OutlineButton("重试", icon = LineIcons.Refresh) { PanEngine.retryIfNeeded() }
                 st.active > 0 -> OutlineButton("暂停") { vm.pan.pause(b) }
                 st.failed > 0 -> OutlineButton("重试", icon = LineIcons.Refresh) { vm.pan.resume(b) }
                 st.paused > 0 -> OutlineButton("继续", icon = LineIcons.Play) { vm.pan.resume(b) }
@@ -471,16 +503,31 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
             }
         }
         BatchReason(b, st, vm)
-        if (st.total > 1) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { showFiles = !showFiles }
+        val many = st.total > 1
+        if (many) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { showFiles = !showFiles }
             .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (showFiles) "收起" else "查看每个文件", fontSize = 13.sp, color = P.text2)
             LIcon(if (showFiles) LineIcons.ChevronUp else LineIcons.ChevronDown, P.text3, 15.dp)
         }
-        if (showFiles) {
-            val order = mapOf("failed" to 0, "running" to 1, "queued" to 2, "paused" to 3, "completed" to 4)
-            val ts = b.tasks().sortedWith(compareBy({ order[it.status] ?: 5 }, { it.name }))
-            ts.take(100).forEach { t -> key(t.id) { PanFileRow(t, vm, ctx) } }
-            if (ts.size > 100) Text("…还有 ${ts.size - 100} 个文件", fontSize = 12.sp, color = P.text3)
+        if (showFiles && many) {
+            // 按入队顺序固定行，更新进度或重试时不跳到别的文件。
+            val tasks = b.tasks()
+            val last = tasks.lastIndex / PAN_PAGE_SIZE
+            val current = page.coerceIn(0, last)
+            if (last > 0) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { page = 0 }, enabled = current > 0) { Text("首页", fontSize = 12.sp) }
+                    RoundIcon(LineIcons.ChevronLeft, { page = current - 1 }, enabled = current > 0)
+                    Text("${current + 1} / ${last + 1}", fontSize = 12.sp, color = P.text2,
+                        modifier = Modifier.widthIn(max = 82.dp), maxLines = 1)
+                    RoundIcon(LineIcons.ChevronRight, { page = current + 1 }, enabled = current < last)
+                    TextButton(onClick = { page = last }, enabled = current < last) { Text("末页", fontSize = 12.sp) }
+                }
+            }
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 350.dp), state = filesState) {
+                items(panFilePage(tasks, current), key = { it.id }) { PanFileRow(it, vm, ctx) }
+            }
         }
     }
     if (confirm) {
@@ -511,19 +558,21 @@ private fun PanFileRow(t: PanTask, vm: MainViewModel, ctx: Context) {
             color = P.text2)
         Spacer(Modifier.width(6.dp))
         val (text, color) = when (t.status) {
-            "completed" -> "完成" to P.ok
-            "failed" -> "失败" to P.err
-            "running" -> (if (t.size > 0) "${(t.downloaded * 100 / t.size)}%" else "下载中") to P.brand
-            "paused" -> "已暂停" to P.text3
+            TaskStatus.COMPLETED -> "完成" to P.ok
+            TaskStatus.FAILED -> "失败" to P.err
+            TaskStatus.RUNNING -> (if (t.size > 0) "${(t.downloaded * 100 / t.size)}%" else "下载中") to P.brand
+            TaskStatus.PAUSED -> "已暂停" to P.text3
             else -> "等待中" to P.text3
         }
         Text(text, fontSize = 12.sp, color = color)
         when (t.status) {
-            "failed" -> RoundIcon(LineIcons.Refresh, { vm.pan.retryTask(t) }, size = 30.dp, iconSize = 15.dp)
-            "completed" -> RoundIcon(LineIcons.PlayCircle, { openPanFile(ctx, t.filePath, vm) }, size = 30.dp, iconSize = 16.dp)
+            TaskStatus.FAILED -> RoundIcon(LineIcons.Refresh, { vm.pan.retryTask(t) }, size = 30.dp, iconSize = 15.dp)
+            TaskStatus.COMPLETED -> RoundIcon(LineIcons.PlayCircle, { openPanFile(ctx, t.filePath, vm) }, size = 30.dp, iconSize = 16.dp)
         }
     }
-    if (t.status == "failed" && t.error.isNotEmpty()) Text(t.error, fontSize = 12.sp, lineHeight = 16.sp, color = P.err,
+    if (t.notice.isNotEmpty()) Text(t.notice, fontSize = 12.sp, lineHeight = 16.sp, color = P.text2,
+        modifier = Modifier.padding(start = 24.dp))
+    if (t.status == TaskStatus.FAILED && t.error.isNotEmpty()) Text(t.error, fontSize = 12.sp, lineHeight = 16.sp, color = P.err,
         modifier = Modifier.padding(start = 24.dp))
 }
 
@@ -600,7 +649,8 @@ fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
         AlertDialog(onDismissRequest = { token = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
             title = { Text("粘贴${l.name}登录凭证", color = P.text, fontSize = 18.sp) },
             text = {
-                Column {
+                FitAboveKeyboard()
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(help[l.provider] ?: "粘贴网页版的登录凭证。", fontSize = 13.sp, color = P.text3, lineHeight = 19.sp)
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(value, { value = it }, shape = RoundedCornerShape(12.dp), maxLines = 4)
@@ -659,6 +709,7 @@ fun PanCaptchaDialog(c: org.json.JSONObject, vm: MainViewModel) {
     AlertDialog(onDismissRequest = {}, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
         title = { Text("${name}需要输入验证码", color = P.text, fontSize = 18.sp) },
         text = {
+            FitAboveKeyboard()
             Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (c.optString("prompt").isNotEmpty()) Text(c.optString("prompt"), fontSize = 13.sp, color = P.text3)
                 // 百度给的图很小（一百来个像素宽）：铺满窗口的宽度放大显示，点一下换一张
@@ -703,6 +754,11 @@ fun PanAccountRows(vm: MainViewModel) {
             Text(if (ok) "退出" else if (gone) (if (web) "重新登录" else "重新扫码") else if (web) "登录" else "扫码登录",
                 color = if (ok) P.text3 else P.accent, fontSize = 14.sp)
         }
+    }
+    if (PanEngine.alive && vm.pan.accounts.any { it.loggedIn && it.provider in PAN_LOGIN_PROVIDERS }) {
+        val busy = vm.pan.checkingAccounts
+        SettingsRow(LineIcons.Refresh, if (busy) "正在检查网盘登录…" else "重新检查网盘登录",
+            onClick = if (busy) null else vm.pan::recheckAccounts)
     }
     SettingsRow(LineIcons.named("brand_mega"), "Mega", "分享链接不需要登录就能下载（国内要开 VPN）", divider = false)
     confirmLogout?.let { p ->

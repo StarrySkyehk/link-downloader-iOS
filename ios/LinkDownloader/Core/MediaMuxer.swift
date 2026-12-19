@@ -20,7 +20,22 @@ enum MediaMuxer {
         }
     }
 
-    static func merge(video: URL, audio: URL, output: URL, isCancelled: @escaping () -> Bool) async throws {
+    static func etaText(progress: Double, elapsed: TimeInterval) -> String {
+        guard progress >= 0.03, progress < 0.99, elapsed >= 1.5 else { return "" }
+        let remain = max(0, elapsed * (1.0 - progress) / progress)
+        if remain < 1 { return "" }
+        if remain < 60 { return "约剩 \(Int(remain.rounded())) 秒" }
+        let mins = Int((remain / 60).rounded())
+        return "约剩 \(mins) 分钟"
+    }
+
+    static func merge(
+        video: URL,
+        audio: URL,
+        output: URL,
+        onProgress: ((Double, String) -> Void)? = nil,
+        isCancelled: @escaping () -> Bool
+    ) async throws {
         try? FileManager.default.removeItem(at: output)
         let composition = AVMutableComposition()
         let vAsset = AVURLAsset(url: video, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
@@ -51,7 +66,7 @@ enum MediaMuxer {
         if isCancelled() { throw MuxError.cancelled }
 
         do {
-            try await exportPassthrough(asset: composition, output: output, isCancelled: isCancelled)
+            try await exportPassthrough(asset: composition, output: output, onProgress: onProgress, isCancelled: isCancelled)
         } catch {
             if isCancelled() || (error as? MuxError).map({ if case .cancelled = $0 { return true }; return false }) == true {
                 throw MuxError.cancelled
@@ -61,7 +76,58 @@ enum MediaMuxer {
         }
     }
 
-    private static func exportPassthrough(asset: AVAsset, output: URL, isCancelled: @escaping () -> Bool) async throws {
+    static func extractAudio(
+        input: URL,
+        output: URL,
+        onProgress: ((Double, String) -> Void)? = nil,
+        isCancelled: @escaping () -> Bool
+    ) async throws {
+        try? FileManager.default.removeItem(at: output)
+        let asset = AVURLAsset(url: input, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let aTracks = try await asset.loadTracks(withMediaType: .audio)
+        guard !aTracks.isEmpty else {
+            throw MuxError.missingTrack("这个视频里没有音轨")
+        }
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw MuxError.exportFailed("无法初始化音频提取器")
+        }
+        session.outputURL = output
+        session.outputFileType = .m4a
+        session.shouldOptimizeForNetworkUse = true
+
+        let start = Date()
+        let monitor = Task {
+            while !Task.isCancelled {
+                if isCancelled() {
+                    session.cancelExport()
+                    break
+                }
+                let p = Double(session.progress)
+                if p > 0 {
+                    onProgress?(p, etaText(progress: p, elapsed: Date().timeIntervalSince(start)))
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+        await session.export()
+        monitor.cancel()
+
+        if isCancelled() || session.status == .cancelled {
+            try? FileManager.default.removeItem(at: output)
+            throw MuxError.cancelled
+        }
+        if session.status != .completed {
+            throw MuxError.exportFailed(session.error?.localizedDescription ?? "提取音频失败")
+        }
+        onProgress?(1.0, "")
+    }
+
+    private static func exportPassthrough(
+        asset: AVAsset,
+        output: URL,
+        onProgress: ((Double, String) -> Void)? = nil,
+        isCancelled: @escaping () -> Bool
+    ) async throws {
         guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
             throw MuxError.exportFailed("无法初始化 Passthrough 导出器")
         }
@@ -69,13 +135,18 @@ enum MediaMuxer {
         session.outputFileType = .mp4
         session.shouldOptimizeForNetworkUse = true
 
+        let start = Date()
         let monitor = Task {
             while !Task.isCancelled {
                 if isCancelled() {
                     session.cancelExport()
                     break
                 }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                let p = Double(session.progress)
+                if p > 0 {
+                    onProgress?(p, etaText(progress: p, elapsed: Date().timeIntervalSince(start)))
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
             }
         }
         await session.export()
@@ -88,6 +159,7 @@ enum MediaMuxer {
         if session.status != .completed {
             throw MuxError.exportFailed(session.error?.localizedDescription ?? "合并导出失败")
         }
+        onProgress?(1.0, "")
     }
 
     private static func remuxCompositionReaderWriter(composition: AVAsset, output: URL, isCancelled: @escaping () -> Bool) async throws {

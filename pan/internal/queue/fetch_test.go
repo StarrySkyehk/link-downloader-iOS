@@ -18,10 +18,12 @@ type folderResolver struct {
 
 func (r *folderResolver) Resolve(context.Context, json.RawMessage, bool) (*engine.Source, error) {
 	var size int64
-	for _, b := range r.files {
+	var selected []string
+	for name, b := range r.files {
+		selected = append(selected, filepath.FromSlash(name))
 		size += int64(len(b))
 	}
-	return &engine.Source{Size: size, FileName: "种子名", Fetch: func(ctx context.Context, path string, report func(engine.FetchProgress)) error {
+	return &engine.Source{RelativeFiles: selected, Size: size, FileName: "种子名", Fetch: func(ctx context.Context, path string, report func(engine.FetchProgress)) error {
 		var done int64
 		for rel, b := range r.files {
 			p := filepath.Join(path, filepath.FromSlash(rel))
@@ -90,10 +92,15 @@ func TestFetchFolderRemovedWhileRunning(t *testing.T) {
 	if st, err := os.Stat(partial); err != nil || !st.IsDir() {
 		t.Fatalf("下载中应该有临时文件夹：%v", err)
 	}
-	if err := m.Remove(v.ID, false); err != nil {
+	if err := m.RemoveMany(context.Background(), []string{v.ID}, false); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "任务被删除", func() bool { rec.mu.Lock(); defer rec.mu.Unlock(); return rec.gone[v.ID] })
+	rec.mu.Lock()
+	gone := rec.gone[v.ID]
+	rec.mu.Unlock()
+	if !gone {
+		t.Fatal("移除成功时任务仍在")
+	}
 	if _, err := os.Stat(partial); !os.IsNotExist(err) {
 		t.Fatal("临时文件夹应该连里面的文件一起删掉")
 	}

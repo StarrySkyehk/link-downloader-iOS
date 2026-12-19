@@ -3,6 +3,7 @@ import SwiftUI
 struct TasksView: View {
     @ObservedObject var vm: AppViewModel
     @ObservedObject private var repo = DownloadRepo.shared
+    @ObservedObject private var panEngine = PanEngine.shared
     @Environment(\.palette) private var P
     @Environment(\.typo) private var typo
 
@@ -10,17 +11,56 @@ struct TasksView: View {
         repo.tasks.contains { !$0.isActive } || vm.pan.batches.contains { $0.state == "done" }
     }
 
+    private var hasActiveVideo: Bool {
+        repo.tasks.contains { $0.status == "running" || $0.status == "queued" }
+    }
+
+    private var hasPausedVideo: Bool {
+        repo.tasks.contains { $0.status == "paused" }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             TopBar("下载任务", onBack: { vm.page = .home }) {
-                if hasFinished {
-                    Button("清除已结束") {
-                        repo.clearFinished()
-                        vm.pan.clearFinished()
+                HStack(spacing: 10) {
+                    if hasActiveVideo {
+                        Button("全部暂停") {
+                            repo.pauseAll()
+                        }
+                        .font(typo.sans(13.5))
+                        .foregroundColor(P.accent)
+                    } else if hasPausedVideo {
+                        Button("全部继续") {
+                            repo.resumeAll()
+                        }
+                        .font(typo.sans(13.5))
+                        .foregroundColor(P.accent)
                     }
-                    .font(typo.sans(13.5))
-                    .foregroundColor(P.accent)
+                    if hasFinished {
+                        Button("清除已结束") {
+                            repo.clearFinished()
+                            vm.pan.clearFinished()
+                        }
+                        .font(typo.sans(13.5))
+                        .foregroundColor(P.accent)
+                    }
                 }
+            }
+
+            if !panEngine.startupWarning.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    LIcon("alert", tint: P.accent, size: 16)
+                    Text(panEngine.startupWarning)
+                        .font(typo.sans(12.5))
+                        .foregroundColor(P.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(P.tintAccent))
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
             }
 
             if repo.tasks.isEmpty && vm.pan.batches.isEmpty {

@@ -54,13 +54,40 @@ val LOGIN_SITES = listOf(
 
 private val CHANNELS_LINK = Regex("https?://(?:weixin\\.qq\\.com/sph/|channels\\.weixin\\.qq\\.com/).*", RegexOption.IGNORE_CASE)
 
-/** 短链接的域名不是网站本身：登录它没有用 */
-private val SHORT_LINKS = setOf("xhslink.com", "xhslink.cn", "t.co", "t.cn", "b23.tv", "redd.it", "fb.watch", "youtu.be")
+// 由两端一致性测试逐项对照 login_check 的 _SUFFIX2 和 ALIASES。
+private val SUFFIX_TWO = setOf(
+    "ac.uk", "co.in", "co.jp", "co.kr", "co.uk", "com.au", "com.br",
+    "com.cn", "com.hk", "com.mx", "com.ru", "com.sg", "com.tr", "com.tw",
+    "edu.cn", "gov.cn", "ne.jp", "net.cn", "or.jp", "org.cn", "org.uk"
+)
+private val SITE_ALIASES = mapOf(
+    "b23.tv" to "bilibili.com",
+    "bili2233.cn" to "bilibili.com",
+    "bilibili.tv" to "bilibili.com",
+    "fb.watch" to "facebook.com",
+    "redd.it" to "reddit.com",
+    "rednote.com" to "xiaohongshu.com",
+    "sina.com.cn" to "weibo.com",
+    "t.cn" to "weibo.com",
+    "t.co" to "x.com",
+    "twitter.com" to "x.com",
+    "weibo.cn" to "weibo.com",
+    "xhslink.cn" to "xiaohongshu.com",
+    "xhslink.com" to "xiaohongshu.com",
+    "youtu.be" to "youtube.com",
+)
+
+internal fun siteKey(host: String): String {
+    val parts = host.lowercase().trim('.').split('.')
+    val suffix = parts.takeLast(2).joinToString(".")
+    val key = if (parts.size >= 3 && suffix in SUFFIX_TWO) parts.takeLast(3).joinToString(".") else suffix
+    return SITE_ALIASES[key] ?: key
+}
 
 /** 解析失败、说要登录时，卡片上的「去登录」登录哪个网站。谷歌不让在 App 里登录，B站 有自己的扫码登录：这两个返回 null */
 fun loginSiteOfLink(url: String, key: String = ""): LoginSite? = LOGIN_SITES.firstOrNull { it.key == key }
     ?: if (CHANNELS_LINK.matches(url)) YUANBAO
-    else loginSiteFor(url)?.takeIf { it.key !in SHORT_LINKS && it.key !in setOf("youtube.com", "bilibili.com") }
+    else loginSiteFor(url)?.takeIf { it.key !in setOf("youtube.com", "bilibili.com") }
 
 /**
  * 登录页用的 WebViewClient：网页链接都在本页打开；「打开 App」一类的 intent:// / snssdk:// 等链接 WebView 打不开
@@ -87,11 +114,12 @@ fun loginSiteFor(text: String): LoginSite? {
     val url = if (t.startsWith("http://", true) || t.startsWith("https://", true)) t else "https://$t"
     val host = runCatching { android.net.Uri.parse(url).host }.getOrNull()?.lowercase() ?: return null
     if ('.' !in host || ' ' in host) return null
-    LOGIN_SITES.firstOrNull { s -> s.domains.any { host == it || host.endsWith(".$it") } }?.let { return it }
-    val parts = host.split('.')
-    val two = parts.takeLast(2).joinToString(".")
-    val key = if (parts.size >= 3 && two in setOf("co.uk", "com.cn", "com.hk", "com.tw", "co.jp", "co.kr", "com.au")) parts.takeLast(3).joinToString(".") else two
-    return LoginSite(key, key, url, listOf(key))
+    if (CHANNELS_LINK.matches(url)) return YUANBAO
+    val key = siteKey(host)
+    LOGIN_SITES.firstOrNull { it.key == key }?.let { return it }
+    // 短链仅供识别，登录仍去原网站，不能把第三方短链的登录保存到目标站点。
+    val target = if (host == key || host.endsWith(".$key")) url else "https://$key/"
+    return LoginSite(key, key, target, listOf(key))
 }
 
 /**
@@ -123,6 +151,10 @@ class SiteLoginActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppInit.login(this) { openLogin(savedInstanceState) }
+    }
+
+    private fun openLogin(savedInstanceState: Bundle?) {
         site = LoginSite(intent.getStringExtra("key") ?: "", intent.getStringExtra("name") ?: "",
             intent.getStringExtra("url") ?: "", intent.getStringArrayExtra("domains")?.toList() ?: emptyList(),
             intent.getStringArrayExtra("names")?.toList() ?: emptyList())
@@ -296,6 +328,8 @@ class SiteLoginActivity : ComponentActivity() {
                 } else if (saved) {
                     setResult(Activity.RESULT_OK, intent.putExtra(RESULT_SAID, when {
                         test?.optString("state") == "ok" -> "✓ ${site.name} 登录成功，登录信息已加密保存"
+                        site.key == "x.com" -> "X 的登录信息已加密保存。" +
+                            (test?.optString("detail")?.takeIf { it.isNotBlank() } ?: "登录状态未确认，请稍后重新检查")
                         test?.optBoolean("offline") == true -> "${site.name} 的登录信息已加密保存（刚才没连上它，没法确认有没有效）"
                         else -> "${site.name} 的登录信息已加密保存（这个网站没法自动确认，解析一个要登录才能看的视频就知道了）"
                     }))

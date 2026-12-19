@@ -466,7 +466,7 @@ final class TgModel: ObservableObject {
 
     // MARK: - Download
 
-    func download(_ s: TgShare) {
+    func download(_ s: TgShare, repeatBatch: String = "") {
         guard !s.adding, s.state == "list" else { return }
         let picked = s.picked()
         guard !picked.isEmpty else {
@@ -484,11 +484,15 @@ final class TgModel: ObservableObject {
         s.adding = true
         let title = picked.count == 1 ? picked[0].title : "\(s.title) · \(picked.count) 个文件"
         let ids = picked.map { $0.id }
-        s.reqId = PanEngine.shared.call("tgDownload", params: [
+        var reqParams: [String: Any] = [
             "sessionId": s.session,
             "ids": ids,
             "saveDir": dirURL.path,
-        ]) { [weak self, weak s] res, err in
+        ]
+        if !repeatBatch.isEmpty {
+            reqParams["repeatBatch"] = repeatBatch
+        }
+        s.reqId = PanEngine.shared.call("tgDownload", params: reqParams) { [weak self, weak s] res, err in
             guard let self, let s else { return }
             s.reqId = 0
             s.adding = false
@@ -502,6 +506,17 @@ final class TgModel: ObservableObject {
                 return
             }
             guard let o = res as? [String: Any] else { return }
+            if let dup = o["duplicate"] as? String, !dup.isEmpty {
+                self.vm?.pan.duplicatePrompt = DuplicateBatchPrompt(
+                    title: "这批 Telegram 文件已在下载列表中",
+                    message: "「\(title)」刚刚已经添加过一次，是否再下一份？",
+                    onConfirm: { [weak self, weak s] in
+                        guard let self, let s else { return }
+                        self.download(s, repeatBatch: dup)
+                    }
+                )
+                return
+            }
             let added = (o["added"] as? [[String: Any]]) ?? []
             let errors = (o["errors"] as? [String]) ?? []
             if added.isEmpty {

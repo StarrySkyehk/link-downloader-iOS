@@ -1,18 +1,12 @@
 """分区相关的小窗口：新建 / 编辑分区（名称 + 从图标库选图标）、重命名。"""
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout,
+    QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout,
 )
 
+from .ui_kit import wrapped_label as _label
 from .icons import SECTION_ICONS
 from .ui import IconButton
-
-
-def _label(text, name):
-    lab = QLabel(text)
-    lab.setObjectName(name)
-    lab.setWordWrap(True)
-    return lab
 
 
 def _buttons(dialog, ok_text):

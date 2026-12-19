@@ -1,0 +1,12 @@
+# 换行符。不写的按各人电脑上 git 的设置来，仓库里存的一律是 LF
+# Go 的格式检查（gofmt）只认 LF
+*.go    text eol=lf
+# cmd 读 LF 换行的 .bat 有时会读错行；从 GitHub 下源码压缩包的人拿到的也要是 CRLF
+*.bat   text eol=crlf
+# Linux、mac 上直接运行的脚本，CRLF 会报找不到解释器
+gradlew text eol=lf
+*.sh    text eol=lf
+# 随包的安卓版 FFmpeg（可执行文件）
+*.so    binary
+# 离线许可两端共用，正文按空行分段
+notices/*.txt text eol=lf

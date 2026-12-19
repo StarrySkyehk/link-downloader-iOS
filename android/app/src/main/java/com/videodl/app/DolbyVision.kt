@@ -10,7 +10,7 @@ import java.io.RandomAccessFile
  * 杜比视界的画面本身就是一条 H.265，只是 MP4 的样本描述（stsd）里多一个 dvcC / dvvC 小盒子，告诉播放器怎么还原颜色。所以：
  * 1. [hidden]：合并时先把下载的文件里的标记藏起来，系统就当成普通 H.265 合并；
  * 2. [restore]：合并好以后，把标记原样放进新文件，还是完整的杜比视界。
- * 手机没有杜比视界解码器时只做第 1 步，存成普通 HDR（见 [Muxer.merge]）。
+ * 手机没有杜比视界解码器且片源兼容时只做第 1 步，存成普通 HDR（见 [Muxer.merge]）。
  */
 class DolbyVision private constructor(
     private val entryAt: Long,           // 样本描述的四字母名字在文件里的位置
@@ -51,7 +51,11 @@ class DolbyVision private constructor(
         moov.copyInto(out, 0, 0, cut)
         box.copyInto(out, cut)
         moov.copyInto(out, cut + box.size, cut)
-        path.forEach { putInt(out, it.at, it.size + box.size) }        // 外面每一层都变大了
+        path.forEach {
+            // moov 可能使用 64 位尺寸。MAX_MOOV 限制内高 32 位为零，只更新低 32 位。
+            val sizeAt = if (it.at == 0 && getInt(moov, 0) == 1) 12 else it.at
+            putInt(out, sizeAt, it.size + box.size)
+        }
         // 和安卓 13 自己的写法一样：能当普通 HDR 放的叫 hvc1（不认杜比视界的播放器也打得开），不能的叫 dvh1
         (if (compatible) "hvc1" else "dvh1").toByteArray(Charsets.ISO_8859_1).copyInto(out, path.last().at + 4)
         f.seek(f.length())
@@ -75,32 +79,41 @@ class DolbyVision private constructor(
         /** 不是杜比视界（或者不是 MP4）返回 null */
         fun find(video: File): DolbyVision? = runCatching {
             RandomAccessFile(video, "r").use { f ->
-                val (at, moov) = readMoov(f) ?: return@use null
-                val entry = entryPath(moov)?.last() ?: return@use null
-                val mark = boxes(moov, entry.at + ENTRY_HEAD, entry.end).firstOrNull { it.type in MARKS && it.size >= 13 }
-                    ?: return@use null
-                DolbyVision(at + entry.at + 4, entry.type, at + mark.at, moov.copyOfRange(mark.at, mark.end))
+                find(f.length()) { at, bytes -> f.seek(at); f.readFully(bytes) }
             }
         }.getOrNull()
 
+        /** 远程片段也只读头和目录。跳过画面数据，不改动源文件。 */
+        internal fun find(length: Long, read: (Long, ByteArray) -> Unit): DolbyVision? {
+            val (at, moov) = readMoov(length, read) ?: return null
+            val entry = entryPath(moov)?.last() ?: return null
+            val mark = boxes(moov, entry.at + ENTRY_HEAD, entry.end).firstOrNull { it.type in MARKS && it.size >= 13 }
+                ?: return null
+            return DolbyVision(at + entry.at + 4, entry.type, at + mark.at, moov.copyOfRange(mark.at, mark.end))
+        }
+
+        private fun readMoov(f: RandomAccessFile) = readMoov(f.length()) { at, bytes -> f.seek(at); f.readFully(bytes) }
+
         /** 读出整个 moov 盒子：在文件里的位置 + 内容 */
-        private fun readMoov(f: RandomAccessFile): Pair<Long, ByteArray>? {
+        private fun readMoov(length: Long, read: (Long, ByteArray) -> Unit): Pair<Long, ByteArray>? {
             var at = 0L
-            val head = ByteArray(16)
-            while (at + 8 <= f.length()) {
-                f.seek(at)
-                f.readFully(head, 0, 8)
+            val head = ByteArray(8)
+            while (length - at >= 8) {
+                read(at, head)
+                val type = String(head, 4, 4, Charsets.ISO_8859_1)
                 var size = getInt(head, 0).toLong() and 0xFFFFFFFFL
-                if (size == 1L) {                        // 很大的盒子（几 GB 的画面数据）：真正的大小在后面 8 字节
-                    f.readFully(head, 8, 8)
-                    size = (getInt(head, 8).toLong() shl 32) or (getInt(head, 12).toLong() and 0xFFFFFFFFL)
+                if (size == 1L) {
+                    if (length - at < 16) return null
+                    read(at + 8, head)
+                    size = (getInt(head, 0).toLong() shl 32) or (getInt(head, 4).toLong() and 0xFFFFFFFFL)
+                    if (size < 16) return null
                 } else if (size == 0L) {
-                    size = f.length() - at
+                    size = length - at
                 }
-                if (size < 8 || at + size > f.length()) return null
-                if (String(head, 4, 4, Charsets.ISO_8859_1) == "moov") {
+                if (size < 8 || size > length - at) return null
+                if (type == "moov") {
                     if (size > MAX_MOOV) return null
-                    return at to ByteArray(size.toInt()).also { f.seek(at); f.readFully(it) }
+                    return at to ByteArray(size.toInt()).also { read(at, it) }
                 }
                 at += size
             }
@@ -110,7 +123,8 @@ class DolbyVision private constructor(
         /** 从 moov 一层层走到 H.265 视频的样本描述，返回路过的每一层 */
         private fun entryPath(moov: ByteArray): List<Box>? {
             val top = Box(0, moov.size, "moov")
-            for (trak in boxes(moov, 8, top.end).filter { it.type == "trak" }) {
+            val header = if (getInt(moov, 0) == 1) 16 else 8
+            for (trak in boxes(moov, header, top.end).filter { it.type == "trak" }) {
                 val path = mutableListOf(top, trak)
                 for (name in listOf("mdia", "minf", "stbl", "stsd")) {
                     path += boxes(moov, path.last().at + 8, path.last().end).firstOrNull { it.type == name } ?: break
@@ -142,4 +156,19 @@ class DolbyVision private constructor(
             for (i in 0..3) b[at + i] = (v ushr (24 - 8 * i)).toByte()
         }
     }
+}
+
+/** 旧系统只能按 HEVC 写轨道，剪完后恢复标记。不能把规格 5 当普通 HDR。 */
+internal class ClipDolby(private val keep: DolbyVision?, val hevc: Boolean, val note: String) {
+    fun finish(out: File) {
+        if (keep != null && DolbyVision.find(out) == null) keep.restore(out)
+    }
+}
+
+internal fun clipDolby(marker: DolbyVision?, playable: Boolean, sdk: Int): ClipDolby {
+    if (!playable && marker?.compatible == true)
+        return ClipDolby(null, true, "这台手机不支持杜比视界，已自动存成普通 HDR")
+    check(marker != null || sdk >= 33) { "无法保留杜比视界标记" }
+    val note = if (playable) "" else "这台手机不支持杜比视界，可能放不出来或颜色不对；想在手机上看，请下载 HDR 或普通版本"
+    return ClipDolby(marker, sdk < 33, note)
 }

@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 只下载视频里的一段（2-2）。手机上没有 ffmpeg，用系统的 MediaExtractor + MediaMuxer 剪，不重新编码：
+ * 只下载视频里的一段（2-2）。手机上随包的 FFmpeg 只用来整段换封装，剪一段用系统的 MediaExtractor + MediaMuxer，不重新编码：
  * 画质不变、很快，但开头只能从关键帧开始，所以可能比选的时间早几秒。
  *
  * 不用把整个视频下完再剪：系统按时间找到那一段在文件里的位置，要哪一块才下哪一块（[RemoteFile]）；
@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object Clip {
     /** 文件里的时间 = 整个视频里的时间 + [shift] 微秒（HLS 只下了后面几片时，文件从 0 开始） */
-    private class Input(val kind: String, val shift: Long, val open: () -> MediaExtractor)
+    private class Input(val kind: String, val shift: Long, val marker: () -> DolbyVision?, val open: () -> MediaExtractor)
 
     class Done(val start: Double, val end: Double, val note: String)
 
@@ -35,7 +35,7 @@ object Clip {
         val (from, to) = task.section ?: error("没有选时间")
         val dir = File(work, "clip").apply { mkdirs() }
         cb.onRetry = { cb.on_progress(0, 0, 0, it) }
-        val r = PyBridge.clipPrepare(task.item.key, task.optIndex, from, to, dir.path, cb)
+        val r = PyBridge.clipPrepare(task.parseKey, task.option.choice, from, to, dir.path, cb)
         if (!r.has("error")) {
             val remote = mutableListOf<RemoteFile>()
             try {
@@ -50,13 +50,13 @@ object Clip {
                         val f = RemoteFile(s.getInt("id"), size, File(dir, "s$i-$size.bin"), stop, meter::add)
                         remote += f
                         meter.have(f.cached)
-                        Input(s.getString("kind"), 0) { MediaExtractor().apply { setDataSource(f.Source()) } }
+                        Input(s.getString("kind"), 0, f::dolby) { MediaExtractor().apply { setDataSource(f.Source()) } }
                     } else local(s.getString("kind"), File(s.getString("path")), s.getDouble("offset"), stop)
                 }
                 val out = File(work, "clip.${r.getString("ext")}")
                 val got = cut(inputs, out, from, to, stop, { length ->
                     // 这一段占整个视频的多少（网站没说多长时，用文件里写的）
-                    val share = (to - from) / maxOf(task.item.duration, length, to - from)
+                    val share = (to - from) / maxOf(task.duration, length, to - from)
                     remote.forEach { it.plan((it.size * share * 1.1).toLong()) }
                     meter.plan(remote.sumOf { (it.size * share).toLong() })
                 }) { if (remote.isNotEmpty()) meter.at(it) }
@@ -84,12 +84,12 @@ object Clip {
     /** 老办法：整个下完再剪 */
     private fun whole(task: DownloadTask, work: File, from: Double, to: Double, cb: DownloadCallback, stop: () -> Boolean): JSONObject {
         cb.prefix = "先下整个视频"
-        val r = PyBridge.download(task.item.key, task.optIndex, work.absolutePath, cb, false)
+        val r = PyBridge.download(task.parseKey, task.option.choice, work.absolutePath, cb, false)
         if (r.has("error")) return r
         val files = r.getJSONArray("files").let { a -> List(a.length()) { File(a.getString(it)) } }
-        val ext = r.optString("ext", "mp4").let { if (it in listOf("webm", "mp3", "m4a")) it else "mp4" }
+        val ext = if (r.optBoolean("extractAudio")) "m4a" else r.optString("ext", "mp4").let { if (it in listOf("webm", "mp3", "m4a")) it else "mp4" }
         val kinds = if (files.size == 2) listOf("video", "audio")
-                    else listOf(if (task.item.options[task.optIndex].kind == "audio") "audio" else "both")
+                    else listOf(if (task.option.kind == "audio") "audio" else "both")
         val out = File(work, "clip.$ext")
         val got = try {
             cut(files.mapIndexed { i, f -> local(kinds[i], f, 0.0, stop) }, out, from, to, stop, {}) {}
@@ -106,6 +106,7 @@ object Clip {
         // 抖音这类视频关键帧隔得很远（八九秒一个）：早得多的时候说一声，免得以为剪错了
         val early = if (from - got.start < 2) "" else
             "从 ${clock(got.start)} 开始，比填的早 ${Math.round(from - got.start)} 秒：画面只能从关键帧开始剪"
+        r.remove("extractAudio")  // 按音频轨剪过的片段已经只有声音。
         return r.put("files", org.json.JSONArray(listOf(out.path))).put("ext", out.extension)
             .put("start", got.start).put("end", got.end)
             .put("note", listOf(note, got.note, early).filter { it.isNotEmpty() }.joinToString("；"))
@@ -139,7 +140,7 @@ object Clip {
                 release()
             }
         }
-        return Input(kind, first - (offset * 1e6).toLong()) { MediaExtractor().apply { setDataSource(f.path) } }
+        return Input(kind, first - (offset * 1e6).toLong(), { DolbyVision.find(f) }) { MediaExtractor().apply { setDataSource(f.path) } }
     }
 
     private class Track(val ex: MediaExtractor, val format: MediaFormat, val shift: Long, val video: Boolean) {
@@ -163,7 +164,7 @@ object Clip {
         out.delete()
         val tracks = mutableListOf<Track>()
         var muxer: MediaMuxer? = null
-        var note = ""
+        var dolby: ClipDolby? = null
         try {
             var length = 0L
             var maxSize = 8 * 1024 * 1024
@@ -179,12 +180,15 @@ object Clip {
                 val format = ex.getTrackFormat(idx)
                 if (format.containsKey(MediaFormat.KEY_DURATION)) length = maxOf(length, format.getLong(MediaFormat.KEY_DURATION))
                 if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxSize = maxOf(maxSize, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
-                if (format.getString(MediaFormat.KEY_MIME) == DolbyVision.MIME &&
-                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !MediaCaps.hasDecoder(DolbyVision.MIME))) {
-                    format.setString(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_HEVC)      // 见 Muxer.merge
-                    note = "这台手机不支持杜比视界，已自动存成普通 HDR"
-                }
                 tracks += Track(ex, format, input.shift, prefix == "video/")
+                val mime = format.getString(MediaFormat.KEY_MIME)
+                if (mime == DolbyVision.MIME || mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                    val marker = input.marker()
+                    if (marker != null || mime == DolbyVision.MIME) {
+                        dolby = clipDolby(marker, MediaCaps.hasDecoder(DolbyVision.MIME), Build.VERSION.SDK_INT)
+                        if (dolby.hevc) format.setString(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    }
+                }
             }
             val video = tracks.firstOrNull { it.video }
             // 有画面时从关键帧开始，声音跟着画面走；只有声音时从选的时间开始
@@ -260,8 +264,12 @@ object Clip {
             }
             rawOut?.close()
             mux?.stop()
+            mux?.release()
+            muxer = null
+            if (tracks.none { it.video }) dolby = null
+            dolby?.finish(out)
             onTime(1f)
-            return Done(start / 1e6, b / 1e6, note)
+            return Done(start / 1e6, b / 1e6, dolby?.note.orEmpty())
         } catch (e: Throwable) {
             out.delete()
             throw e
@@ -416,6 +424,12 @@ class RemoteFile(val id: Int, val size: Long, cache: File, private val stop: () 
         }
 
         override fun close() {}
+    }
+
+    internal fun dolby(): DolbyVision? = Source().use { source ->
+        DolbyVision.find(size) { at, buffer ->
+            if (source.readAt(at, buffer, 0, buffer.size) != buffer.size) throw IOException("视频目录没有读完整")
+        }
     }
 
     private fun need(at: Long, n: Int, ahead: Long) {

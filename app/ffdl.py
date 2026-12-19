@@ -13,7 +13,8 @@ import subprocess
 import threading
 import time
 
-_PROGRESS = ['-progress', 'pipe:1', '-nostats']
+from .ffmpeg_runner import PROGRESS as _PROGRESS, progress_fields, start_readers, wait_with_poll
+
 _now = threading.local()
 _HTTP_RE = re.compile(r'(?:HTTP error|Server returned)\s+([45][\dX]{2})\s*([^\r\n(]*)', re.I)
 
@@ -37,8 +38,7 @@ class _Job:
 
     def read(self, pipe):
         try:
-            for line in pipe:
-                key, _, value = line.decode('ascii', 'replace').strip().partition('=')
+            for key, value in progress_fields(pipe):
                 if key in ('total_size', 'out_time_us') and value.isdigit():        # 刚开始时是 N/A 或者负数
                     if key == 'total_size':
                         if int(value) > self.size:
@@ -101,6 +101,11 @@ class _Job:
 
 def install():
     """给 yt-dlp 的 ffmpeg 下载器打补丁（整个程序只打一次）"""
+    from . import extractors
+    extractors.install_once('ffmpeg', _install)
+
+
+def _install():
     from yt_dlp.downloader import external
     from yt_dlp.utils import DownloadCancelled, DownloadError
     FFmpegFD = external.FFmpegFD
@@ -117,22 +122,14 @@ def install():
                 kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             super().__init__(args, *rest, **kw)
             if job is not None:
-                self._vd_readers = [threading.Thread(target=f, args=(p,), daemon=True)
-                                    for f, p in ((job.read, self.stdout), (job.read_errors, self.stderr))]
-                for t in self._vd_readers:
-                    t.start()
+                self._vd_readers = start_readers((job.read, self.stdout), (job.read_errors, self.stderr))
 
         def wait(self, timeout=None):
             job = self._vd_job
             if job is None or job.over or timeout is not None:
                 return super().wait(timeout)
             job.over = True             # 后面再等它（结束进程、with 收尾）就照原来的
-            while True:
-                try:
-                    code = super().wait(0.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    job.check(self)
+            code = wait_with_poll(super().wait, 0.25, lambda: job.check(self))
             for t in self._vd_readers:
                 t.join(2)
             if job.live and job.size:

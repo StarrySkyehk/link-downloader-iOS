@@ -210,6 +210,9 @@ func (c *cloud) handle(pattern string, f http.HandlerFunc) {
 	})
 }
 
+// settle 等假网盘手上的请求做完。回答丢了（lose）的时候，测试这边先看到断线，那边可能还没收尾。
+func (c *cloud) settle() { c.mu.Lock(); defer c.mu.Unlock() }
+
 // drive 是网盘的接口。
 func (c *cloud) drive() {
 	c.handle("GET /drive/v1/about", func(w http.ResponseWriter, _ *http.Request) {
@@ -382,7 +385,7 @@ func (k *kept) source() taskSource {
 }
 
 func (c *cloud) task(file string) *kept {
-	raw, _ := json.Marshal(taskSource{Share: "VPshare", Pwd: pass, File: file, Name: file + ".mkv", Size: int64(len(c.blob))})
+	raw, _ := json.Marshal(taskSource{Share: "VPshare", Pwd: pass, File: file, Name: file + ".mkv", Size: int64(len(c.blob)), LocalID: "task-" + file})
 	return &kept{raw}
 }
 

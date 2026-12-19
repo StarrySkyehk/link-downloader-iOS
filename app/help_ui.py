@@ -4,8 +4,9 @@ import re
 
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QPainter
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
+from .ui_kit import wrapped_label as _label
 from . import help_guide, icons, ui
 from .theme import c
 
@@ -20,13 +21,6 @@ def rich(text):
         left, first = (16, -9) if line.startswith('· ') else (22, -16) if re.match(r'\d+\. ', line) else (22, 0) if line.startswith('   ') else (0, 0)
         out.append(f'<p style="margin: 0 0 6px {left}px; text-indent: {first}px; line-height: 145%;">{h}</p>')
     return ''.join(out)
-
-
-def _label(text, name, wrap=True):
-    lab = QLabel(text)
-    lab.setObjectName(name)
-    lab.setWordWrap(wrap)
-    return lab
 
 
 def _btn(text, slot, name=''):

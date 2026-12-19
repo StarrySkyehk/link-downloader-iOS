@@ -32,8 +32,29 @@ class DownloadService : Service() {
         var running = false             // 只在主线程改
             private set
 
+        // 请求发出时、系统稍后让服务转到前台时，App 都可能已经退到后台。
+        // 拒绝保活不应中断任务调度，回到 App 时再按实际任务补启动。
+        private inline fun tryForeground(start: () -> Unit): Boolean {
+            try {
+                start()
+                return true
+            } catch (_: IllegalStateException) {
+                // 包括安卓 12 起的 ForegroundServiceStartNotAllowedException
+            } catch (_: SecurityException) {
+                // 系统限制了前台服务权限
+            }
+            return false
+        }
+
         fun start(ctx: Context) {
-            ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java))
+            tryForeground { ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java)) }
+        }
+
+        private fun working(video: Boolean) =
+            video || PanEngine.activeCount > 0 || PanEngine.retrying || CloudKeepAlive.active || AppUpdate.active
+
+        fun keepRunning(ctx: Context) {
+            if (!running && (working(DownloadRepo.tasks.any { it.active }) || NetGuard.holding)) start(ctx)
         }
     }
 
@@ -46,12 +67,17 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        running = true
+        AppInit.ensure(this)
         Notifier.ensureChannels(this)
         // 安卓 15 起，dataSync 类型的前台服务在后台一天最多跑 6 小时，到点系统会让软件闪退（挂机下大种子、等 Wi-Fi 时会碰到）。
         // specialUse 没有这个限制，安卓 14 才有
-        startForeground(ONGOING_ID, Notifier.progress(this, DownloadRepo.activeTasks),
-            if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        val notification = Notifier.progress(this, DownloadRepo.activeTasks)
+        val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        if (!tryForeground { startForeground(ONGOING_ID, notification, type) }) {
+            stopSelf()
+            return
+        }
+        running = true
         wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "videodl:download").apply { setReferenceCounted(false) }
         val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
@@ -66,7 +92,7 @@ class DownloadService : Service() {
                 if (NetGuard.blocked) NetGuard.check()      // 在移动数据下新开始的网盘 / BT / Telegram 任务也先暂停
                 NetGuard.tidy()
                 val active = DownloadRepo.activeTasks
-                val working = active.isNotEmpty() || PanEngine.activeCount > 0 || PanEngine.retrying || CloudKeepAlive.active || AppUpdate.active
+                val working = working(active.isNotEmpty())
                 // 流量保护暂停着任务时也保持运行：连回 Wi-Fi 时才能自动继续（进程不会被系统收掉）
                 if (!working && !NetGuard.holding) {
                     if (++idle >= 2) break            // 连续 2 秒没有任务才停，避免刚加入的任务还没登记
@@ -124,12 +150,12 @@ object Notifier {
     private fun doneOf(done: Long, total: Long) = (if (done > 0) "${fmtSize(done)} / " else "") + fmtSize(total)
 
     fun progress(ctx: Context, active: List<DownloadTask>): Notification {
-        val running = active.filter { it.status != "queued" }
+        val running = active.filter { it.status != TaskStatus.QUEUED }
         val pan = PanEngine.tasks.values.filter { it.active }
         val total = active.sumOf { it.total } + pan.sumOf { maxOf(0L, it.size) }
         // 还不知道多大的（比如只下载一段、正在定位）：有别的任务时它不算进合计，不然「已下」会比总数还大
         val done = active.sumOf {
-            if (it.status in setOf("merging", "converting", "burning", "saving", "finishing")) it.total
+            if (it.status in setOf(TaskStatus.MERGING, TaskStatus.CONVERTING, TaskStatus.BURNING, TaskStatus.SAVING, TaskStatus.FINISHING)) it.total
             else if (it.total > 0 || total == 0L) it.done else 0L
         } + pan.sumOf { if (it.size > 0 || total == 0L) maxOf(0L, it.downloaded) else 0L }
         val speed = running.sumOf { it.speed } + PanEngine.totalSpeed
@@ -146,18 +172,19 @@ object Notifier {
         }
         val one = if (pan.isEmpty()) active.singleOrNull() else null
         val text = when {
-            one?.status == "merging" -> "合并音视频…"
-            one?.status == "converting" -> if (one.stage == "转成 GIF") "转成 GIF…" else "转换为 MP4…"
-            one?.status == "burning" -> "生成弹幕版 ${(one.progress * 100).toInt()}%"
-            one?.status == "saving" -> "保存到下载文件夹…"
-            one?.status == "finishing" -> "正在收尾…"
+            one?.status == TaskStatus.MERGING -> "合并音视频" + postText(one.postProgress, one.postLeft).ifEmpty { "…" }
+            one?.status == TaskStatus.CONVERTING -> (if (one.stage == "转成 GIF") "转成 GIF" else "转换为 MP4") +
+                postText(one.postProgress, one.postLeft).ifEmpty { "…" }
+            one?.status == TaskStatus.BURNING -> "生成弹幕版 ${(one.progress * 100).toInt()}%"
+            one?.status == TaskStatus.SAVING -> "保存到下载文件夹…"
+            one?.status == TaskStatus.FINISHING -> "正在收尾…"
             else -> listOfNotNull(
                 if (total > 0) doneOf(done, total) else if (done > 0) "已下 ${fmtSize(done)}" else null,
                 if (speed > 0) "${fmtSize(speed)}/s" else null,
-                active.count { it.status == "burning" }.takeIf { it > 0 }?.let { "$it 个正在生成弹幕版" },
+                active.count { it.status == TaskStatus.BURNING }.takeIf { it > 0 }?.let { "$it 个正在生成弹幕版" },
             ).joinToString("  ·  ").ifEmpty { "等待中" }
         }
-        val pct = if (one?.status == "burning") (one.progress * 100).toInt()
+        val pct = if (one?.status == TaskStatus.BURNING) (one.progress * 100).toInt()
                   else if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else 0
         return NotificationCompat.Builder(ctx, CH_PROGRESS)
             .setSmallIcon(R.drawable.ic_stat_download)
@@ -300,13 +327,14 @@ object Notifier {
 
     /** 一项（一个视频连同字幕，或一批网盘文件）上传完 / 失败 */
     fun cloudDone(ctx: Context, g: CloudGroup) {
-        val ok = g.state == "done"
+        val ok = g.state == TaskStatus.DONE
         val view = if (ok) Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com/drive/my-drive"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) else Intent(ctx, MainActivity::class.java)
         val pi = PendingIntent.getActivity(ctx, g.title.hashCode(), view, PendingIntent.FLAG_IMMUTABLE)
         notify(ctx, 7000 + (g.title.hashCode() and 0xfff), NotificationCompat.Builder(ctx, CH_RESULT)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle(if (ok) "已上传到谷歌云盘" + if (g.n > 1) " · ${g.n} 个文件" else "" else "上传到谷歌云盘失败")
+            .setContentTitle(if (ok) "已上传到谷歌云盘" + if (g.n > 1) " · ${g.n} 个文件" else ""
+                else if (g.state == "partial") g.partialText() else "上传到谷歌云盘失败")
             .setContentText(if (ok) g.title else "${g.title}：${g.error}")
             .setContentIntent(pi)
             .setAutoCancel(true))
