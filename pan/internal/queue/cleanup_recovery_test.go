@@ -278,6 +278,13 @@ func (r *keptCleanup) Finish(context.Context, json.RawMessage) error {
 	return staging.ErrRetained
 }
 
+type cleanupSink struct {
+	nopSink
+	notifications chan CleanupWarning
+}
+
+func (s cleanupSink) CleanupWarning(w CleanupWarning) { s.notifications <- w }
+
 func TestRetainedCleanupOnlyCountsAndDoesNotRetry(t *testing.T) {
 	dir, downloads := t.TempDir(), t.TempDir()
 	rows := make([]Cleanup, 32)
@@ -288,8 +295,9 @@ func TestRetainedCleanupOnlyCountsAndDoesNotRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &keptCleanup{}
+	sink := cleanupSink{notifications: make(chan CleanupWarning, 2)}
 	for i := 0; i < 2; i++ {
-		m, err := New(Options{DataDir: dir, Defaults: defaultsFor(downloads)})
+		m, err := New(Options{DataDir: dir, Defaults: defaultsFor(downloads), Events: sink})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -298,6 +306,19 @@ func TestRetainedCleanupOnlyCountsAndDoesNotRetry(t *testing.T) {
 		m.Start()
 		waitFor(t, "保留记录合并", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return !m.cleanupRunning })
 		m.Close()
+		if i == 0 {
+			select {
+			case w := <-sink.notifications:
+				if w.Provider != "test" || w.Retained != 32 || w.Pending != 0 {
+					t.Fatal("首次保留时应向界面汇总本批清理结果", w)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("首次保留后需要即时提醒")
+			}
+		}
+		if len(sink.notifications) != 0 {
+			t.Fatal("历史记录不能触发新提醒")
+		}
 		if got := m.CleanupCounts(); got.Pending != 0 || got.Retained != 32 || r.first.Load() != 32 || len(m.cleanups) != 1 || string(m.cleanups[0].Source) != "{}" {
 			t.Fatalf("无归属的记录应合并计数且不保留敏感信息，不应再次尝试删除：%+v %d", got, r.first.Load())
 		}

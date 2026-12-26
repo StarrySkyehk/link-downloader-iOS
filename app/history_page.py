@@ -12,7 +12,7 @@ from .history import PAN, VIDEO
 from .theme import c
 from .ui import Chip, HLine
 from .fmt import fmt_ago
-from .ui_kit import COLUMN, reveal_in_explorer, button, label, clear_widget, centered, scroll_area
+from .ui_kit import COLUMN, button, label, clear_widget, centered, scroll_area
 from .history_rows import HistoryRow, ParseRow
 
 log = logging.getLogger('app')
@@ -24,9 +24,9 @@ class HistoryPage:
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         exists = bool(h['filepath']) and os.path.exists(h['filepath'])
-        a = m.addAction(ic('play_circle'), '打开', lambda: os.startfile(h['filepath']))
+        a = m.addAction(ic('play_circle'), '打开', lambda: self._open_recent(h))
         a.setEnabled(exists)
-        a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']))
+        a = m.addAction(ic('folder'), '打开所在文件夹', lambda: self.reveal(h['filepath']))
         a.setEnabled(exists)
         if h.get('id') and (h.get('kind') or VIDEO) == VIDEO:
             m.addAction(ic('info'), '详细信息…', lambda: self._show_details(h))
@@ -242,11 +242,12 @@ class HistoryPage:
                                       'grid' if self.settings.library_view == 'grid' else 'list')
         self.hist_view.changed.connect(self._set_library_view)
         self.hist_view.hide()               # 只有「已下载的视频」能切换（解析记录没有封面）
-        self.hist_pick = button('多选解析', lambda: self._pick_history(not self.hist_picking))
-        self.hist_send = button('重新解析（0）', self._send_history, 'primary')
+        self.hist_pick = button('多选', lambda: self._pick_history(not self.hist_picking))
+        self.hist_all = button('全选', self._pick_all)
+        self.hist_send = button('全部解析', self._send_history, 'primary')
+        self.hist_delete = button('全部删除', self._delete_picked, 'danger', icon='trash', icon_role='err')
         self.hist_pick.hide()
-        self.hist_send.hide()
-        head = self._page_header('历史记录', [self.hist_view, self.hist_pick, self.hist_send, self.hist_clear_btn], self.hist_count)
+        head = self._page_header('历史记录', [self.hist_view, self.hist_pick, self.hist_clear_btn], self.hist_count)
         hv = head.layout()
         self.hist_search = QLineEdit()
         self.hist_search.setObjectName('search')
@@ -272,6 +273,16 @@ class HistoryPage:
         fsa.setFixedHeight(48)
         hv.addSpacing(4)
         hv.addWidget(fsa)
+        self.hist_actions = clear_widget()
+        actions = QHBoxLayout(self.hist_actions)
+        actions.setContentsMargins(0, 0, 0, 2)
+        actions.setSpacing(8)
+        actions.addWidget(self.hist_all)
+        actions.addStretch(1)
+        actions.addWidget(self.hist_delete)
+        actions.addWidget(self.hist_send)
+        self.hist_actions.hide()
+        hv.addWidget(self.hist_actions)
         v.addWidget(centered(head, COLUMN, (32, 0, 32, 0)))
         col = clear_widget()
         self.hist_list = QVBoxLayout(col)
@@ -327,39 +338,110 @@ class HistoryPage:
         self._hist_timer.start()
 
     def _pick_history(self, active):
-        ready = self.hist_scope == self._history_scope() and self.hist_mode == 'parses'
-        self.hist_picking = active and ready and bool(self.hist_rows)
-        self.hist_pick.setVisible(ready and bool(self.hist_rows))
+        ready = self.hist_scope == self._history_scope() and bool(self.hist_rows)
+        self.hist_picking = active and ready
+        self.hist_pick.setVisible(ready)
         self.hist_pick.setEnabled(not self.hist_submitting)
-        self.hist_pick.setText('取消多选' if self.hist_picking else '多选解析')
-        self.hist_clear_btn.setVisible(not self.hist_picking)
+        self.hist_clear_btn.setEnabled(not self.hist_submitting)
+        self.hist_pick.setText('取消多选' if self.hist_picking else '多选')
+        self.hist_clear_btn.setVisible(ready and not self.hist_picking and self.hist_section is None
+                                       and not self.hist_search.text().strip())
+        if not self.hist_picking:
+            self.hist_selected.clear()
         for row in self.hist_rows:
             row.pick.setVisible(self.hist_picking)
+            row.pick.setChecked(row.rec['id'] in self.hist_selected)
             if self.hist_picking:
-                row.ops.hide()
+                (row.ops if hasattr(row, 'ops') else row.more).hide()
+        self.hist_actions.setVisible(self.hist_picking)
+        self._pick_count()
+
+    def _pick_row(self, row_id, checked):
+        if self.hist_picking and row_id in self.hist_targets:
+            if checked:
+                self.hist_selected.add(row_id)
             else:
-                row.pick.setChecked(False)
-        self.hist_send.setVisible(self.hist_picking)
+                self.hist_selected.discard(row_id)
+            self._pick_count()
+
+    def _pick_all(self):
+        if not self.hist_picking or self.hist_scope != self._history_scope():
+            return
+        self.hist_selected = set() if len(self.hist_selected) == len(self.hist_targets) else set(self.hist_targets)
+        for row in self.hist_rows:
+            row.pick.setChecked(row.rec['id'] in self.hist_selected)
         self._pick_count()
 
     def _pick_count(self):
-        count = sum(row.pick.isChecked() for row in self.hist_rows)
-        self.hist_send.setText(f'重新解析（{count}）')
-        self.hist_send.setEnabled(bool(count) and self.hist_picking and not self.hist_submitting)
+        n, total = len(self.hist_selected), len(self.hist_targets)
+        self.hist_all.setText('取消全选' if n and n == total else f'全选（{total}）')
+        self.hist_send.setText(f'重新解析（{n}）' if n else '全部解析')
+        self.hist_delete.setText(f'删除（{n}）' if n else '全部删除')
+        self.hist_actions.setEnabled(self.hist_picking and not self.hist_submitting and bool(total))
+
+    def _delete_picked(self):
+        self._confirm_history_delete(picking=True)
+
+    def _confirm_history_delete(self, picking):
+        """顶部清空和多选共用同一份删除范围，确认时新到的记录不在其中。"""
+        scope = self.hist_scope
+        if (not self.history or self.page != 'history' or self.hist_submitting or self.hist_picking != picking
+                or scope != self._history_scope()):
+            return
+        mode, kind, section, search = scope
+        if not picking and (section is not None or search):
+            return
+        selected = picking and bool(self.hist_selected)
+        ids = list(self.hist_selected if selected else self.hist_targets)
+        if not ids:
+            return
+        group = '已下载的视频' if mode == 'downloads' else {VIDEO: '视频', PAN: '网盘'}.get(kind, '全部')
+        name = self.sections.get(section, {}).get('name') or group
+        which = '下载记录' if mode == 'downloads' else '解析记录'
+        where = f'「{name}」' + (f'中搜索「{search}」的结果' if search else '')
+        title = '删除' if selected else '删除全部'
+        if not ui.confirm(self, f'{title} {len(ids)} 条{which}？',
+                          f'只删除{where}中的这些记录，已下载的文件会保留。删除后无法恢复记录。',
+                          ok='删除', danger=True):
+            return
+        if self.page != 'history' or scope != self._history_scope() or self.hist_picking != picking:
+            return
+        self.hist_submitting = True
+        self._pick_history(False)
+        h = self.history
+
+        def remove():
+            try:
+                return len(h.delete_selected(*scope, ids))
+            except Exception:
+                log.exception('批量删除历史记录失败')
+                return None
+
+        def done(removed):
+            self.hist_submitting = False
+            self._after_history_change()
+            if removed is None:
+                self.notify('删除失败，请稍后重试', 'error')
+            else:
+                self.notify(f'已删除 {removed} 条{which}，已下载的文件会保留')
+
+        self._bg(remove, done, '删除历史记录')
 
     def _send_history(self):
         if self.hist_submitting or not self.hist_picking or self.hist_scope != self._history_scope():
             return
-        picked = [row.rec['url'].strip() for row in self.hist_rows if row.pick.isChecked()]
-        if not picked:
+        picked = [url.strip() for i, url in self.hist_targets.items() if not self.hist_selected or i in self.hist_selected]
+        urls = list(dict.fromkeys(u for u in picked if u))
+        if not urls:
+            self.notify('这些记录没有可以重新解析的链接', 'warning')
             return
-        urls = list(dict.fromkeys(picked))
         self.hist_submitting = True
         self._pick_history(False)
 
         def finished(res):
             self.hist_submitting = False
             self.hist_pick.setEnabled(True)
+            self.hist_clear_btn.setEnabled(True)
             added, total = res or (0, 0)
             if total and not added:
                 self._back_to_results()
@@ -403,7 +485,10 @@ class HistoryPage:
                 total = h.parse_count(kind, sec_id)
             counts = {None: h.parse_count(), VIDEO: h.parse_count(kind=VIDEO), PAN: h.parse_count(kind=PAN),
                       'downloads': h.count(kind=VIDEO)}
-            return {'secs': secs, 'recs': recs, 'total': total, 'counts': counts, 'search': search, 'limit': limit,
+            # 页面只建前几百个控件。其余记录只读编号和链接，用于跨页全选。
+            targets = (dict(h.targets(mode, kind_sel, sec_id, search)) if len(recs) > limit else
+                       {r['id']: r['url'] or '' for r in recs})
+            return {'secs': secs, 'recs': recs, 'total': total, 'targets': targets, 'counts': counts, 'search': search, 'limit': limit,
                     'metas': metas if grid else None}
 
         def done(m):
@@ -412,7 +497,9 @@ class HistoryPage:
         self._bg(work, done, '读取历史记录')
 
     def _apply_history(self, m):
-        selected = {row.rec['id'] for row in self.hist_rows if row.pick.isChecked()}
+        self.hist_targets = m['targets']
+        had_selection = bool(self.hist_selected)
+        self.hist_selected.intersection_update(self.hist_targets)
         self.hist_rows = []
         lay = self.hist_list
         while lay.count() > 1:
@@ -443,7 +530,9 @@ class HistoryPage:
         self.hist_view.setVisible(downloads)
         i = 0
         if m['metas'] is not None and recs:
-            lay.insertWidget(0, self._video_grid(recs, m['metas']))
+            grid = self._video_grid(recs, m['metas'])
+            self.hist_rows.extend(grid.cards)
+            lay.insertWidget(0, grid)
             i, recs_left = 1, []
         else:
             recs_left = recs
@@ -452,14 +541,14 @@ class HistoryPage:
                 lay.insertWidget(i, HLine(margin=12))
                 i += 1
             row = HistoryRow(self, h) if downloads else ParseRow(self, h)
-            if not downloads:
-                self.hist_rows.append(row)
-                row.pick.setChecked(h['id'] in selected)
-                row.pick.clicked.connect(self._pick_count)
+            self.hist_rows.append(row)
             lay.insertWidget(i, row)
             i += 1
+        for row in self.hist_rows:
+            row.pick.clicked.connect(lambda checked, rid=row.rec['id']: self._pick_row(rid, checked))
         scope = self._history_scope()
-        keep = self.hist_picking and self.hist_scope == scope
+        # 刷新时若最后一条勾选记录已被移走，退出多选，避免「删除」悄悄变成「全部删除」。
+        keep = self.hist_picking and self.hist_scope == scope and (not had_selection or bool(self.hist_selected))
         self.hist_scope = scope
         self._pick_history(keep)
         if more:
@@ -575,21 +664,7 @@ class HistoryPage:
         self._after_history_change()
 
     def _clear_history(self):
-        if not self.history:
-            return
-        if self.hist_mode == 'downloads':
-            if not ui.confirm(self, '清空全部视频下载记录？', '只删除记录，不会删除已下载的文件。'
-                              '侧边栏「最近下载」和视频分区里的记录也会清空。', ok='清空', danger=True):
-                return
-            self.history.clear()
-        else:
-            kind = self.hist_kind
-            what = {VIDEO: '视频的', PAN: '网盘分享的'}.get(kind, '全部')
-            extra = '（网盘分区里保存的分享链接也会清空）' if kind != VIDEO else ''
-            if not ui.confirm(self, f'清空{what}解析记录？', extra.strip('（）'), ok='清空', danger=True):
-                return
-            self.history.clear_parses(kind)
-        self._after_history_change()
+        self._confirm_history_delete(picking=False)
 
     def _after_history_change(self):
         if self.page == 'history':

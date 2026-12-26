@@ -194,13 +194,14 @@ def _cookie_matches(c, url):
 
 def _cookies_for(url, cookies):
     """这个地址该带哪些 Cookie。cookies 是 http.cookiejar.Cookie 列表（带域名、路径、Secure），
-    逐个按 RFC 6265 的规则匹配；同名的取路径最长的那个。旧的「名字 → 值」字典原样返回。"""
+    逐个按 RFC 6265 的规则匹配；同名的取路径最长的那个。旧的「名字 → 值」字典原样返回。
+    没有名字的是「内容 → None」，发出去只有内容（见 _get）"""
     if not cookies:
         return None
     if isinstance(cookies, dict):
         return dict(cookies)
     picked = {}
-    for c in sorted((c for c in cookies if c.value and _cookie_matches(c, url)), key=lambda c: len(c.path or '/')):
+    for c in sorted((c for c in cookies if c.name and c.value != '' and _cookie_matches(c, url)), key=lambda c: len(c.path or '/')):
         picked[c.name] = c.value
     return picked or None
 
@@ -239,6 +240,20 @@ def _text(r, limit, check=None):
         return data.decode('utf-8', errors='replace')
 
 
+def _get(session, url, headers, cookies, timeout):
+    """curl 会把没有名字的 Cookie 发成「内容=」：这几条不当 Cookie 交给它，用它「照抄这一串」的选项附在后面"""
+    bare = '; '.join(k for k, v in (cookies or {}).items() if v is None)
+    ask = dict(headers=headers, cookies=cookies, timeout=timeout, allow_redirects=False, stream=True)
+    if not bare or not hasattr(session, 'curl_options'):
+        return session.get(url, **ask)
+    from curl_cffi import CurlOpt
+    session.curl_options[CurlOpt.COOKIE] = bare.encode()
+    try:
+        return session.get(url, **{**ask, 'cookies': {k: v for k, v in cookies.items() if v is not None}})
+    finally:
+        del session.curl_options[CurlOpt.COOKIE]
+
+
 def _fetch(session, url, referer=None, cookies=None, timeout=20):
     """只拿响应头（stream），正文由 _text / _read 按上限读"""
     headers = {'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6'}
@@ -248,8 +263,7 @@ def _fetch(session, url, referer=None, cookies=None, timeout=20):
         return session.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True)
     # 带登录 Cookie 时自己跟重定向：每一跳重新挑 Cookie，跳到别的网站就不会带上这个网站的登录信息
     for _ in range(8):
-        r = session.get(url, headers=headers, cookies=_cookies_for(url, cookies), timeout=timeout,
-                        allow_redirects=False, stream=True)
+        r = _get(session, url, headers, _cookies_for(url, cookies), timeout)
         loc = r.headers.get('Location')
         if r.status_code not in _REDIRECTS or not loc:
             return r

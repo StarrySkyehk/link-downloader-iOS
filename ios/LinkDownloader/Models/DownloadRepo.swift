@@ -585,7 +585,10 @@ final class DownloadRepo: ObservableObject {
 
                 for fPath in files where FileManager.default.fileExists(atPath: fPath) {
                     let srcURL = URL(fileURLWithPath: fPath)
-                    let saved = try StorageManager.saveToDownloads(from: srcURL, filename: srcURL.lastPathComponent, subfolder: subfolder)
+                    let targetName = await Task.detached {
+                        PyBridge.shared.galleryName(key: key, name: srcURL.lastPathComponent)
+                    }.value
+                    let saved = try StorageManager.saveToDownloads(from: srcURL, filename: targetName, subfolder: subfolder)
                     if firstSaved == nil { firstSaved = saved }
                     let fSize = (try? FileManager.default.attributesOfItem(atPath: saved.url.path)[.size] as? NSNumber)?.int64Value ?? 0
                     totalBytes += fSize

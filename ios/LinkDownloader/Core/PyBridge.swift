@@ -299,6 +299,12 @@ final class PyBridge {
         _ = callDict("history_add", args: ["key": key, "index": index, "uri": uri, "size": size, "suffix": suffix])
     }
 
+    func galleryName(key: String, name: String) -> String {
+        let res = callDict("gallery_name", args: ["key": key, "name": name])
+        let out = (res["name"] as? String) ?? ""
+        return out.isEmpty ? name : out
+    }
+
     func historyDetails(rowId: Int64, mediaJSON: String, whereText: String) -> [[String]] {
         let raw = callRaw("history_details", args: ["row_id": rowId, "media_json": mediaJSON, "where": whereText])
         guard let data = raw.data(using: .utf8),
@@ -308,6 +314,19 @@ final class PyBridge {
 
     func historyList(search: String = "", section: Int64 = -1) -> [[String: Any]] {
         callArray("history_list", args: ["search": search, "section": section])
+    }
+
+    func historyTargets(mode: String, kind: String = "", section: Int64 = -1, search: String = "") -> [[String: Any]] {
+        callArray("history_targets", args: ["mode": mode, "kind": kind, "section": section, "search": search])
+    }
+
+    func historyDeleteSelected(mode: String, kind: String = "", section: Int64 = -1, search: String = "", ids: [Int64]) -> Int {
+        guard let data = try? JSONSerialization.data(withJSONObject: ids),
+              let jsonStr = String(data: data, encoding: .utf8) else { return 0 }
+        let res = callDict("history_delete_selected", args: [
+            "mode": mode, "kind": kind, "section": section, "search": search, "ids_json": jsonStr,
+        ])
+        return (res["deleted"] as? NSNumber)?.intValue ?? 0
     }
 
     func historySections() -> [[String: Any]] {

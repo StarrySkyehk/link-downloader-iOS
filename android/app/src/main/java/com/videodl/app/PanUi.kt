@@ -10,6 +10,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -232,7 +234,8 @@ private fun PanShareBody(s: PanShare, vm: MainViewModel) {
             Text(s.note, color = P.text2, fontSize = 13.sp, lineHeight = 18.sp)
         }
         if (s.provider in PAN_LOGIN_PROVIDERS) Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
-            PrimaryButton("扫码登录${s.name}", icon = LineIcons.User) { pan.startLogin(s.provider) }
+            val how = if (s.provider == "xunlei" || s.provider == "uc") "登录" else "扫码登录"
+            PrimaryButton(how + s.name, icon = LineIcons.User) { pan.startLogin(s.provider) }
         }
     }
     val single = s.roots.size == 1 && !s.roots[0].isDir
@@ -599,6 +602,27 @@ private fun ForgetAccount(l: PanLogin, vm: MainViewModel) {
 @Composable
 fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
     val ctx = LocalContext.current
+    if (l.provider == "xunlei") {
+        val portal = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val key = XunleiLoginActivity.takeResult(result)
+            if (!key.isNullOrEmpty()) {
+                if (vm.pan.login === l && !l.verifying) vm.pan.loginToken(l.provider, key)
+                else forgetXunlei(xunleiLoginName(key))
+            }
+        }
+        AlertDialog(onDismissRequest = { vm.pan.login = null }, containerColor = P.surface,
+            title = { Text("登录迅雷云盘", color = P.text) },
+            text = {
+                Column {
+                    Text(if (l.verifying) l.status else "请在独立的迅雷官网窗口里选择登录方式。登录成功后会自动返回。",
+                        color = P.text2, fontSize = 14.sp)
+                    ForgetAccount(l, vm)
+                }
+            },
+            confirmButton = { TextButton(enabled = !l.verifying, onClick = { portal.launch(XunleiLoginActivity.intent(ctx)) }) { Text("打开迅雷官网") } },
+            dismissButton = { TextButton(onClick = { vm.pan.login = null }) { Text("取消") } })
+        return
+    }
     var token by remember(l) { mutableStateOf<String?>(null) }
     LaunchedEffect(l) {
         while (true) {
@@ -623,12 +647,23 @@ fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
                 Spacer(Modifier.height(10.dp))
                 Text(l.status, fontSize = 14.sp, color = if (l.expired) P.err else P.text2)
                 Spacer(Modifier.height(8.dp))
-                Text((l.hint.ifEmpty { "请用${l.name} App 扫码" }) + "。\n手机扫不了自己的屏幕：先点「保存二维码」（或截屏），" +
-                    "再在${l.name} App 的「扫一扫」里选相册中的这张图片，然后回到这里。",
+                Text((l.hint.ifEmpty { "请用${l.scanner}扫码" }) + "。\n手机扫不了自己的屏幕：先点「保存二维码」（或截屏），" +
+                    "再在${l.scanner}的「扫一扫」里选相册中的这张图片，然后回到这里。",
                     fontSize = 13.sp, color = P.text3, lineHeight = 19.sp)
                 Spacer(Modifier.height(6.dp))
                 Text("登录信息加密保存在本机 App 里，只用于下载网盘分享。", fontSize = 12.sp, color = P.text4)
-                TextButton(onClick = { token = "" }) { Text("粘贴凭证登录（备用）", color = P.text2, fontSize = 13.sp) }
+                if (l.provider == "uc") {
+                    val webpage = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                        val saved = UcLoginActivity.takeResult(result)
+                        if (vm.pan.login === l) {
+                            if (saved.isNullOrBlank()) vm.pan.requestQr(l) else vm.pan.loginToken("uc", saved)
+                        }
+                    }
+                    TextButton(enabled = !l.verifying, onClick = {
+                        l.stopRequests()
+                        webpage.launch(UcLoginActivity.intent(ctx))
+                    }) { Text("在 UC 官网登录", color = P.accent) }
+                } else TextButton(onClick = { token = "" }) { Text("粘贴凭证登录（备用）", color = P.text2, fontSize = 13.sp) }
                 ForgetAccount(l, vm)
             }
         },
@@ -636,7 +671,7 @@ fun PanLoginDialog(l: PanLogin, vm: MainViewModel) {
             if (l.expired) TextButton(onClick = { vm.pan.requestQr(l) }) { Text("刷新二维码", color = P.accent) }
             else TextButton(enabled = l.png != null, onClick = {
                 val ok = l.png?.let { saveQr(ctx, it, l.name) } ?: false
-                vm.toast(if (ok) "✓ 已保存到相册「图片/${Storage.FOLDER}」，去${l.name} App 扫一扫里选这张图" else "保存失败，可以直接截屏")
+                vm.toast(if (ok) "✓ 已保存到相册「图片/${Storage.FOLDER}」，去${l.scanner}的扫一扫里选这张图" else "保存失败，可以直接截屏")
             }) { Text("保存二维码", color = P.accent) }
         },
         dismissButton = { TextButton(onClick = { vm.pan.login = null }) { Text("取消", color = P.text2) } })
@@ -739,7 +774,7 @@ fun PanAccountRows(vm: MainViewModel) {
     PAN_LOGIN_PROVIDERS.forEach { p ->
         val a = vm.pan.accounts.firstOrNull { it.provider == p }
         val name = PAN_PROVIDERS[p] ?: p
-        val web = p in PAN_BROWSER_LOGIN
+        val web = p in PAN_BROWSER_LOGIN || p == "xunlei" || p == "uc"
         val gone = a?.loggedIn == true && a.expired         // 登录已经失效：点一下就重新登录
         val ok = a?.loggedIn == true && !gone
         val who = if (a == null) "" else listOf(a.nickname, a.vip).filter { it.isNotEmpty() }.joinToString(" · ")
@@ -766,7 +801,8 @@ fun PanAccountRows(vm: MainViewModel) {
         val name = (PAN_PROVIDERS[p] ?: p).let { if (web) " $it " else it }
         AlertDialog(onDismissRequest = { confirmLogout = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
             title = { Text("退出${name}？".replace(" ？", "？"), color = P.text, fontSize = 18.sp) },
-            text = { Text(if (web) "本机保存的登录信息会被删除。想把给本软件的授权也收回，到${name}网页版的「账号与安全 → 已连接的应用」里移除。"
+            text = { Text(if (p == "xunlei" || p == "uc") "本机保存的登录信息会被删除，下次下载${name}的分享要重新登录。"
+                else if (web) "本机保存的登录信息会被删除。想把给本软件的授权也收回，到${name}网页版的「账号与安全 → 已连接的应用」里移除。"
                 else "本机保存的登录信息会被删除，下次下载${name}的分享要重新扫码。", color = P.text2, fontSize = 14.sp, lineHeight = 21.sp) },
             confirmButton = { TextButton(onClick = { confirmLogout = null; vm.pan.logout(p) }) { Text("退出", color = P.err) } },
             dismissButton = { TextButton(onClick = { confirmLogout = null }) { Text("取消", color = P.text2) } })

@@ -2,15 +2,17 @@
 import json
 import os
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
 import unittest
 from unittest import mock
-from testkit import needs, BRIDGE
+from testkit import needs, needs_program, BRIDGE, PROGRAMS
 from app import core
-from .support import core_settings
+from .support import _Server, core_settings
 from . import _TMP
 
 
@@ -22,6 +24,8 @@ class ExtractUrlsTest(unittest.TestCase):
             'https://a.com/x).': 'https://a.com/x',
             'https://a.com/movie_(cut)).': 'https://a.com/movie_(cut)',
             '链接：https://www.bilibili.com/video/BV1xx411c7mD?p=2!': 'https://www.bilibili.com/video/BV1xx411c7mD?p=2',
+            '看[https://b23.tv/abc](https://b23.tv/abc)。': 'https://b23.tv/abc',           # 从 AI 的对话里复制的
+            '[2024] https://a.com/x[1](2)': 'https://a.com/x[1',
         }
         for text, want in cases.items():
             self.assertEqual(core.extract_urls(text), [want], text)
@@ -206,7 +210,8 @@ class DouyinEmptyPageTest(unittest.TestCase):
         good = self.DATA % '{"item_list":[{"aweme_id":"123","desc":"标题","images":[{"uri":"a","url_list":["https://p.com/a.jpeg"]}]}]}'
         to = {'a': ('https://www.iesdouyin.com/share/note/123/?region=CN', good), 'b': ('https://www.iesdouyin.com/share/video/123/', self.EMPTY),
               'c': ('https://www.iesdouyin.com/share/user/MS4wLj', '<html></html>'),
-              'd': ('https://www.iesdouyin.com/share/mix/detail/77/', '<html></html>')}
+              'd': ('https://www.iesdouyin.com/share/mix/detail/77/', '<html></html>'),
+              'e': ('https://www.douyin.com/', '<html></html>'), 'f': ('https://www.douyin.com/article/7', '<html></html>')}
 
         def opened(_ie, url, *a, **k):
             asked.append(url)
@@ -223,9 +228,11 @@ class DouyinEmptyPageTest(unittest.TestCase):
             self.assertEqual(len(asked), 1)
             self.assertEqual(ie._real_extract('https://v.douyin.com/b')['title'], '标题')
             self.assertEqual(len(asked), 3)
-            with self.assertRaisesRegex(ex.ExtractorError, '不是作品'):
-                ie._real_extract('https://v.douyin.com/c')
+            self.assertEqual(ie._real_extract('https://v.douyin.com/c')['ie_key'], 'DouyinUser')
             self.assertEqual(ie._real_extract('https://v.douyin.com/d')['ie_key'], 'DouyinMix')
+            for code, word in (('e', '分享链接打不开'), ('f', '不是作品')):         # 失效的转到首页
+                with self.assertRaisesRegex(Exception, word):
+                    ie._real_extract('https://v.douyin.com/' + code)
 
     def test_selected_work(self):
         from app import explain
@@ -238,7 +245,7 @@ class DouyinEmptyPageTest(unittest.TestCase):
         wrong = dict(aweme_id='111', desc='其他作品')
         target = dict(aweme_id='123', desc='目标作品')
         body = self.DATA % json.dumps(dict(item_list=[wrong, target]))
-        self.assertEqual(explain.page_kind(author), 'user')
+        self.assertEqual(explain.page_kind(author), '')
         self.assertFalse(ex.DouyinShareIE.suitable(author))
         self.assertFalse(ex.DouyinShareIE.suitable(author + '?aweme_id=123wrong'))
         self.assertIsNone(ex.DouyinShareIE.work_id(link + '?from=/video/111'))
@@ -268,8 +275,7 @@ class DouyinEmptyPageTest(unittest.TestCase):
             for landing in (author, 'https://www.iesdouyin.com/share/playlet/detail/99/'):
                 ie._download_webpage_handle = mock.Mock(return_value=(body, types.SimpleNamespace(url=landing)))
                 if landing == author:
-                    with self.assertRaisesRegex(ex.ExtractorError, '不是作品'):
-                        ie._real_extract(link)
+                    self.assertEqual(ie._real_extract(link)['ie_key'], 'DouyinUser')
                 else:
                     self.assertEqual(ie._real_extract(link)['ie_key'], 'DouyinMix')
 
@@ -561,6 +567,364 @@ class WeixinChannelsTest(unittest.TestCase):
         self.assertNotEqual((site_login.for_url('https://weixin.qq.com/') or site_login.SITES[0]).key, 'tencent.com')
 
 
+@needs('yt_dlp')
+class PlatformNameTest(unittest.TestCase):
+    def test_names_match_extractors(self):
+        """平台名按解析器的名字查：错一个大小写，卡片上就是英文内部名，颜色、分区、「评论」标签也都没有了（番剧就这样错过）"""
+        from yt_dlp.extractor import list_extractor_classes
+        from app.core.links import PLATFORM_NAMES
+        core.yt()
+        keys = {ie.ie_key() for ie in list_extractor_classes()}
+        real = {k.lower(): k for k in keys}
+        self.assertEqual({k: real[k.lower()] for k in PLATFORM_NAMES if k not in keys and k.lower() in real}, {})
+        for key, name in (('BiliBiliBangumi', 'B站番剧'), ('BilibiliCheese', 'B站'), ('BilibiliAudio', 'B站'), ('Iqiyi', '爱奇艺')):
+            self.assertEqual(core.platform_name({'extractor_key': key}), name)
+
+
+@needs('yt_dlp')
+class CaptionTest(unittest.TestCase):
+    """作品的文案：标题合成一行，简介照作者写的样子留着换行（「复制文案」用的就是它）"""
+
+    def info(self, ie, url, page):
+        ie = getattr(core.yt().extractors, ie)
+        with core.new_ydl({'quiet': True, 'no_warnings': True, 'logger': core._Logger()}) as ydl, \
+                mock.patch.object(ie, '_download_webpage', lambda _ie, link, *_a, **_k: page(getattr(link, 'url', link))), \
+                mock.patch.object(ie, '_download_webpage_handle', lambda _ie, link, *_a, **_k: (page(link), types.SimpleNamespace(url=link))):
+            return ydl.extract_info(url, download=False)
+
+    def test_kuaishou(self):
+        text = '第一行\n\n第二行 #旅行'
+        photo = {'caption': text + '\n', 'photoId': '3xtest', 'photoUrl': 'https://x/v.mp4', 'mainMvUrls': [{'url': 'https://x/v.mp4'}]}
+        pc = 'window.__APOLLO_STATE__=' + json.dumps({'defaultClient': {'VisionVideoDetailPhoto:3xtest': photo}}) + ';'
+        phone = 'window.INIT_STATE = ' + json.dumps({'a': {'photo': photo}}) + ';'
+        for name, page in (('电脑网页', lambda url: pc), ('手机分享页', lambda url: phone if 'gifshow' in url else '{"result":2}')):
+            with self.subTest(name):
+                got = self.info('KuaishouShareIE', 'https://www.kuaishou.com/short-video/3xtest', page)
+                self.assertEqual((got['title'], got['description']), ('第一行 第二行 #旅行', text))
+
+    def test_xiaohongshu(self):
+        """网页里的话题写成「#旅行[话题]#」：App 里看到的只有「#旅行」"""
+        note = {'title': '', 'desc': '第一行\n第二行 #旅行[话题]# #好吃的 店[话题]#完 #a[话题]#', 'type': 'normal', 'user': {'nickname': '作者'},
+                'imageList': [{'urlDefault': 'https://sns-webpic-qc.xhscdn.com/1/2/abc!nd', 'width': 10, 'height': 10}]}
+        note_id = '65f0' * 6
+        page = 'window.__INITIAL_STATE__=' + json.dumps({'note': {'noteDetailMap': {note_id: {'note': note}}}}) + ';'
+        got = self.info('XiaoHongShuNoteIE', f'https://www.xiaohongshu.com/explore/{note_id}?xsec_token=x', lambda _url: page)
+        self.assertEqual((got['title'], got['description']),
+                         ('第一行 第二行 #旅行 #好吃的 店 完 #a', '第一行\n第二行 #旅行 #好吃的 店 完 #a'))
+
+
+@needs('yt_dlp')
+class QishuiTest(unittest.TestCase):
+    """汽水音乐：分享网页里的歌曲数据 → 音频、歌词、封面。免费的歌是整首，要会员的只有一段试听"""
+    SHORT = 'https://qishui.douyin.com/s/AbCdEf12/'
+    PAGE = 'https://music.douyin.com/qishui/share/track?track_id=7000000000000000123'
+    SONG = {'hasCopyright': True, 'status_code': 0, 'track_id': '7000000000000000123', 'kid': '', 'encrypt': False,
+            'url': 'https://v1-luna.douyinvod.com/a/video/tos/x/?br=126&mime_type=audio_mp4', 'duration': 200.5, 'previewStart': 0, 'previewEnd': 200.5,
+            'trackName': '测试 的歌', 'artistName': '甲 / 乙', 'coverURL': 'https://p3-luna.douyinpic.com/img/tos-cn-v/abc~c5_375x375.jpg',
+            'trackInfo': {'duration': 200500, 'artists': [{'name': '甲'}, {'name': '乙'}], 'album': {'name': '专辑'},
+                          'bit_rates': [{'br': 68000, 'size': 1700000}, {'br': 132000, 'size': 3300000}, {'br': 260000, 'size': 6600000}],
+                          'preview': {'bit_rates': [{'br': 68400, 'size': 510000}, {'br': 132400, 'size': 990000}]}},
+            'lyrics': {'lyricType': 'krc', 'sentences': [
+                {'startMs': 0, 'endMs': 3000, 'text': '作曲：甲'}, {'startMs': 61234, 'endMs': 65000, 'text': '第一句'},
+                {'startMs': 65000, 'endMs': 65500, 'text': '  '}, {'startMs': 100000, 'endMs': 104000, 'text': '第二句'}]}}
+
+    @staticmethod
+    def page(song):
+        return ('<html><script>window._SSR_DATA = {"a":1}</script><script>_ROUTER_DATA = '
+                + json.dumps({'loaderData': {'track_layout': None, 'track_page': {'audioWithLyricsOption': song}}}, ensure_ascii=False)
+                + ';</script></html>')
+
+    def run_ie(self, link=SHORT, final=PAGE + '&sec_sharer_id=SECRET', html=None, **changes):
+        song, asked = {**self.SONG, **changes}, []
+
+        def page(ie, url, video_id, note=None, headers=None, **kw):
+            asked.append(url)
+            return self.page(song) if html is None else html, types.SimpleNamespace(url=final)
+        with core.new_ydl({'quiet': True, 'no_warnings': True, 'logger': core._Logger()}) as ydl, \
+                mock.patch.object(core.yt().extractors.QishuiTrackIE, '_download_webpage_handle', page):
+            return ydl.extract_info(link, download=False), asked
+
+    def test_links(self):
+        ex = core.yt().extractors
+        for url in (self.SHORT, self.PAGE, self.PAGE + '&x=1', 'https://music.douyin.com/qishui/share/playlist?playlist_id=1'):
+            self.assertEqual([ie.__name__ for ie in ex.CUSTOM_EXTRACTORS if ie.suitable(url)], ['QishuiTrackIE'], url)
+        for url in ('https://qishui.douyin.com/', 'https://music.douyin.com/', 'https://v.douyin.com/AbCdEf12/', 'https://qishui.douyin.com.evil.cn/s/AbC/'):
+            self.assertFalse(ex.QishuiTrackIE.suitable(url), url)
+        self.assertEqual(core.extract_urls(f'《测试的歌》@汽水音乐 {self.SHORT}'), [self.SHORT])
+
+    def test_whole_song(self):
+        info, asked = self.run_ie()
+        self.assertEqual(asked, [self.SHORT])                           # 短链接转到的那一页就有数据，不用再请求一次
+        self.assertEqual((info['id'], info['title'], info['uploader'], info['duration'], info['webpage_url']),
+                         ('7000000000000000123', '测试 的歌 - 甲、乙', '甲、乙', 200.5, self.PAGE))      # 分享者的编号不留下
+        self.assertEqual(info['thumbnail'], 'https://p3-luna.douyinpic.com/img/tos-cn-v/abc~c5_1080x1080.jpg')
+        self.assertEqual(core.platform_name(info), '汽水音乐')
+        self.assertEqual([o.label for o in core.build_options(info)], ['仅音频 · AAC · 132 kbps · M4A · 3.1 MB', '仅音频 · 转为 MP3'])
+        for mode in ('zh_orig', 'zh', 'all'):
+            self.assertEqual(core.pick_subtitles(info, mode), (['歌词'], []))
+        self.assertEqual((core.subs_label(['歌词']), core.subs_label(['简中', '英文'])), ('歌词', '字幕 简中/英文'))
+        self.assertEqual(info['subtitles']['歌词'][0]['ext'], 'lrc')
+        self.assertEqual(info['subtitles']['歌词'][0]['data'],
+                         '[ti:测试 的歌]\n[ar:甲、乙]\n[al:专辑]\n[00:00.00]作曲：甲\n[01:01.23]第一句\n[01:40.00]第二句\n')
+        _, asked = self.run_ie(self.PAGE + '&sec_sharer_id=SECRET')
+        self.assertEqual(asked, [self.PAGE])
+
+    def test_preview_only(self):
+        """要会员的歌：网页给的是中间一段。名字和选项里都写明，歌词从这一段的开头算"""
+        info, _ = self.run_ie(previewStart=60, previewEnd=120)
+        self.assertEqual((info['title'], info['duration']), ('测试 的歌 - 甲、乙（试听片段）', 60))
+        self.assertEqual(core.preview_note(info), '这首歌要会员才能听整首，下载下来只有一段试听：1:00（整首 3:20）')
+        self.assertEqual(core.preview_note(self.run_ie()[0]), '')
+        self.assertEqual([o.label for o in core.build_options(info)],
+                         ['仅音频 · 试听 1:00 / 整首 3:20 · AAC · 132 kbps · M4A · 967 KB', '仅音频 · 试听 1:00 / 整首 3:20 · 转为 MP3'])
+        lines = ['[00:01.23]第一句', '[00:40.00]第二句']
+        self.assertEqual(info['subtitles']['歌词'][0]['data'].splitlines()[3:], lines)
+        same, _ = self.run_ie(previewStart=60, previewEnd=120, duration=None)       # 整首多长写在两个地方，少一个也不能把试听当成整首
+        self.assertEqual((same['title'], same['subtitles']), (info['title'], info['subtitles']))
+        rows = [{'startMs': 1000, 'text': '前面的'}, {'startMs': 61234, 'text': '第一句'}, {'startMs': 100000, 'text': '第二句'}, {'startMs': 130000, 'text': '后面的'}]
+        info, _ = self.run_ie(previewStart=60, previewEnd=120, lyrics={'sentences': rows})             # 没写到哪里结束的歌词也要
+        self.assertEqual(info['subtitles']['歌词'][0]['data'].splitlines()[3:], lines)
+
+    def test_phone_saves_the_lyrics(self):
+        """手机版：只存歌曲也要存歌词（以前只有下视频才去下字幕，解析结果上写着「歌词」，却从来不会存）。别的「仅音频」照旧不存字幕"""
+        sys.path.insert(0, BRIDGE)
+        import android_bridge as b
+        song, _ = self.run_ie()
+        video = {'id': 'v', 'title': 't', 'extractor_key': 'Test', 'webpage_url': 'https://media.example.invalid/v', 'duration': 9,
+                 'formats': [{'format_id': 'a', 'url': 'https://media.example.invalid/a', 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a.40.2'}],
+                 'subtitles': {'zh': [{'ext': 'srt', 'data': '1\n00:00:00,000 --> 00:00:01,000\n字\n'}]}}
+
+        def stream(_info, _opt, out, *_a, **_k):
+            path = os.path.join(out, 'audio.m4a')
+            with open(path, 'wb') as f:
+                f.write(b'x')
+            return [path], []
+        cb = mock.Mock(is_cancelled=lambda: False)
+        for info, want, langs in ((song, True, ['歌词']), (song, False, []), (video, True, [])):
+            with self.subTest(info['id'], want=want), mock.patch.object(b, '_core', core), mock.patch.object(b, '_download_option', stream):
+                r = b._video_result(info, 'unused', None, core._Logger(), probe=False)
+                self.addCleanup(b.release_result, r['key'])
+                out = tempfile.mkdtemp(dir=_TMP)
+                got = json.loads(b.download(r['key'], r['options'][0]['choice'], out, cb, want))
+                self.assertEqual([(s['lang'], s['ext']) for s in got['subs']], [(n, 'lrc') for n in langs], got)
+                for s in got['subs']:
+                    with open(s['path'], encoding='utf-8') as f:
+                        self.assertIn('[01:01.23]第一句', f.read())
+
+    def test_what_goes_into_the_file(self):
+        """写进歌曲文件的歌名、歌词。没有名字的歌写「汽水音乐_编号」；抖音视频的配乐也有歌名、歌手，那不是这个文件的"""
+        from app import song_tags
+        words = {'lyrics': '[00:00.00]作曲：甲\n[01:01.23]第一句\n[01:40.00]第二句\n'}
+        whole = {'title': '测试 的歌', 'artist': '甲、乙', 'album': '专辑'}
+        bare = dict(lyrics={}, trackInfo=None, artistName='-', trackName='')
+        for name, changes, want in (('整首', {}, whole | words),
+                                    ('试听', dict(previewStart=60, previewEnd=120), whole | {'title': '测试 的歌（试听片段）', 'lyrics': '[00:01.23]第一句\n[00:40.00]第二句\n'}),
+                                    ('什么都没写', bare, {'title': '汽水音乐_7000000000000000123'}),
+                                    ('夹着别的字符', dict(trackName='歌\0名\x1f'), whole | words | {'title': '歌名'})):
+            with self.subTest(name):
+                info, _ = self.run_ie(**changes)
+                self.assertEqual(song_tags.of(info), want)
+                self.assertEqual(song_tags.of(dict(info, extractor_key='DouyinShare')), {})
+
+    def test_no_lyrics_or_names(self):
+        info, _ = self.run_ie(lyrics={}, trackInfo=None, artistName='-', trackName='')
+        self.assertEqual((info['title'], info.get('subtitles') or {}), ('汽水音乐_7000000000000000123', {}))
+        self.assertEqual([o.label for o in core.build_options(info)][1], '仅音频 · 转为 MP3')           # 大小、码率没写也照常能下
+
+    WAYS = (('整首还是整首', {}, {}, True), ('试听还是试听', dict(previewStart=60, previewEnd=120), dict(previewStart=60, previewEnd=120), True),
+            ('整首变试听', {}, dict(previewStart=60, previewEnd=120), False), ('试听变整首', dict(previewStart=60, previewEnd=120), {}, False))
+
+    def test_refreshed_song_is_still_the_same(self):
+        """地址过期重新解析，网页这次给的是试听（或者反过来）：不能顶着原来的名字存下来"""
+        sys.path.insert(0, BRIDGE)
+        import android_bridge as b
+        man = core.DownloadManager(core_settings, lambda t: None, lambda *a: None)
+        cb = mock.Mock(is_cancelled=lambda: False)
+        for name, was, now, same in self.WAYS:
+            info, fresh = self.run_ie(**was)[0], self.run_ie(**now)[0]
+            opts = core.build_options(info)
+            task = core.DownloadTask(types.SimpleNamespace(info=info, title=info['title'], options=opts), opts[0], _TMP)
+            with mock.patch.object(b, '_core', core):
+                r = b._video_result(dict(info), 'unused', None, core._Logger(), probe=False)
+                self.addCleanup(b.release_result, r['key'])
+                opt = b.results.video(r['key'])[1][0]
+            for where, again in (('电脑', lambda: man._reparse(task, info, core._Logger())), ('手机', lambda: b._refresh_info(r['key'], opt, cb, True))):
+                with self.subTest(name, where=where), mock.patch.object(core, 'extract', lambda *a, **k: dict(fresh)), \
+                        mock.patch.object(core, 'ensure_js_runtime', lambda *a, **k: None), mock.patch.object(b, '_core', core):
+                    if same:
+                        self.assertEqual(again()['title'], info['title'])
+                    else:
+                        with self.assertRaisesRegex(Exception, '长度变了'):
+                            again()
+
+    def test_not_treated_as_douyin(self):
+        """分享网页在抖音的域名下面，可是不用排抖音的队、不用登录抖音，首页也不能说成抖音的"""
+        from app import explain, login_check
+        urls = (self.SHORT, self.PAGE, 'https://v.douyin.com/AbCdEf12/', 'https://www.douyin.com/video/123')
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop('app.extractors', None)                     # 刚打开软件，解析内核还没加载
+            self.assertEqual([core.needs_queue(u) for u in urls], [False, False, True, True])
+        core.yt()
+        self.assertEqual([core.needs_queue(u) for u in urls], [False, False, True, True])
+        self.assertEqual([login_check.key_of(u) for u in urls], ['', '', 'douyin.com', 'douyin.com'])
+        for raw in ('HTTP Error 403: Forbidden', 'HTTP Error 401: Unauthorized', 'please log in'):
+            msg, raw = core.friendly_error(Exception(f'[QishuiTrack] 1: Unable to download webpage: {raw}'), self.PAGE)
+            w = explain.explain(self.PAGE, msg, raw, core_settings(), check=lambda *a, **k: self.fail('问了登录'))
+            self.assertEqual((w.act, w.site), ('', ''), w)
+            for url in (self.PAGE, self.SHORT):
+                self.assertNotIn('登录', core.friendly_error(Exception(raw), url)[0])       # 没有登录的地方，别叫人去登录
+        for url in ('https://qishui.douyin.com/', 'https://music.douyin.com/'):
+            self.assertRegex(explain.wrong_page(url).text, '汽水音乐的首页.*一首歌')
+            self.assertNotIn('视频', explain.nothing_found(url, core_settings()).text)
+        self.assertIn('抖音的首页', explain.wrong_page('https://www.douyin.com/').text)
+
+    def test_preview_is_not_the_song(self):
+        """下过试听，后来能下整首了：不能说「已经下载过了」"""
+        self.assertEqual([[o.tag for o in core.build_options(self.run_ie(**kw)[0])] for kw in ({}, dict(previewStart=60, previewEnd=120))],
+                         [['音频', 'MP3'], ['试听', '试听 MP3']])
+
+    def test_errors(self):
+        gone = dict(status_code=1000091, hasCopyright=False, url='', trackName='-', artistName='-')
+        for kw, word in ((gone, '听不了'), ({'encrypt': True}, '加了密'), ({'kid': 'abc'}, '加了密'), ({'html': '<html></html>'}, '过一会儿再试'),
+                         ({'final': 'https://music.douyin.com/qishui/share/playlist?playlist_id=1'}, '单曲'), ({'final': self.SHORT, 'html': '{"message":"404 not found"}'}, '打不开'), ({'final': self.SHORT, 'html': '{}'}, '过一会儿再试'), ({'final': 'https://music.douyin.com/', 'html': ''}, '打不开'),
+                         ({'track_id': '7000000000000000999'}, '过一会儿再试')):
+            with self.assertRaises(Exception) as cm:
+                self.run_ie(**kw)
+            msg, raw = core.friendly_error(cm.exception, self.SHORT)
+            self.assertIn(word, msg, kw)
+            self.assertFalse(core.needs_login(raw), raw)            # 网页上没有登录，别叫人去登录
+
+@needs('yt_dlp', 'mutagen')
+@needs_program('ffmpeg')
+class SongTagsTest(unittest.TestCase):
+    """歌名、歌手、专辑、歌词写在歌曲文件里面（app/song_tags.py）：电脑版、手机版各下一遍自制的歌，读出来核对。声音不能动"""
+    LINES = '[00:00.00]作曲：甲\n[01:01.23]第一句\n[01:40.00]第二句\n'
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=_TMP)
+        self.saved = os.path.join(self.dir, 'saved')
+        os.mkdir(self.saved)
+        for args in (('sine=duration=2', '-c:a', 'aac', '-movflags', '+faststart', 'a.m4a'), ('color=size=64x64', '-frames:v', '1', 'c.jpg')):
+            subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-f', 'lavfi', '-i', *args], cwd=self.dir, check=True)
+        self.asked = []
+
+        def serve(h, n):
+            self.asked.append(h.path)
+            with open(os.path.join(self.dir, h.path[1:]), 'rb') as f:
+                body = f.read()
+            h.send_response(200)
+            h.send_header('Content-Length', str(len(body)))
+            h.end_headers()
+            h.wfile.write(body)
+        srv = _Server(serve)
+        self.addCleanup(srv.close)
+        self.info, _ = QishuiTest().run_ie()
+        self.info['formats'][0]['url'] = f'http://127.0.0.1:{srv.port}/a.m4a'
+        self.info['thumbnail'] = f'http://127.0.0.1:{srv.port}/c.jpg'
+        self.info['thumbnails'] = [{'url': self.info['thumbnail']}]
+
+    def sound(self, path):
+        """声音数据的校验值，不管文件里还写了什么"""
+        return subprocess.check_output([PROGRAMS['ffmpeg'], '-v', 'error', '-i', path, '-map', '0:a', '-c', 'copy', '-f', 'md5', '-'])
+
+    @staticmethod
+    def read(path):
+        if path.endswith('.mp3'):
+            from mutagen.id3 import ID3
+            tags = ID3(path)
+            return tags.version[:2], [tags[k].text[0] for k in ('TIT2', 'TPE1', 'TALB')], [x.text for x in tags.getall('USLT')], len(tags.getall('APIC'))
+        from mutagen.mp4 import MP4
+        tags = MP4(path).tags
+        return 'mp4', [tags[k][0] for k in ('\xa9nam', '\xa9ART', '\xa9alb')], tags['\xa9lyr'], len(tags.get('covr', []))
+
+    def download(self, convert='', cover=True, section=None):
+        settings, logs = core_settings(), []
+        settings.embed_cover = cover
+        man = core.DownloadManager(lambda: settings, lambda t: None, lambda level, msg, *a: logs.append(msg))
+        opt = next(o for o in core.build_options(self.info) if o.convert == convert)
+        task = core.DownloadTask(core.ParsedVideo(self.info['webpage_url'], self.info, self.info['title'], '汽水音乐', 1, '', [opt]), opt, self.saved)
+        task.save_subs, task.section = False, section           # 歌词不另存，也要写进文件
+        man._download(task)
+        self.assertEqual(task.status, core.DONE, (task.error, task.error_raw))
+        return task, logs
+
+    def test_desktop(self):
+        for convert, kind in (('', 'mp4'), ('mp3', (2, 3))):
+            for cover in (True, False):
+                with self.subTest(convert or 'm4a', cover=cover):
+                    task, _ = self.download(convert, cover)
+                    self.assertEqual(self.read(task.filepath), (kind, ['测试 的歌', '甲、乙', '专辑'], [self.LINES], int(cover)))
+                    self.assertEqual((task.note, os.listdir(self.saved)), ('', [os.path.basename(task.filepath)]))
+                    if not convert:
+                        self.assertEqual(self.sound(task.filepath), self.sound(os.path.join(self.dir, 'a.m4a')))
+                    os.remove(task.filepath)
+
+    def test_in_pieces(self):
+        """分成一段一段的 M4A，每段里写着声音在文件的哪里：前面写进歌词、嵌进封面，每一段的位置都要跟着改，不然放几秒以后全是杂音"""
+        source = os.path.join(self.dir, 'pieces.m4a')
+        subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-i', 'a.m4a', '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov',
+                        '-frag_duration', '300000', source], cwd=self.dir, check=True)
+        with open(source, 'rb') as f:
+            self.assertGreater(f.read().count(b'moof'), 3)
+        self.info['formats'][0]['url'] = self.info['formats'][0]['url'].replace('a.m4a', 'pieces.m4a')
+        for cover in (True, False):
+            with self.subTest(cover=cover):
+                task, _ = self.download(cover=cover)
+                self.assertEqual(self.read(task.filepath), ('mp4', ['测试 的歌', '甲、乙', '专辑'], [self.LINES], int(cover)))
+                self.assertEqual(self.sound(task.filepath), self.sound(source))
+                os.remove(task.filepath)
+
+    def test_part_of_a_song(self):
+        """只下一段：歌词的时间是从整首的开头算的，对不上，不写。别的照写"""
+        task, _ = self.download(section=(0.5, 1.5))
+        from mutagen.mp4 import MP4
+        tags = MP4(task.filepath).tags
+        self.assertEqual((tags['\xa9nam'], tags['\xa9ART'], tags.get('\xa9lyr'), len(tags['covr'])), (['测试 的歌'], ['甲、乙'], None, 1))
+
+    def test_disk_full(self):
+        """写不进去：歌照样存下来，和下到的一模一样，不留半截文件；卡片上说一声"""
+        from app import song_tags
+        real, left = os.replace, []
+
+        def full(src, dst):
+            if not os.path.basename(src).startswith('tmp'):
+                return real(src, dst)
+            left.append(src)                # 写好的那一份，换上去之前
+            raise OSError(28, '磁盘满了')
+        with mock.patch.object(os, 'replace', full):
+            task, logs = self.download(cover=False)
+        self.assertEqual([os.path.exists(p) for p in left], [False])
+        with open(task.filepath, 'rb') as f, open(os.path.join(self.dir, 'a.m4a'), 'rb') as src:
+            self.assertEqual(f.read(), src.read())
+        self.assertEqual((task.note, os.listdir(self.saved)), (song_tags.FAILED, [os.path.basename(task.filepath)]))
+        self.assertTrue([x for x in logs if '磁盘满了' in x], logs)
+
+    def test_phone(self):
+        """手机版：存进手机时出了错，点「重试」接着用已经下好的这一份，不能当成被人动过的"""
+        sys.path.insert(0, BRIDGE)
+        import android_bridge as b
+        cb = mock.Mock(is_cancelled=lambda: False)
+        with mock.patch.object(b, '_core', core):
+            r = b._video_result(self.info, 'unused', None, core._Logger(), probe=False)
+            self.addCleanup(b.release_result, r['key'])
+            out = os.path.join(self.dir, 'job')
+            os.mkdir(out)
+            with open(os.path.join(out, '.job-owner'), 'wb') as f:
+                f.write(b'our job')
+            for again in (False, True):
+                with self.subTest(again=again):
+                    self.asked.clear()
+                    got = json.loads(b.download(r['key'], r['options'][0]['choice'], out, cb, False))
+                    self.assertEqual((got.get('error'), got.get('note')), (None, ''), got)
+                    path, = got['files']
+                    self.assertEqual(self.read(path), ('mp4', ['测试 的歌', '甲、乙', '专辑'], [self.LINES], 0))
+                    self.assertEqual(self.sound(path), self.sound(os.path.join(self.dir, 'a.m4a')))
+                    self.assertEqual(bool(self.asked), not again)
+            with open(path, 'ab') as f:         # 真被动过的照样不认
+                f.write(b'x')
+            self.assertTrue(json.loads(b.download(r['key'], r['options'][0]['choice'], out, cb, False)).get('restart'))
+
+
 class XiaoHongShuLinkTest(unittest.TestCase):
     """小红书 App 分享出来的短链接换过域名（xhslink.com → xhslink.cn）：都要认，不然会一路跳到登录页，报「暂不支持这个网站」"""
 
@@ -574,8 +938,305 @@ class XiaoHongShuLinkTest(unittest.TestCase):
             self.assertFalse(IE.suitable(url), url)
 
 
+@needs('yt_dlp')
+class ShareLinkTest(unittest.TestCase):
+    """手机上复制的链接：App 里「分享 → 复制链接」给的短链，还有手机网页的网址"""
+    W, BV = 'https://www.bilibili.com/', 'BV1xx411c7mD'
+    NOTE = '65f0a1b2c3d4e5f607182930'
+
+    @staticmethod
+    def timed_out(url):
+        ex, error = core.yt().extractors, OSError('Read timed out')
+        error.request = types.SimpleNamespace(url=url)
+        return ex.ExtractorError('Unable to download webpage: Read timed out', cause=ex.TransportError(cause=error))
+
+    def run_ie(self, name, url, to='', status=200, stuck='', page=None, body=b'{"code":-404}'):
+        """短链 url 转到 to，那里回 body。stuck：转到那里就一直不回话；page(网址)：再打开别的网页回什么。self.waits：每次肯等几秒"""
+        ex, waits = core.yt().extractors, []
+        self.waits = waits
+
+        def opened(_ie, link, *_a, expected_status=None, **_k):
+            waits.append(link.extensions['timeout'])
+            if status >= 400 and not (expected_status and expected_status(status)):
+                raise ex.ExtractorError(f'HTTP Error {status}')
+            if stuck:
+                raise self.timed_out(stuck)
+            return types.SimpleNamespace(url=to, status=status, read=lambda _size: body)
+
+        def read(_ie, link, *_a, fatal=True, **_k):
+            waits.append(getattr(link, 'extensions', {}).get('timeout'))
+            return page(getattr(link, 'url', link))
+        ie = getattr(ex, name + 'IE')
+        with core.new_ydl({'quiet': True, 'no_warnings': True, 'logger': core._Logger()}) as ydl, mock.patch.object(ie, '_request_webpage', opened), \
+                mock.patch.object(ie, '_download_webpage', read), \
+                mock.patch.object(ie, '_download_webpage_handle', lambda _ie, link, *_a, **_k: (page(link), types.SimpleNamespace(url=link))):
+            return ydl.get_info_extractor(ie.ie_key())._real_extract(url)
+
+    def test_bilibili(self):
+        """手机网页、番剧网页前面多一段语言的：内核不认，换成它认的。短链先看转到哪里"""
+        ie, W, BV = core.yt().extractors.BilibiliShareIE, self.W, self.BV
+        for url, to, want in ((f'https://m.bilibili.com/video/{BV}?p=2&share_source=copy', '', f'video/{BV}?p=2&share_source=copy'),
+                              ('https://m.bilibili.com/bangumi/play/ep101#top', '', 'bangumi/play/ep101'), (W + 'zh-Hans/bangumi/play/ep101', '', 'bangumi/play/ep101'),
+                              ('https://bilibili.com/en/bangumi/play/ss5?a=1', '', 'bangumi/play/ss5?a=1'), ('https://m.bilibili.com/zh-Hant/bangumi/media/md7', '', 'bangumi/media/md7'),
+                              (f'{W}s/video/{BV}', '', f'video/{BV}'), ('https://b23.tv/AbCdEf', f'{W}video/{BV}?p=3', f'video/{BV}?p=3'),
+                              ('https://www.b23.tv/ep101', W + 'en/bangumi/play/ep101', 'bangumi/play/ep101'), ('http://bili2233.cn/AbC', f'https://m.bilibili.com/video/{BV}', f'video/{BV}'),
+                              ('https://b23.tv/AbC', W + 'opus/998', 'opus/998'),
+                              *((f'https://m.bilibili.com/{p}', '', p) for p in ('cheese/play/ep1', 'audio/au1', f'festival/2026?bvid={BV}', f'list/ml1?bvid={BV}', f'medialist/play/ml1/{BV}'))):
+            with self.subTest(url):
+                self.assertTrue(ie.suitable(url))
+                self.assertEqual(self.run_ie('BilibiliShare', url, to)['url'], W + want)
+                self.assertFalse(ie.suitable(W + want))              # 再认一次就没完没了了
+        self.assertEqual(self.run_ie('BilibiliShare', 'https://b23.tv/AbC', 'https://live.bilibili.com/6')['url'], 'https://live.bilibili.com/6')
+        for url in (f'{W}video/{BV}', f'https://bilibili.com/video/{BV}', 'https://m.bilibili.com/opus/1', 'https://m.bilibili.com/dynamic/1', W, 'https://m.bilibili.com/',
+                    'https://b23.tv/', 'https://b23.tv.evil.com/a', 'https://space.bilibili.com/1', 'https://live.bilibili.com/h5/6'):
+            self.assertFalse(ie.suitable(url), url)
+        from app import bili_lists
+        self.assertEqual(bili_lists.match('https://m.bilibili.com/space/123?from=search'), {'type': 'space', 'mid': '123'})
+
+    def test_bilibili_sent_back(self):
+        """换成内核认的写法，B站 又转回带语言的那一种：换过一次就停，不来回转个没完"""
+        import io
+        from yt_dlp.networking import Response
+        asked, W = [], self.W
+
+        def answer(self, req):
+            url = getattr(req, 'url', req)
+            asked.append(url)
+            return Response(io.BytesIO(b'<html><title>x</title></html>'), url if '/zh-Hans/' in url else url.replace(W, W + 'zh-Hans/'), {'Content-Type': 'text/html'})
+        with mock.patch.object(core.yt().YoutubeDL, 'urlopen', answer):
+            for url in (f'{W}video/{self.BV}', f'https://m.bilibili.com/video/{self.BV}', 'https://m.bilibili.com/festival/abc'):
+                asked.clear()
+                with self.subTest(url), core.new_ydl({'quiet': True, 'no_warnings': True, 'logger': core._Logger()}) as ydl, self.assertRaisesRegex(Exception, 'Unsupported URL'):
+                    ydl.extract_info(url, download=False)
+                self.assertLess(len(asked), 10, url)
+
+    def test_dead(self):
+        """短链失效了、没复制完整：网站转到首页，或者原地说没有，不报错。以前说成「网站改版了」「网络连接失败」"""
+        from app import explain
+        home, login = 'https://www.xiaohongshu.com/explore', 'https://www.xiaohongshu.com/login?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2F'
+        for name, url, kw in (('BilibiliShare', 'https://b23.tv/AbC', {'to': 'https://b23.tv/AbC'}), ('BilibiliShare', 'https://b23.tv/AbC', {'to': 'https://b23.tv/AbC', 'status': 404}),
+                              ('BilibiliShare', 'https://bili2233.cn/AbC', {'to': 'https://bili2233.cn/AbC'}), ('BilibiliShare', 'https://www.b23.tv/AbC', {'to': 'https://www.b23.tv/AbC'}),
+                              ('KuaishouShare', 'https://v.kuaishouapp.com/s/AbC', {'to': 'https://www.kuaishou.com/new-reco'}), ('KuaishouShare', 'https://www.kuaishou.com/f/AbC', {'to': 'https://www.kuaishou.com/new-reco'}),
+                              ('XiaoHongShuNote', 'http://xhslink.cn/o/AbC', {'to': home}), ('XiaoHongShuNote', 'http://xhslink.com/a/AbC', {'to': login + 'explore'}),
+                              ('BilibiliShare', 'https://bili2233.cn/AbC', {'to': self.W}), ('XiaoHongShuNote', 'http://xhslink.com/a/AbC', {'to': home}),
+                              ('XiaoHongShuNote', 'http://xhslink.com/a/AbC', {'stuck': home}), ('KuaishouShare', 'https://v.kuaishou.com/AbC', {'to': 'https://www.kuaishou.com/new-reco'}),
+                              ('KuaishouShare', 'https://v.kuaishou.com/AbC', {'stuck': 'https://kuaishou.com/'})):
+            with self.subTest(url, **kw), self.assertRaisesRegex(Exception, explain.DEAD_SHARE):
+                self.run_ie(name, url, **kw)
+        for name, url, kw, word in (('BilibiliShare', 'https://b23.tv/AbC', {'to': 'https://b23.tv/AbC', 'status': 502}, 'HTTP Error 502'),
+                                    ('BilibiliShare', 'http://b23.tv/AbC', {'stuck': 'https://b23.tv/AbC/'}, 'Read timed out'),            # 只换成 https、多一个斜杠，不算转走了
+                                    ('BilibiliShare', 'http://b23.tv/AbC', {'to': 'https://b23.tv/AbC/', 'body': b'{"code":-500}'}, '这次没有转到作品'),
+                                    ('BilibiliShare', 'https://b23.tv/AbC', {'to': 'https://b23.tv/AbC', 'body': b'{"code":-500}'}, '这次没有转到作品'),            # 不是「没有」，是一时出错
+                                    ('KuaishouShare', 'http://v.kuaishou.com/AbC', {'stuck': 'https://v.kuaishou.com/AbC/'}, 'Read timed out'),        # 短链自己就连不上：是网络的问题
+                                    ('KuaishouShare', 'https://v.kuaishou.com/AbC', {'stuck': 'http://v.kuaishouapp.com/DefGhi'}, 'Read timed out'),            # 停在中间那一跳，也是
+                                    ('BilibiliShare', 'https://b23.tv/AbC', {'stuck': self.W + 'video/' + self.BV}, 'Read timed out'),
+                                    ('KuaishouShare', 'https://v.kuaishou.com/AbC', {'to': 'https://www.kuaishou.com/profile/3x'}, '快手的个人主页.*打开想下载的那个视频'),
+                                    ('KuaishouShare', 'https://v.kuaishou.com/AbC', {'stuck': 'https://www.kuaishou.com/profile/3x'}, '快手的个人主页'),          # 主页打不开也知道是主页
+                                    ('XiaoHongShuNote', 'http://xhslink.com/a/AbC', {'to': login + 'user%2Fprofile%2F' + self.NOTE}, '小红书的个人主页'),
+                                    ('KuaishouShare', 'https://v.kuaishou.com/AbC', {'to': 'https://www.kuaishou.com/samecity/1'}, '不是作品'),
+                                    ('XiaoHongShuNote', 'http://xhslink.com/a/AbC', {'to': f'https://www.xiaohongshu.com/user/profile/{self.NOTE}?a=1'}, '小红书的个人主页'),
+                                    ('XiaoHongShuNote', 'http://xhslink.com/a/AbC', {'to': 'https://www.xiaohongshu.com/404?x=1'}, '笔记已删除')):
+            with self.subTest(url, **kw), self.assertRaisesRegex(Exception, word):
+                self.run_ie(name, url, **kw)
+
+    def test_xiaohongshu_login(self):
+        """转到登录页、验证页的，笔记的地址编了码跟在后面：说要登录，不说「网站改版了」「笔记已删除」"""
+        for page in ('login', 'website-login/captcha'):
+            to = f'https://www.xiaohongshu.com/{page}?redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fdiscovery%2Fitem%2F{self.NOTE}'
+            with self.assertRaises(Exception) as got:
+                self.run_ie('XiaoHongShuNote', 'http://xhslink.com/a/AbC', to, page=lambda url: '')
+            self.assertTrue(core.needs_login(str(got.exception)), got.exception)
+        with self.assertRaisesRegex(Exception, '小红书不让访问：IP存在风险，请切换'):            # 登录了也没用的，不叫人去登录
+            self.run_ie('XiaoHongShuNote', 'http://xhslink.com/a/AbC', to.replace('/captcha?', '/error?error_msg=IP%E5%AD%98%E5%9C%A8%E9%A3%8E%E9%99%A9%EF%BC%8C%E8%AF%B7%E5%88%87%E6%8D%A2&'), page=lambda url: '')
+
+    def test_kuaishou_from_abroad(self):
+        """网络出口在国外：短链转到的电脑网页一直不回话，手机分享页也常常连不上，多试几次"""
+        photo = {'caption': '标题', 'photoId': '3xtest', 'mainMvUrls': [{'url': 'https://x/v.mp4'}]}
+
+        def page(url):
+            asked.append(url)
+            if url != phone:
+                return False                    # 电脑网页打不开
+            if asked.count(phone) < good:
+                raise self.timed_out(url)
+            return 'window.INIT_STATE = ' + json.dumps({'a': {'photo': photo}}) + ';'
+        pc, phone = 'https://www.kuaishou.com/short-video/3xtest', 'https://m.gifshow.com/fw/photo/3xtest'
+        for good in (1, 3):
+            asked = []
+            self.assertEqual(self.run_ie('KuaishouShare', 'https://v.kuaishou.com/AbC', stuck=pc + '?a=1', page=page)['title'], '标题')
+            self.assertEqual((asked, self.waits), ([phone] * good, [8] * (good + 1)))
+        good, asked = 4, []
+        with self.assertRaisesRegex(Exception, 'timed out'):
+            self.run_ie('KuaishouShare', pc, page=page)
+        self.assertEqual((asked, self.waits), ([pc] + [phone] * 3, [8] * 4))
+        with self.assertRaisesRegex(Exception, 'timed out'):            # 短链自己那一跳也多试（电脑网页版分享的 kuaishou.com/f/…）
+            self.run_ie('KuaishouShare', 'https://www.kuaishou.com/f/AbC', stuck='https://www.kuaishou.com/f/AbC')
+        self.assertEqual(self.waits, [8] * 3)
+        for url in ('https://v.m.chenzhongtech.com/fw/photo/3xtest?a=1', 'https://m.kuaishou.com/fw/long-video/3xtest', phone):         # 网址里有编号：不用先打开它
+            good, asked = 2, []
+            self.assertTrue(core.yt().extractors.KuaishouShareIE.suitable(url))
+            self.assertEqual(self.run_ie('KuaishouShare', url, stuck=url, page=page)['title'], '标题')
+            self.assertEqual(asked, [pc, phone, phone])
+
+        def refused(url):
+            asked.append(url)
+            raise core.yt().extractors.ExtractorError(why, cause=OSError(why))
+        for why in ('HTTP Error 403: Forbidden', 'Failed to establish a new connection: [WinError 10061]'):         # 网站不让看、代理没开：不连着再问
+            asked = []
+            with self.assertRaises(Exception) as got:
+                self.run_ie('KuaishouShare', 'https://v.kuaishou.com/AbC', stuck=pc, page=refused)
+            self.assertIn(why, str(got.exception))
+            self.assertEqual(asked, [phone])
+
+    def test_where_it_got_stuck(self):
+        """真的走一遍：短链转到的那一页不回话、不让看、连都连不上，都说得出停在哪里"""
+        import socket
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            closed = f'http://127.0.0.1:{s.getsockname()[1]}/video/3'            # 等会儿没有人听
+
+        def serve(h, _n):
+            to = {'/short': '/video/1', '/short2': '/video/2', '/short3': closed}.get(h.path)
+            if h.path == '/video/1':
+                time.sleep(1.5)
+                return
+            h.send_response(302 if to else 403)
+            if to:
+                h.send_header('Location', to)
+            h.send_header('Content-Length', '0')
+            h.end_headers()
+        ex, srv, video = core.yt().extractors, _Server(serve), (r'/video/',)
+        self.addCleanup(srv.close)
+        at = f'http://127.0.0.1:{srv.port}'
+        with core.new_ydl({'quiet': True, 'no_warnings': True, 'logger': core._Logger()}) as ydl:
+            ie = ydl.get_info_extractor('KuaishouShare')
+            for path, to in (('/short', at + '/video/1'), ('/short2', at + '/video/2'), ('/short3', closed)):
+                self.assertEqual(ex._open_share(ie, at + path, timeout=0.4, halfway=video), (to, False))
+            for path, halfway in (('/short', ()), ('/short', (r'/photo/',)), ('/video/1', video)):
+                with self.assertRaisesRegex(Exception, 'timed out'):
+                    ex._open_share(ie, at + path, timeout=0.4, halfway=halfway)
+
+
+@needs('yt_dlp')
+class BiliOwnNameTest(unittest.TestCase):
+    """开着代理、出口在国外时，B站 把「自称浏览器」的一律拦下（412），报自己的名字就给看。解析走内核，评论、合集、列表走自己的会话，两边都要认"""
+
+    def setUp(self):
+        from app import bilibili
+        self.asked, self.refuse = [], lambda path, own: not own
+
+        def serve(h, _n):
+            own = h.headers.get('User-Agent') == bilibili.OWN_NAME
+            path = h.path.split('?')[0]
+            self.asked.append((path, '自己' if own else '浏览器'))
+            code = 302 if path == '/short' else 412 if self.refuse(path, own) else 200
+            h.send_response(code)
+            if code == 302:
+                h.send_header('Location', '/video/1')
+            h.send_header('Content-Length', '0')
+            h.end_headers()
+        srv = _Server(serve)
+        self.at = f'http://127.0.0.1:{srv.port}'
+        self.addCleanup(srv.close)
+        for name, value in (('is_bilibili', lambda host: host == '127.0.0.1'), ('_own_name', threading.Event()), ('_settled', {}), ('load_cookies', lambda: [])):
+            patch = mock.patch.object(bilibili, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.bilibili = bilibili
+
+    def kernel(self, path):
+        with core.new_ydl({'quiet': True, 'no_warnings': True, 'logger': core._Logger()}) as ydl:
+            try:
+                return ydl.urlopen(self.at + path).status
+            except Exception as e:  # noqa: BLE001
+                return e.status
+
+    def session(self, path):
+        return self.bilibili._session_with_cookies().get(self.at + path, timeout=10).status_code
+
+    def each(self):
+        for ask in (self.kernel, self.session):
+            self.asked.clear()
+            self.bilibili._own_name.clear()
+            self.bilibili._settled.clear()
+            with self.subTest(ask.__name__):
+                yield ask
+
+    def test_fake_browser_is_refused(self):
+        for ask in self.each():
+            self.assertEqual((ask('/video/1'), self.asked), (200, [('/video/1', '浏览器'), ('/video/1', '自己')]))
+            self.assertEqual((ask('/video/2'), self.asked[2:]), (200, [('/video/2', '自己')]))          # 记住了，不用再被拦一次
+
+    def test_short_link(self):
+        for ask in self.each():
+            self.assertEqual(ask('/short'), 200)
+            self.assertEqual(self.asked[-1], ('/video/1', '自己'))
+
+    def test_one_session(self):
+        """同一个会话接着问别的接口，也直接报自己的名字"""
+        s = self.bilibili._session_with_cookies()
+        self.assertEqual([s.get(self.at + p, timeout=10).status_code for p in ('/x/view', '/y/main')], [200, 200])
+        self.assertEqual(self.asked, [('/x/view', '浏览器'), ('/x/view', '自己'), ('/y/main', '自己')])
+
+    def test_really_too_often(self):
+        """刚才还给、问多了才拦的：不换名字接着要，照样停下来"""
+        for ask in self.each():
+            self.refuse = lambda path, own: False
+            self.assertEqual(ask('/video/1'), 200)
+            self.refuse = lambda path, own: not own
+            self.assertEqual(ask('/video/2'), 412)
+            self.assertEqual(self.asked, [('/video/1', '浏览器'), ('/video/2', '浏览器')])
+            self.assertEqual(ask('/short'), 412)                    # 短链转到的那一页也算
+            self.assertEqual(self.asked[2:], [('/short', '浏览器'), ('/video/1', '浏览器')])
+
+    def test_refused_either_way(self):
+        self.refuse = lambda path, own: True
+        for ask in self.each():
+            self.assertEqual((ask('/video/1'), self.asked), (412, [('/video/1', '浏览器'), ('/video/1', '自己')]))
+            self.assertFalse(self.bilibili._own_name.is_set())
+            self.assertEqual((ask('/video/2'), self.asked[2:]), (412, [('/video/2', '浏览器')]))         # 报了名字也不给：十分钟里不再换着问
+            self.bilibili._own_name.set()
+            self.assertEqual((ask('/video/3'), self.asked[3:]), (412, [('/video/3', '自己')]))
+
+    def test_uploads_need_a_login(self):
+        """UP 主的投稿列表，没登录时报什么名字都不给：不多问"""
+        s = self.bilibili._session_with_cookies()
+        for login, names in (({}, ['浏览器']), ({'SESSDATA': 'x'}, ['浏览器', '自己'])):
+            self.asked.clear()
+            s.get(self.at + '/x/space/wbi/arc/search?mid=1', cookies=login, timeout=10)
+            self.assertEqual([name for _path, name in self.asked], names)
+
+    def test_other_sites(self):
+        self.bilibili.is_bilibili = lambda host: False
+        for ask in self.each():
+            self.assertEqual((ask('/video/1'), self.asked), (412, [('/video/1', '浏览器')]))
+            self.bilibili._own_name.set()               # B站 要报名字，不关别的网站的事（抖音评论的图片也用那个会话下载）
+            self.assertEqual((ask('/video/1'), self.asked[1:]), (412, [('/video/1', '浏览器')]))
+
+
+class BiliHostTest(unittest.TestCase):
+    def test_hosts(self):
+        from app import bilibili
+        for host, yes in (('www.bilibili.com', True), ('api.bilibili.com', True), ('b23.tv', True), ('bili2233.cn', True), ('upos-sz-mirrorcos.bilivideo.com', False),
+                          ('i0.hdslb.com', False), ('notbilibili.com', False), ('bilibili.com.evil.cn', False), ('', False), (None, False)):
+            self.assertEqual(bilibili.is_bilibili(host), yes, host)
+
+
 class TelegramRoutingTest(unittest.TestCase):
     """Telegram 链接交给 Telegram 部分（不交给视频解析）；文件夹名、卡片的键。"""
+
+    def test_private_choices_and_images(self):
+        from app import tg
+        a = tg.link_key({'token': 'aa'})
+        self.assertNotEqual(a, tg.link_key({'token': 'bb'}))
+        self.assertNotEqual(a, tg.link_key({'username': 'aa'}))
+        self.assertFalse(tg.is_tg_url(a))
+        self.assertFalse(tg.has_tg_link(a))
+        self.assertEqual('私聊', tg.peer_label('private'))
+        self.assertEqual('图片', tg.KIND_NAMES['photo'])
+        self.assertEqual('动图', tg.KIND_NAMES['gif'])
+        self.assertEqual('1280×960', tg.item_meta({'kind': 'photo', 'width': 1280, 'height': 960}))
+        self.assertEqual('480×640', tg.item_meta({'kind': 'file', 'mime': 'image/webp', 'width': 480, 'height': 640}))
 
     def test_tg_urls(self):
         from app import tg as tg_ui
@@ -653,6 +1314,211 @@ class BiliSeasonPagesTest(unittest.TestCase):
         self.assertEqual(collection._page_of('https://b23.tv/abc', {'webpage_url': 'https://www.bilibili.com/video/BV1/?p=3'}), '3')
         self.assertEqual(collection._page_of('https://www.bilibili.com/video/BV1/?p=2', {'id': 'BV1_p9'}), '2')
         self.assertEqual(collection._page_of('https://b23.tv/abc', {}), '1')
+
+
+@needs('yt_dlp')
+class DouyinPostsTest(unittest.TestCase):
+    HOME = 'https://www.douyin.com/user/fake_writer'
+
+    def setUp(self):
+        self.ex = core.yt().extractors
+        self.enterContext(mock.patch.object(self.ex, '_douyin_pace', self.ex._Pace(20, 4)))
+
+    def test_urls(self):
+        from app import explain
+        self.assertIsNone(explain.wrong_page(self.HOME))
+        ie = self.ex.DouyinUserIE
+        for url in [self.HOME, self.HOME + '?tab=post', 'https://www.iesdouyin.com/share/user/fake_writer/?from=share']:
+            self.assertTrue(ie.suitable(url))
+            self.assertTrue(core.needs_queue(url))
+            self.assertEqual(core.extract_urls('分享作者主页 ' + url + ' 。'), [url])
+        for url in [self.HOME + '?modal_id=812', self.HOME + '?aweme_id=bad', self.HOME + '/likes',
+                    self.HOME.replace('www.', 'other.'), 'https://www.douyin.com/video/812']:
+            self.assertFalse(ie.suitable(url))
+
+    @staticmethod
+    def row(i, image=False):
+        return dict(id=str(i), author='fake_writer', title='作品 ' + str(i), image=image,
+                    cover='https://img.example.invalid/a.jpg', duration=12100, time=1704067200)
+
+    def test_pages_and_stop(self):
+        from app import collection, douyin_posts as posts
+        first = dict(name='作者', total=8, more=True, items=[self.row(1), self.row(2, True), self.row(1)])
+        following = dict(more=True, items=[self.row(2), self.row(3), dict(self.row(4), author='someone_else')])
+        blocked = dict(block='verify', items=[])
+        with mock.patch.object(posts, 'read', side_effect=[first, following, blocked]) as read:
+            col = self.home()
+            self.assertEqual(col['platform'], '抖音')
+            self.assertEqual(col['title'], '作者')
+            self.assertIn('2 / 8', collection.summary(col))
+            a, b = col['entries']
+            self.assertEqual((a['id'], a['duration'], a['date']), ('1', 12.1, '2024-01-01'))
+            self.assertTrue(a['thumbnail'].startswith('https://'))
+            self.assertEqual(b['url'], 'https://www.douyin.com/note/2')
+            self.assertTrue(b['image'])
+            self.assertIsNone(b['duration'])
+            src, state = col['sources'][0], col['posts']
+            self.assertEqual(state['next'], 2)
+            seen = {a['url'], b['url']}
+            rows, page = collection.post_page(src, state, seen)
+            self.assertEqual([r['id'] for r in rows], ['3'])
+            self.assertEqual((len(seen), state['next'], len(col['entries'])), (2, 2, 2))
+            seen.add(rows[0]['url'])
+            rows, end = collection.post_page(src, page, seen)
+            self.assertEqual((rows, end['next']), ([], 0))
+            self.assertIn('验证', end['note'])
+            self.assertEqual(collection.post_page(src, end, seen), ([], end))
+            self.assertEqual(read.call_count, 3)
+
+    def home(self):
+        from app import collection
+        opts = dict(quiet=True, extract_flat='in_playlist', logger=core._Logger())
+        info = core.extract(opts, self.HOME)
+        return collection.from_playlist(info)
+
+    def test_incomplete_empty_private_and_login(self):
+        from app import douyin_posts as posts
+        for payload, expected in [(dict(items=[], more=False), '没有公开作品'),
+                                  (dict(items=[], block='login'), '登录'),
+                                  (dict(items=[], block='private'), '私密')]:
+            with mock.patch.object(posts, 'read', return_value=payload):
+                with self.assertRaisesRegex(Exception, expected):
+                    self.home()
+        for block, expected in [('login', '登录'), ('', '公开'), ('limit', '频繁')]:
+            with mock.patch.object(posts, 'read', return_value=dict(items=[self.row(1)], total=9, block=block, more=False)):
+                col = self.home()
+                self.assertEqual(col['posts']['next'], 0)
+                self.assertIn(expected, col['posts']['note'])
+                self.assertEqual(len(col['entries']), 1)
+
+    def test_repeated_page_stops(self):
+        from app import collection, douyin_posts as posts
+        with mock.patch.object(posts, 'read', return_value=dict(items=[self.row(1)], total=9, more=True)):
+            col = self.home()
+            rows, page = collection.post_page(col['sources'][0], col['posts'], {col['entries'][0]['url']})
+            self.assertFalse(rows)
+            self.assertEqual(page['next'], 0)
+            self.assertIn('没有新作品', page['note'])
+
+    def test_android_sheet_and_continue(self):
+        from app import douyin_posts as posts
+        sys.path.insert(0, BRIDGE)
+        import android_bridge as bridge
+        import parse_results
+        payload = dict(name='作者', items=[self.row(6, True)], more=True)
+        with mock.patch.object(posts, 'read', side_effect=[payload, dict(items=[self.row(7)], more=False)]), \
+                mock.patch.object(bridge, '_core', core), mock.patch.object(bridge, '_settings', core_settings):
+            opts = dict(quiet=True, extract_flat='in_playlist', logger=core._Logger())
+            info = core.extract(opts, self.HOME)
+            sheet = bridge._playlist_result(info, self.HOME, None, None)['playlist']
+            self.addCleanup(parse_results.release_result, sheet['key'])
+            self.assertEqual(sheet['posts']['next'], 2)
+            self.assertTrue(sheet['entries'][0]['image'])
+            result = json.loads(bridge.collection_more(sheet['key'], sheet['source'], json.dumps(sheet['posts']),
+                                                       sheet['entries'][0]['url']))
+            self.assertEqual(result['entries'][0]['id'], '7')
+            self.assertEqual(result['posts']['next'], 0)
+            self.assertEqual(len(sheet['entries']), 1)
+
+    def test_late_result_replayed(self):
+        self._replay(True)
+
+    def test_frozen_in_background(self):
+        """手机切到后台，软件和网页一起停住：回来接着等，停住的那段不算。网页真的不给了，还是等 22 秒就停"""
+        from app import douyin_posts as posts
+        now, frozen, ready = [0.0], {}, {}
+
+        class Phone:
+            openPosts, closePosts = mock.Mock(return_value=True), mock.Mock()
+
+            def readPosts(_self, key, js):
+                n = int(js.split('const n = ')[1].split(',')[0])
+                if n in frozen:
+                    now[0] += frozen.pop(n)
+                    return ''
+                if now[0] < ready.setdefault(n, now[0] + 2) or n > 5:
+                    return ''
+                return json.dumps(dict(items=[self.row(n * 10 + i) for i in range(9)], more=True))
+
+        def run(**stops):
+            now[0] = 0.0
+            ready.clear(), frozen.update({int(k[1:]): v for k, v in stops.items()})
+            clock = types.SimpleNamespace(monotonic=lambda: now[0], time=lambda: 1700000000, sleep=lambda s: now.__setitem__(0, now[0] + s))
+            with mock.patch.multiple(posts, phone=Phone(), time=clock), mock.patch.object(self.ex._douyin_pace, 'wait'), \
+                    mock.patch.object(posts.threading, 'Timer'):
+                rows, state = posts.first('fake_writer', {})
+                seen, spent = {r['url'] for r in rows}, 0
+                while state['next']:
+                    spent = -now[0]
+                    more, state = posts.more('fake_writer', state, seen)
+                    seen |= {r['url'] for r in more}
+                    spent += now[0]
+                return len(seen), state['note'], round(spent)
+        end = posts._MESSAGES['timeout']
+        for stops in ({}, dict(p1=60), dict(p3=25), dict(p2=60, p4=600)):
+            self.assertEqual(run(**stops), (45, end, 22), stops)
+
+    @needs('PySide6')
+    def test_dialog_stop_continue_and_choose_mixed(self):
+        import os
+        import time
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QPixmap
+        from PySide6.QtWidgets import QApplication, QWidget
+        import shiboken6
+        from app import douyin_posts as posts
+        from app.episode_dialog import EpisodeDialog
+        app = QApplication.instance() or QApplication([])
+        parent = QWidget()
+        parent.thumbs = mock.Mock()
+        parent.thumbs.get.return_value = QPixmap(36, 36)
+        self.addCleanup(shiboken6.delete, parent)
+        with mock.patch.object(posts, 'read', return_value=dict(items=[self.row(1), self.row(2)], more=True)):
+            col = self.home()
+        def page(source, state, seen):
+            return posts._parse(source['uid'], state['session'], state['next'], dict(items=[self.row(3, True)]), seen)
+        dlg = EpisodeDialog(col, parent=parent, post_loader=page)
+        dlg.show()
+        app.processEvents()
+        self.assertFalse(dlg.list.item(0).icon().isNull())
+        dlg._toggle(dlg.list.item(1))
+        dlg.all_posts.click()
+        dlg.stop.click()
+        self.assertEqual(len(dlg.entries), 2)
+        dlg.more.click()
+        end = time.monotonic() + 3
+        while dlg._reading and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(.01)
+        self.assertEqual(len(dlg.entries), 3)
+        self.assertEqual(dlg.list.item(1).checkState(), Qt.Checked)
+        self.assertIn('图文', dlg.list.item(2).text())
+        dlg._toggle(dlg.list.item(2))
+        dlg.ok.click()
+        self.assertEqual([e['id'] for e in dlg.selected], ['2', '3'])
+
+    def test_late_final_page_replayed(self):
+        self._replay(False)
+
+    def _replay(self, more):
+        from app import douyin_posts as posts
+        tab = mock.Mock()
+        tab.readPosts.side_effect = [json.dumps(dict(items=[self.row(i)], more=i == 1 or more)) for i in (1, 2)]
+        with mock.patch.object(posts, 'phone', tab):
+            rows, first = posts.first('fake_writer', {})
+            self.addCleanup(posts._close, first['session'])
+            seen = {rows[0]['url']}
+            ignored = posts.more('fake_writer', first, seen)
+            self.assertEqual(posts.more('fake_writer', first, seen), ignored)
+            self.assertEqual(tab.readPosts.call_count, 2)
+            self.assertEqual(first['next'], 2)
+            if not more:
+                tab.closePosts.assert_called_once()
+        # 手机上开的也是电脑版网页；没有显示出来的网页组件慢慢滚是不会动的，要直接跳
+        self.assertEqual(tab.openPosts.call_args.args, (first['session'], 'https://www.douyin.com/user/fake_writer', posts.OBSERVE, ''))
+        self.assertIn("behavior:'instant'", tab.readPosts.call_args.args[1])
+        self.assertEqual(posts.glide(), 'smooth')
 
 
 @needs('yt_dlp')

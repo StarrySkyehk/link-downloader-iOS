@@ -15,16 +15,15 @@ import errno
 import html
 import os
 import re
-import subprocess
 import sys
 import threading
 
-from PySide6.QtCore import QObject, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from . import APP_NAME, APP_VERSION, app_update, icons, proc_job, ui
-from .config import DATA, ROOT
+from . import APP_NAME, APP_VERSION, app_update, icons, install_update, ui
+from .config import DATA
 from .theme import c
 
 UPDATE_DIR = os.path.join(DATA, 'update')       # 下载的安装包放这里，装完下次启动时清掉
@@ -66,8 +65,7 @@ def rich(text):
 
 
 def installed_copy():
-    """是不是用安装包装的（程序文件夹里有卸载程序）：只有这种才能用新的安装包直接升级。"""
-    return bool(getattr(sys, 'frozen', False)) and os.path.exists(os.path.join(ROOT, 'unins000.exe'))
+    return install_update.directory() is not None
 
 
 def can_install(rel):
@@ -88,16 +86,6 @@ def clean_downloads():
                 os.remove(os.path.join(UPDATE_DIR, name))
             except OSError:
                 pass
-
-
-def run_installer(path):
-    """启动安装程序（它不跟着软件一起退出）。/SILENT：不用再点一遍「下一步」，只显示安装进度，装完自动打开新版。"""
-    with proc_job.detached():
-        try:
-            subprocess.Popen([path, '/SILENT', '/NORESTART'], close_fds=True,
-                             creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
-        except OSError:
-            os.startfile(path, 'open', '/SILENT /NORESTART')
 
 
 class UpdateHint(ui._HoverButton):
@@ -195,9 +183,10 @@ class UpdateDialog(ui.Dialog):
     None（以后再说、关掉）。"""
     WIDTH = 580
 
-    def __init__(self, host, rel, proxy=''):
+    def __init__(self, host, rel, proxy='', busy_count=lambda: 0):
         super().__init__(host, f'{APP_NAME} {rel["version"]}', width=self.WIDTH)
         self.rel, self.proxy = rel, proxy
+        self._busy_count = busy_count
         self.installer = ''
         self._run = 0                   # 第几次下载；取消、关窗口时也加一，正在下的那次就知道该停了
         self._busy = False
@@ -230,6 +219,12 @@ class UpdateDialog(ui.Dialog):
         row.addWidget(link)
         row.addStretch(1)
         self.direct = can_install(rel)
+        if self.direct:
+            place = QLabel('将原地更新，装好后重新打开。安装位置为\n' + str(install_update.directory()))
+            place.setTextFormat(Qt.PlainText)
+            place.setObjectName('dialogSub')
+            place.setWordWrap(True)
+            self.body.addWidget(place)
         self.mirror = (rel.get('mirror') if installed_copy() else rel.get('mirror_zip') or rel.get('mirror')) or ''
         self.mirror_btn = QPushButton('下载慢、打不开？用镜像下载')
         self.mirror_btn.setObjectName('link')
@@ -381,8 +376,14 @@ class UpdateDialog(ui.Dialog):
                                                            if size else ''))
 
     def _on_done(self, run, path, error):
-        if run == self._run:
-            self._finished(path, error)
+        if run != self._run:
+            return
+        if path and (count := self._busy_count()):
+            self.go_btn.setText('等待任务结束…')
+            self._set_status(f'安装包已核对。还有 {count} 个任务，完成后会自动安装并重启软件。取消后安装包会保留。')
+            QTimer.singleShot(1000, self, lambda: self._on_done(run, path, error))
+            return
+        self._finished(path, error)
 
     def _finished(self, path, error):
         self._busy = False

@@ -15,6 +15,180 @@ from .support import _Server, core_settings
 from . import _TMP
 
 
+class MissingNullTest(unittest.TestCase):
+    def test_child_reads_eof_and_writes_more_than_a_pipe(self):
+        from app import ffmpeg_runner
+        code = ("import sys; assert not sys.stdin.buffer.read(); "
+                "sys.stdout.buffer.write(b'x' * 1048576); sys.stderr.write('child-error'); sys.exit(3)")
+        with mock.patch.object(os, 'devnull', os.path.join(_TMP, 'missing', 'device')):
+            deadline = time.monotonic() + 10
+            with self.assertRaisesRegex(RuntimeError, 'child-error'):
+                ffmpeg_runner.run_ffmpeg([sys.executable, '-c', code], should_stop=lambda: time.monotonic() > deadline)
+            with self.assertRaises(FileNotFoundError):
+                ffmpeg_runner.run_ffmpeg([os.path.join(_TMP, 'no-such-exe')])
+
+
+class MergeStartupTest(unittest.TestCase):
+    def test_installed_and_portable_paths(self):
+        from app import config
+        root = tempfile.mkdtemp(prefix='两个 版本-', dir=_TMP)
+        old = os.path.join(root, 'ffmpeg', config.exe_name('ffmpeg'))
+        new = os.path.join(root, '_internal-2.9.7', 'ffmpeg', config.exe_name('ffmpeg'))
+        for path in (old, new):
+            os.makedirs(os.path.dirname(path))
+            open(path, 'wb').close()
+
+        def check(runtime, expected, present):
+            with mock.patch.object(sys, '_MEIPASS', os.path.join(root, runtime), create=True), \
+                    mock.patch.object(config, 'ROOT', root), mock.patch.object(sys, 'frozen', True, create=True), \
+                    mock.patch.dict(os.environ):
+                self.assertEqual(config.ffmpeg_dir(), os.path.dirname(expected) if present else None)
+                self.assertEqual(config.ffmpeg_executable(), expected)
+                self.assertEqual(config.ffmpeg_executable('ffprobe'), os.path.join(os.path.dirname(expected), config.exe_name('ffprobe')))
+                self.assertEqual(core.base_options(core_settings(), core._Logger())['ffmpeg_location'], expected)
+
+        check('_internal', old, True)
+        check('_internal' + os.sep, old, True)
+        check('_internal-2.9.7', new, True)
+        os.remove(new)
+        # 旧版本还没收走，也不能退到旧的、当前目录或 PATH 中的同名程序。
+        check('_internal-2.9.7', new, False)
+
+    def test_diagnosis_shows_cause_and_relative_path(self):
+        from app import config
+        exe = os.path.join(config.ROOT, '_internal-9.9', 'ffmpeg', 'ffmpeg.exe')
+        busy = PermissionError('busy')
+        busy.winerror = 32
+        for result, reason, detail in (
+                (FileNotFoundError(2, 'missing'), '找不到', '2'),
+                (busy, '占用', 'WinError 32'),
+                (subprocess.TimeoutExpired('ffmpeg', 5), '超时', '超时'),
+                (subprocess.CompletedProcess([], -1073741515), '缺失', '0xC0000135'),
+                (subprocess.CompletedProcess([], 0xc0000139), '版本不匹配', '0xC0000139'),
+                (subprocess.CompletedProcess([], 0xc000007b), '版本不匹配', '0xC000007B'),
+                (subprocess.CompletedProcess([], 0xc000001d), '处理器', '0xC000001D')):
+            with self.subTest(result=result), mock.patch.object(subprocess, 'run', side_effect=[result]):
+                error = ffprog._diagnose(exe)
+                self.assertIn(reason, str(error))
+                self.assertIn(detail, error.detail)
+                self.assertIn('_internal-9.9', error.detail)
+                self.assertNotIn(config.ROOT, error.detail)
+
+    @needs('yt_dlp')
+    def test_first_parse_probe_timeout_keeps_single_stream(self):
+        """刚打开软件，还没下载过：解析时内核为默认清晰度检测 ffmpeg，超时不能挡住普通单流。"""
+        from types import SimpleNamespace
+        from app import config
+        from app.core import session
+        core.yt()
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        root = tempfile.mkdtemp(dir=_TMP)
+        exe = os.path.join(root, 'ffmpeg', config.exe_name('ffmpeg'))
+        os.mkdir(os.path.dirname(exe))
+        open(exe, 'wb').close()
+        children, cache = [], {None: None}
+        start = subprocess.Popen.__init__
+
+        def hang(proc, args, *rest, **kwargs):
+            self.assertEqual(args, [exe, '-bsfs'])
+            start(proc, [sys.executable, '-c', 'import time; time.sleep(1); print("ffmpeg version 8.0")'], *rest, **kwargs)
+            children.append(proc)
+
+        info = {'id': '123', 'title': '单流', 'extractor': 'generic', 'extractor_key': 'Generic',
+                'formats': [dict(format_id='v', url='http://127.0.0.1:1/v.mp4', ext='mp4', vcodec='avc1', acodec='mp4a')]}
+        opts = {'quiet': True, 'logger': core._Logger(), 'ffmpeg_location': exe}
+        with mock.patch.object(config, 'ROOT', root), mock.patch.object(session, 'os', SimpleNamespace(name='nt'), create=True), \
+                mock.patch.object(FFmpegPostProcessor, '_version_cache', cache), \
+                mock.patch.object(FFmpegPostProcessor, '_features_cache', {}), \
+                mock.patch.object(ffprog, '_PROBE_TIMEOUT', 0.25), \
+                mock.patch.object(ffprog, 'install', wraps=ffprog.install) as install, core.new_ydl(opts.copy()) as ydl:
+            with mock.patch.object(subprocess.Popen, '__init__', hang):
+                result = ydl.process_ie_result(info, download=False)
+            self.assertEqual(result['format_id'], 'v')
+            self.assertFalse(cache[exe])
+            self.assertEqual(len(children), 1)
+            self.assertNotIn(children[0].returncode, (0, None))
+            install.assert_called_once()
+        with mock.patch.object(session, 'os', SimpleNamespace(name='posix'), create=True), \
+                mock.patch.object(ffprog, 'install') as install, core.new_ydl(opts):
+            install.assert_not_called()
+
+    @needs('yt_dlp')
+    def test_hung_probe_is_reaped_on_timeout_or_cancel(self):
+        """第一次检测就卡住（如加载 DLL 时停住）也要能取消。子进程自己正常退出会打印可用的版本号。"""
+        from types import SimpleNamespace
+        from app import config
+        core.yt()
+        ffprog.install()
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        root = tempfile.mkdtemp(dir=_TMP)
+        exe = os.path.join(root, 'ffmpeg', config.exe_name('ffmpeg'))
+        os.mkdir(os.path.dirname(exe))
+        open(exe, 'wb').close()
+        start = subprocess.Popen.__init__
+
+        def hang(proc, args, *rest, **kwargs):
+            self.assertEqual(args, [exe, '-bsfs'])
+            start(proc, [sys.executable, '-c', 'import time; time.sleep(1); print("ffmpeg version 8.0")'], *rest, **kwargs)
+            children.append(proc)
+
+        for cancel in (False, True):
+            children = []
+            ydl = SimpleNamespace(params={'ffmpeg_location': exe, 'vd_should_stop': lambda: cancel and bool(children)})
+            cache = {None: None, exe: False}
+            with self.subTest(cancel=cancel), mock.patch.object(config, 'ROOT', root), \
+                    mock.patch.object(FFmpegPostProcessor, '_version_cache', cache), \
+                    mock.patch.object(FFmpegPostProcessor, '_features_cache', {}), \
+                    mock.patch.object(ffprog, '_PROBE_TIMEOUT', 0.3, create=True), \
+                    mock.patch.object(subprocess.Popen, '__init__', hang):
+                if cancel:
+                    with self.assertRaises(core.yt().DownloadCancelled):
+                        ffprog.prepare_merge(ydl, lambda _: False)
+                else:
+                    with self.assertRaisesRegex(ffprog.Unavailable, '超时'):
+                        ffprog.prepare_merge(ydl, lambda _: False)
+                self.assertFalse(cache[exe])
+                self.assertEqual(len(children), 1 if cancel else 2)
+                self.assertTrue(all(p.returncode not in (0, None) for p in children))
+
+    @needs('yt_dlp')
+    @needs_program('ffmpeg')
+    def test_parallel_probe_keeps_another_downloads_success(self):
+        """一项正在等重试，另一项已经修复缓存。先出错的任务不用重复启动，也不能盖掉成功结果。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        core.yt()
+        from yt_dlp.postprocessor import ffmpeg
+        path = PROGRAMS['ffmpeg']
+        ydl = SimpleNamespace(params={'ffmpeg_location': path})
+        versions, features = {None: None, path: False}, {}
+        waiting, ready = threading.Event(), threading.Event()
+        original = ffmpeg._get_exe_version_output
+
+        def wait(_seconds):
+            waiting.set()
+            self.assertTrue(ready.wait(10))
+            return False
+
+        def probe(exe, args):
+            return original(exe, args) if waiting.is_set() else False
+
+        with mock.patch.object(ffmpeg.FFmpegPostProcessor, '_version_cache', versions), \
+                mock.patch.object(ffmpeg.FFmpegPostProcessor, '_features_cache', features), \
+                mock.patch.object(ffmpeg, '_get_exe_version_output', side_effect=probe) as detect, \
+                ThreadPoolExecutor(1) as pool:
+            first = pool.submit(ffprog.prepare_merge, ydl, wait)
+            try:
+                self.assertTrue(waiting.wait(5))
+                ffprog.prepare_merge(ydl, lambda _: self.fail('第二项无需等待'))
+            finally:
+                ready.set()
+            first.result(timeout=10)
+            self.assertTrue(versions[path])
+            self.assertIn(path, features)
+            self.assertEqual(detect.call_count, 2)
+
+
 class MergeQueueTest(unittest.TestCase):
     def setUp(self):
         self.settings = core_settings()
@@ -220,6 +394,35 @@ class PostProgressTest(unittest.TestCase):
         self.assertEqual([ffprog.post_text(*a) for a in ((None, None), (0, 5), (0.43, None), (0.431, 12), (1.0, 1))],
                          ['', '', ' 43%', ' 43% · 还要约 12 秒', ' 99% · 还要约 1 秒'])           # 没做完不写 100%
 
+    def test_reason(self):
+        """ffmpeg 失败时最后一行常常是没有用的「Conversion failed!」：从前面的话里找原因，电脑的问题优先"""
+        self.assertEqual(ffprog.reason('[png @ 0001] Invalid PNG signature 0x3C.\n[out#0/image2 @ 1] x\nConversion failed!\n'), 'Invalid PNG signature')
+        self.assertEqual(ffprog.reason('[h264 @ 1] Invalid data found\n[out#0/mp4 @ 1] Error writing trailer: No space left on device\nConversion failed!'),
+                         'No space left on device')
+        self.assertEqual((ffprog.reason(''), ffprog.reason('Conversion failed!')), ('', ''))
+
+    def test_last_words_go_to_the_log(self):
+        """合并失败时 yt-dlp 只报最后一行：ffmpeg 最后说的十几行写进日志，认得的原因补在报错后面"""
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor, FFmpegPostProcessorError
+        src, log = os.path.join(_TMP, 'post_bad.ts'), []
+        with open(src, 'wb') as f:
+            f.write(b'x')
+
+        def broken(pp, *_a, **_k):
+            pp.write_debug('ffmpeg command line: ffmpeg -i …')
+            pp.write_debug('\n'.join([*(f'第 {i} 行' for i in range(30)), '[png @ 1] Invalid PNG signature', '', 'Conversion failed!']))
+            raise FFmpegPostProcessorError('Conversion failed!')
+        with mock.patch.object(FFmpegPostProcessor, 'real_run_ffmpeg', broken), mock.patch.object(FFmpegPostProcessor, '_vd_ffprog', False, create=True):
+            ffprog._install()
+            opts = {'logger': core._Logger(lambda level, text: log.append(text)), 'vd_post_progress': lambda d: None}
+            with core.new_ydl(opts) as ydl:
+                pp = FFmpegPostProcessor(ydl)
+                pp.basename = 'ffmpeg'
+                with self.assertRaisesRegex(FFmpegPostProcessorError, '^.*Conversion failed!（Invalid PNG signature）$'):
+                    pp.real_run_ffmpeg([(src, [])], [(os.path.join(_TMP, 'post_bad.mp4'), [])])
+        said = next(x for x in log if '最后说的是' in x)
+        self.assertEqual(said.splitlines()[1:], [*(f'第 {i} 行' for i in range(20, 30)), '[png @ 1] Invalid PNG signature', 'Conversion failed!'])
+
     def test_postprocessor_reports(self):
         """给 ffmpeg 加上 -progress，另一个线程读它写的文件报给任务；ffmpeg 的参数、结果、出错都照原样"""
         from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor, FFmpegPostProcessorError
@@ -269,6 +472,30 @@ class PostProgressTest(unittest.TestCase):
                 pp.basename = 'ffmpeg'
                 pp.real_run_ffmpeg([(src, ['-f', 'mpegts'])], [(os.path.join(_TMP, 'post_out.mp4'), [])])
                 self.assertEqual(calls[-1][0], [(src, ['-f', 'mpegts'])])
+
+    def test_half_done_file_is_removed(self):
+        """做到一半出错、被取消的文件没有用：删掉这一次写出来的；本来就在的不碰"""
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor, FFmpegPostProcessorError
+        folder = tempfile.mkdtemp(dir=_TMP)
+        src, new, old = (os.path.join(folder, x) for x in ('in.m4a', 'out.mp3', 'old.mp3'))
+        for path in (src, old):
+            with open(path, 'wb') as f:
+                f.write(b'x')
+
+        def half(pp, _inputs, outputs, **_kw):
+            for path, _ in outputs:
+                with open(path, 'wb') as f:
+                    f.write(b'half')
+            raise FFmpegPostProcessorError('boom')
+        with mock.patch.object(FFmpegPostProcessor, 'real_run_ffmpeg', half), mock.patch.object(FFmpegPostProcessor, '_vd_ffprog', False, create=True):
+            ffprog._install()
+            for stop, error in ((False, FFmpegPostProcessorError), (True, core.yt().DownloadCancelled)):
+                with core.new_ydl({'quiet': True, 'vd_post_progress': lambda d: None, 'vd_post_stop': lambda stop=stop: stop}) as ydl:
+                    pp = FFmpegPostProcessor(ydl)
+                    pp.basename = 'ffmpeg'
+                    with self.assertRaises(error):
+                        pp.real_run_ffmpeg([(src, [])], [(new, []), (old, [])])
+                self.assertEqual(sorted(os.listdir(folder)), ['in.m4a', 'old.mp3'])
 
     def test_task_shows_progress(self):
         s = core_settings()
@@ -405,6 +632,38 @@ class LiveTest(unittest.TestCase):
                     mock.patch.object(core, 'pick_fast_urls', lambda *_a: []):
                 m._download(t)
             self.assertEqual((t.status, sorted(os.listdir(out))), want, stop)
+
+    @needs('yt_dlp')
+    @needs_program('ffmpeg')
+    def test_cover_moves_nothing(self):
+        """录完转成 MP4、写上封面：目录在文件末尾，录到的画面不用往后挪。挪几个 GB 要好几分钟，挪到一半退出软件，后半段就花了，又没法重录"""
+        folder = tempfile.mkdtemp(dir=_TMP)
+
+        def ff(*args):
+            return subprocess.run([_FFMPEG, '-v', 'error', *args], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, check=True).stdout
+        ff('-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=10:duration=3', '-f', 'lavfi', '-i', 'sine=duration=3', '-c:v', 'libx264', 'live.flv')
+        ff('-i', 'live.flv', '-frames:v', '1', 'cover.jpg')
+
+        def handler(h, _n):
+            h.send_response(200)
+            h.end_headers()                     # 不说有多大，发完就断开：对方下播了
+            with open(os.path.join(folder, h.path[1:]), 'rb') as f:
+                h.wfile.write(f.read())
+        srv = _Server(handler)
+        self.addCleanup(srv.close)
+        site, s = f'http://127.0.0.1:{srv.port}/', core_settings()
+        s.embed_cover = True
+        info = {'id': '1', 'title': '某某的直播', 'is_live': True, 'extractor': 'generic', 'extractor_key': 'Generic', 'webpage_url': site,
+                'thumbnail': site + 'cover.jpg', 'formats': [{'format_id': '0', 'ext': 'ts', 'vcodec': 'avc1', 'acodec': 'mp4a', 'url': site + 'live.flv'}]}
+        t = self.task(info)
+        t.out_dir = out = tempfile.mkdtemp(dir=_TMP)
+        core.DownloadManager(lambda: s, lambda _t: None, lambda *a: None)._download(t)
+        self.assertEqual((t.status, os.listdir(out), t.filepath[-4:]), (core.DONE, [os.path.basename(t.filepath)], '.mp4'), t.error)
+        with open(t.filepath, 'rb') as f:
+            data = f.read()
+        self.assertLess(data.index(b'mdat'), data.index(b'moov'))
+        self.assertIn(b'covr', data)
+        self.assertEqual(*(ff('-i', name, '-map', '0:v:0', '-map', '0:a:0', '-f', 'md5', '-') for name in ('live.flv', t.filepath)))
 
     @needs('yt_dlp')
     def test_flv_address(self):
@@ -557,8 +816,9 @@ class DolbyVisionMergeTest(unittest.TestCase):
 
     def setUp(self):
         core.yt()
+        ffprog.install()
         self.dir = tempfile.mkdtemp(prefix='vd-dv-', dir=_TMP)
-        self.files = {}
+        self.files, self.asked = {}, []
         frag = ['-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4']
         for name, args in (('v.mp4', ['testsrc2=size=160x90:rate=10', '-t', '4', '-pix_fmt', 'yuv420p10le', '-c:v', 'libx265',
                                       '-x265-params', 'log-level=error:keyint=10', '-tag:v', 'hvc1']),
@@ -574,6 +834,7 @@ class DolbyVisionMergeTest(unittest.TestCase):
 
     def serve(self, h, _n):
         data = self.files[h.path.strip('/')]
+        self.asked.append(h.path)
         m = re.match(r'bytes=(\d+)-(\d*)', h.headers.get('Range') or '')
         a, z = (int(m[1]), min(int(m[2] or len(data)), len(data) - 1)) if m else (0, len(data) - 1)
         h.send_response(206 if m else 200)
@@ -587,22 +848,133 @@ class DolbyVisionMergeTest(unittest.TestCase):
         except OSError:
             pass
 
-    def download(self, section=None, precise=False, files=1):
+    def prepare(self, update=lambda t: None):
         url = f'http://127.0.0.1:{self.srv.port}/'
         info = {'id': 'v1', 'title': '测试', 'webpage_url': url, 'extractor': 'generic', 'extractor_key': 'Generic', 'duration': 4,
                 'formats': [{'format_id': 'a', 'url': url + 'a.m4a', 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a.40.2'},
                             {'format_id': 'v', 'url': url + 'v.mp4', 'ext': 'mp4', 'vcodec': 'dvh1.08.01', 'acodec': 'none'}]}
         opt = core.QualityOption('杜比视界', '杜比视界', 'v+a', 'video', streams=[('v', 0), ('a', 0)])
         v = core.ParsedVideo(url=url, info=info, title='测试', platform='网页', duration=4, uploader='', options=[opt])
-        t = core.DownloadTask(v, opt, self.dir)
-        t.section, t.precise = section, precise
-        mgr = core.DownloadManager(lambda: core_settings(), lambda t: None, lambda lv, m: None)
+        mgr = core.DownloadManager(lambda: core_settings(), update, lambda lv, m: None)
         mgr._download_extras = lambda t, lg: None
+        return mgr, core.DownloadTask(v, opt, self.dir)
+
+    def download(self, section=None, precise=False, files=1):
+        mgr, t = self.prepare()
+        t.section, t.precise = section, precise
         mgr._download(t)
         self.assertEqual((t.status, t.error), (core.DONE, ''))
         self.assertEqual(len(os.listdir(self.dir)), files, os.listdir(self.dir))
         with open(t.filepath, 'rb') as f:
             return f.read()
+
+    def test_download_and_merge_without_null_device(self):
+        with mock.patch.object(os, 'devnull', os.path.join(self.dir, 'missing', 'device')):
+            data = self.download()
+        self.assertIn(b'dvvC', data)
+        self.assertIn(b'mp4a', data)
+
+    def test_merge_recovers_from_transient_probe_before_reading_media(self):
+        """第一次启动被占用时，yt-dlp 会一直记着「没装」。重新检测后再下，两路各取一次。"""
+        from yt_dlp.postprocessor import ffmpeg
+        probe, attempts = ffmpeg._get_exe_version_output, []
+        cache = {None: None, 'other': False, 'previous': '8.0'}
+
+        def busy_once(path, args):
+            if os.path.splitext(os.path.basename(path))[0] == 'ffmpeg':
+                attempts.append(path)
+                if len(attempts) == 1:
+                    return False
+            return probe(path, args)
+
+        with mock.patch.object(ffmpeg.FFmpegPostProcessor, '_version_cache', cache), \
+                mock.patch.object(ffmpeg.FFmpegPostProcessor, '_features_cache', {}), \
+                mock.patch.object(ffmpeg, '_get_exe_version_output', busy_once):
+            mgr, task = self.prepare()
+            settings = core_settings()
+            settings.connections = 1
+            mgr.get_settings = lambda: settings
+            mgr._download(task)
+            self.assertEqual(task.status, core.DONE, task.error)
+            with open(task.filepath, 'rb') as f:
+                data = f.read()
+        self.assertIn(b'dvvC', data)
+        self.assertIn(b'mp4a', data)
+        self.assertCountEqual(self.asked, ['/v.mp4', '/a.m4a'])
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(cache[attempts[-1]])
+        self.assertEqual([cache[k] for k in (None, 'other', 'previous')], [None, False, '8.0'])
+
+    def test_merge_probe_denied_then_manually_retried(self):
+        """启动权限长期被拒绝时给出原因，解除后不必重开软件。"""
+        from yt_dlp.postprocessor import ffmpeg
+        mgr, task = self.prepare()
+        settings = core_settings()
+        settings.connections = 1
+        mgr.get_settings = lambda: settings
+        err = PermissionError('blocked')
+        err.winerror = 5
+        with mock.patch.object(ffmpeg.FFmpegPostProcessor, '_version_cache', {None: None, _FFMPEG: False}), \
+                mock.patch.object(ffmpeg.FFmpegPostProcessor, '_features_cache', {}):
+            with mock.patch.object(ffmpeg, '_get_exe_version_output', return_value=False), \
+                    mock.patch.object(subprocess, 'run', side_effect=err):
+                mgr.add(task)
+                self.assertTrue(task._settled.wait(10))
+            self.assertEqual((task.status, self.asked), (core.FAILED, []))
+            self.assertIn('启动', task.error)
+            self.assertIn('WinError 5', task.error_raw)
+            mgr.resume(task)
+            self.assertTrue(task._settled.wait(15))
+            self.assertEqual((task.status, task.error_raw), (core.DONE, ''), task.error)
+            self.assertCountEqual(self.asked, ['/v.mp4', '/a.m4a'])
+
+    def test_merge_stop_during_second_probe(self):
+        from yt_dlp.postprocessor import ffmpeg
+        mgr, task = self.prepare()
+
+        def cancel(task, _seconds):
+            task._stop = 'cancel'
+            return True
+
+        mgr._wait = cancel
+        with mock.patch.object(ffmpeg.FFmpegPostProcessor, '_version_cache', {None: None}), \
+                mock.patch.object(ffmpeg, '_get_exe_version_output', return_value=False):
+            mgr._download(task)
+        self.assertEqual((task.status, self.asked), (core.CANCELED, []))
+
+    def test_cached_probe_then_dll_failure_reuses_both_streams(self):
+        """曾经可用，正式合并时丢了 DLL。模拟进程无输出退出，修复后重试只合并，不能把两路重新下。"""
+        from yt_dlp.postprocessor import ffmpeg
+        mgr, task = self.prepare()
+        settings = core_settings()
+        settings.connections = 1
+        mgr.get_settings = lambda: settings
+
+        class MissingDLL(ffmpeg.Popen):
+            def __init__(self, args, *rest, **kwargs):
+                super().__init__([sys.executable, '-c', 'pass'], *rest, **kwargs)
+
+            def communicate_or_kill(self, *args, **kwargs):
+                result = super().communicate_or_kill(*args, **kwargs)
+                self.returncode = -1073741515
+                return result
+
+        cache = {None: None, _FFMPEG: '8.0'}
+        with mock.patch.object(ffmpeg.FFmpegPostProcessor, '_version_cache', cache), \
+                mock.patch.object(ffmpeg.FFmpegPostProcessor, '_features_cache', {_FFMPEG: {}}), \
+                mock.patch.object(ffmpeg, '_get_exe_version_output', side_effect=AssertionError('已成功的检测不应重复')):
+            with mock.patch.object(ffmpeg, 'Popen', MissingDLL):
+                mgr.add(task)
+                self.assertTrue(task._settled.wait(10))
+            self.assertEqual(task.status, core.FAILED)
+            self.assertIn('依赖', task.error)
+            self.assertIn('0xC0000135', task.error_raw)
+            self.assertNotIn(_FFMPEG, task.error_raw)
+            self.assertCountEqual(self.asked, ['/v.mp4', '/a.m4a'])
+            mgr.resume(task)
+            self.assertTrue(task._settled.wait(15))
+            self.assertEqual((task.status, task.error_raw), (core.DONE, ''), task.error)
+            self.assertCountEqual(self.asked, ['/v.mp4', '/a.m4a'])
 
     def test_merge_keeps_dolby_vision(self):
         from yt_dlp.postprocessor.ffmpeg import FFmpegMergerPP
@@ -626,6 +998,80 @@ class DolbyVisionMergeTest(unittest.TestCase):
         self.assertEqual(stamps, [os.stat(os.path.join(self.dir, output)).st_ino])
         with open(neighbor, 'rb') as f:
             self.assertEqual(f.read(), b'other')
+
+    def test_cancel_while_merging(self):
+        """合并几个 GB 的视频要好几分钟：点取消马上停，什么都不留下。以前要等它做完，还显示「已完成」（2.9.5）"""
+        at = []
+
+        def update(t):
+            if t.status == core.MERGING and not at:
+                at.append(time.monotonic() + 0.5)
+                threading.Timer(0.5, setattr, (t, '_stop', 'cancel')).start()
+        mgr, t = self.prepare(update)
+        build = mgr._build_opts
+        # -re：照播放的速度读，4 秒的片子要合并 4 秒
+        mgr._build_opts = lambda task, log: (o := build(task, log)) | {'postprocessor_args': {**o['postprocessor_args'], 'merger+ffmpeg_i1': ['-re']}}
+        mgr._download(t)
+        self.assertEqual((t.status, t.error), (core.CANCELED, ''))
+        self.assertLess(time.monotonic() - at[0], 1.5)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_exit_while_processing(self):
+        """合并、转 MP3、写封面、取音轨、换封装，做到一半退出软件：马上停下。重新打开点「继续」只再做这一步，不用重下，也不留半截文件"""
+        from app import ffmpeg_runner, task_store
+        url, run = f'http://127.0.0.1:{self.srv.port}/', ffmpeg_runner.run_ffmpeg
+        tracks = ['-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=10', '-f', 'lavfi', '-i', 'sine', '-t', '4', '-pix_fmt', 'yuv420p',
+                  '-c:v', 'libx264', '-c:a', 'aac']
+        for name, args in (('p.mp4', tracks), ('s.ts', tracks), ('c.jpg', ['-f', 'lavfi', '-i', 'testsrc2=size=160x90', '-frames:v', '1'])):
+            subprocess.run([_FFMPEG, '-v', 'error', *args, os.path.join(self.dir, name)], check=True, stdin=subprocess.DEVNULL)
+            with open(os.path.join(self.dir, name), 'rb') as f:
+                self.files[name] = f.read()
+            os.remove(os.path.join(self.dir, name))
+        self.files['s.m3u8'] = b'#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\ns.ts\n#EXT-X-ENDLIST\n'
+        whole = dict(format_id='p', url=url + 'p.mp4', ext='mp4', vcodec='avc1', acodec='mp4a.40.2')
+        hls = whole | dict(url=url + 's.m3u8', protocol='m3u8_native')
+        # 哪一步、下的是什么、转成什么、有没有封面、让哪个输入照播放的速度读（4 秒的片子做 4 秒）、成品开头
+        for stage, fmt, convert, cover, slow, head in (
+                ('合并音视频', None, '', False, 'merger+ffmpeg_i1', b'ftyp'), ('转换音频', None, 'mp3', False, 'extractaudio+ffmpeg_i', b'ID3'),
+                ('写入封面', None, 'mp3', True, 'embedthumbnail+ffmpeg_i1', b'ID3'), ('提取音轨', whole, 'm4a', False, '', b'ftyp'),
+                ('修复封装', hls, '', False, 'fixupm3u8+ffmpeg_i', b'ftyp')):
+            for what in ('退出', '取消'):
+                with self.subTest(stage, what=what):
+                    at = []
+
+                    def update(t):
+                        if t.stage == stage and not at:
+                            at.append(time.monotonic() + 0.5)
+                            threading.Timer(0.5, mgr.pause_for_exit if what == '退出' else lambda: setattr(t, '_stop', 'cancel')).start()
+                    mgr, t = self.prepare(update)
+                    mgr.tasks.append(t)
+                    if fmt:
+                        t.video.info['formats'], t.option.format, t.option.streams = [fmt], 'p', [('p', 0)]
+                    if convert:
+                        t.option.kind, t.option.convert = 'audio', convert
+                        if not fmt:
+                            t.option.format, t.option.streams = 'a', [('a', 0)]
+                    if cover:
+                        t.video.info['thumbnail'] = url + 'c.jpg'
+                    build = mgr._build_opts
+                    mgr._build_opts = lambda task, log: (o := build(task, log)) | {'postprocessor_args': {**o['postprocessor_args'], slow: ['-re']}}
+                    with mock.patch.object(ffmpeg_runner, 'run_ffmpeg', lambda cmd, **k: run([cmd[0], '-re', *cmd[1:]], **k)):
+                        mgr._download(t)
+                    self.assertEqual((t.status, t.error), (core.PAUSED if what == '退出' else core.CANCELED, ''))
+                    self.assertLess(time.monotonic() - at[0], 1.5)
+                    if what == '取消':
+                        self.assertEqual(os.listdir(self.dir), [])
+                        continue
+                    with mock.patch.object(task_store, 'PATH', os.path.join(tempfile.mkdtemp(dir=_TMP), 'tasks.json')):
+                        task_store.save([t])
+                        t, = task_store.load()              # 重新打开软件
+                    mgr._build_opts, self.asked = build, []
+                    mgr._download(t)
+                    self.assertEqual((t.status, t.error, {*self.asked} - {'/c.jpg'}), (core.DONE, '', set()))      # 封面那张小图可以再取一次
+                    self.assertEqual(os.listdir(self.dir), [os.path.basename(t.filepath)])
+                    with open(t.filepath, 'rb') as f:
+                        self.assertIn(head, f.read(8))
+                    os.remove(t.filepath)
 
     def test_section_keeps_dolby_vision(self):
         self.assertIn(b'dvvC', self.download((1, 3)))

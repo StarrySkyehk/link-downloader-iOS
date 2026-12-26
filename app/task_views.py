@@ -8,7 +8,7 @@ from .theme import c
 from .ui import Card, HLine, IconButton, PlatformTag, ProgressLine
 from .widgets import CoverView, ElidedLabel, ShrinkLabel, cover_url
 from .fmt import fmt_duration, fmt_speed
-from .ui_kit import reveal_in_explorer, label, restyle
+from .ui_kit import label, restyle
 from .result_card import will_burn
 
 
@@ -29,8 +29,7 @@ class TaskView(Card):
         self.b3 = IconButton('folder', '打开所在文件夹', size=30, icon_size=17)
         self.b1.clicked.connect(lambda: win._task_primary(self.task))
         self.b2.clicked.connect(lambda: win._task_secondary(self.task))
-        self.b3.clicked.connect(lambda: reveal_in_explorer(self.task.filepath or self.task._expected_name
-                                                           or self.task.out_dir))
+        self.b3.clicked.connect(lambda: win.reveal(self.task.filepath or self.task._expected_name or self.task.out_dir))
         self.bar = ProgressLine(height=5 if compact else 6)
         self.status = label('', 'metaStrong')
         self.detail = ElidedLabel('', 'meta')
@@ -114,7 +113,7 @@ class TaskView(Card):
         if task.save_danmaku and s.save_danmaku and core.has_danmaku(task.video.info):
             extras.append('弹幕版' if self._will_burn() else '弹幕')
         if task.save_subs and s.save_subs and any(core.pick_subtitles(task.video.info, s.sub_langs)):
-            extras.append('字幕')
+            extras.append(core.LYRICS if core.LYRICS in task.video.info['subtitles'] else '字幕')
         pick = f' · {len(task.pick)}/{len(task.video.info.get("vd_gallery") or [])} 张' if task.pick else ''   # 图文只选了几张
         return task.tag.replace('] [', ' · ') + pick + ''.join(f' + {x}' for x in extras)
 
@@ -170,7 +169,7 @@ class TaskView(Card):
             subs = [core.sub_name(x) for x in task.extras if x not in ('danmaku', 'burned')]
             burned = 'burned' in task.extras
             only = burned and task.filepath == task.burned_path         # 只留了弹幕版：单独的弹幕文件也删了
-            bits = (['字幕 ' + '/'.join(subs) + ('（在视频里）' if task.subs_embedded else '')] if subs else []) \
+            bits = ([core.subs_label(subs) + ('（在视频里）' if task.subs_embedded else '')] if subs else []) \
                 + (['弹幕'] if 'danmaku' in task.extras and not only else []) \
                 + (['弹幕版视频'] if burned else [])
             parts.append('已存 ' + ' + '.join(bits))
@@ -210,13 +209,14 @@ class TaskView(Card):
             stage = '正在停下来…' if task._stop else task.retry or task.stage
             status = f'{task.progress * 100:.0f}%' + (f' · {stage}' if stage else '')
         elif s == core.MERGING and task.stage:
-            status = task.stage + (ffprog.post_text(post, task.post_eta) or '…')
+            status = '正在停下来…' if task._stop else task.stage + (ffprog.post_text(post, task.post_eta) or '…')
         if s == core.FAILED and task.error:
             status = f'失败：{logsafe.redact(task.error)}'
             if task.recovery and task.filepath:
                 status += '（右键打开所在文件夹查看原文件，重试只继续处理）'
-            elif task.downloaded and task.files.dump()['files']:
-                status += '（保留了临时文件，重试时核对续传）'
+            elif task.downloaded and task.files.has_temp() and task.error != core.NO_PLACE:
+                # 有人点开里面的半成品，以为下到的视频没有声音
+                status += '（「.vd-」开头的文件夹里是半成品，可能没有声音；重试会接着用）'
         if changed('status', status):
             self.status.setText(status)
         tip = task.error_raw or task.error or status
@@ -250,7 +250,9 @@ class TaskView(Card):
         if changed('b2', (finished, rec)):
             self.b2.set_icon('trash' if finished else 'x',
                              '从列表移除' if finished else '不要了（已经录到的会删掉）' if rec else '取消')
-        b2_on = s != core.MERGING or task.stage.startswith('弹幕版') or task.stage == '提取音轨'
+        # 合并、转换到一半也能取消。已经下完、只是在配字幕的不给点：这时取消会把下好的视频一起删掉
+        b2_on = s != core.MERGING or not (task._stop or task.live) and (
+            not task.recovery or task.stage.startswith(('弹幕版', '转成 GIF')))
         if changed('b2_on', b2_on):
             self.b2.setEnabled(b2_on)
 

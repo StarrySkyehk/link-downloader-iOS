@@ -7,7 +7,7 @@ import shiboken6
 from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
 from PySide6.QtGui import QActionGroup, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QSizePolicy, QStackedWidget, QVBoxLayout
-from . import collection, comments, logsafe, explain, bilibili, core, greetings, icons, pan, ui
+from . import collection, comments, details, logsafe, explain, bilibili, core, greetings, icons, pan, ui
 from .core import direct_media
 from .episode_dialog import EpisodeDialog
 from .history import VIDEO, video_key
@@ -16,7 +16,7 @@ from .theme import c
 from .titlebar import CAPTION_W, TITLE_H
 from .tg_ui import is_tg_url
 from .ui import Card, Chip, Combo, Composer, IconButton, PlatformTag, SelectButton, Spark
-from .widgets import CoverDialog, CoverView, ElidedLabel, save_cover_bytes
+from .widgets import CoverDialog, CoverView, ElidedLabel, TitleLink, save_cover_bytes
 from .fmt import fmt_duration, fmt_ago
 from .ui_kit import COLUMN, set_btn_icon, button, label, restyle, clear_widget, centered, scroll_area
 from .result_card import will_burn, danmaku_tag, danmaku_chip_tip, ResultRow, ResultCard
@@ -82,6 +82,7 @@ class ResultsPage:
         all_btn = button('全部下载', self._download_all, 'primary', '按每张卡片的选择全部下载（视频按选好的清晰度，网盘按勾选的文件）', 'download')
         all_btn.setProperty('compact', True)      # 标题栏只有 36px 高：用矮一点的按钮
         all_btn.setFixedHeight(30)
+        self.download_all_btn = all_btn
         hh.addWidget(all_btn)
         self.parse_head = head
         v.addWidget(head)
@@ -404,7 +405,7 @@ class ResultsPage:
             self.notify(f'识别二维码失败：{e}', 'error')
             return
         text, msg, kind = qr_import.explain(texts)
-        self._append_log('info', f'识别{what}里的二维码：{len(texts)} 个' + (f'（{texts[0][:80]}）' if texts else ''))
+        self._append_log('info', f'识别{what}里的二维码：{len(texts)} 个')
         if not text:
             self.notify(msg, kind)
             return
@@ -592,7 +593,7 @@ class ResultsPage:
         why = replace(why, head=logsafe.redact(why.head), body=logsafe.redact(why.body))
         raw = logsafe.redact(raw)
         row.state, row.why, row.error, row.error_raw = 'error', why, why.text, raw
-        row.outdated = core.looks_outdated(raw) and not why.dead
+        row.outdated = explain.outdated(why, raw)
         self._render_result(row)
         self._update_res_label()
         self._append_log('error', f'解析失败 {row.url}\n    {raw}')
@@ -638,7 +639,7 @@ class ResultsPage:
                 return bili_lists.switch(c, key, proxy)
 
             def post_loader(source, cursor, seen):
-                return bili_lists.post_page(source, cursor, seen, proxy=proxy)
+                return collection.post_page(source, cursor, seen, proxy=proxy)
         else:
             loader = post_loader = None
         dlg = EpisodeDialog(col, {r.url for r in self.rows.values()}, self, loader=loader, post_loader=post_loader)
@@ -647,7 +648,8 @@ class ResultsPage:
         n = self._submit_urls([e['url'] for e in dlg.selected], auto_download=dlg.auto_download, from_collection=True,
                               playlets={e['url']: e['playlet'] for e in dlg.selected if e.get('playlet')})
         tip = '，解析完自动下载' if dlg.auto_download else ''
-        self.notify(f'已加入 {n} 个视频{tip}' if n else '选中的视频都已经在列表里了', 'ok' if n else 'info')
+        what = '作品' if col['kind'] == '抖音主页' else '视频'
+        self.notify(f'已加入 {n} 个{what}{tip}' if n else f'选中的{what}都已经在列表里了', 'ok' if n else 'info')
 
     def _open_collection(self, token):
         row = self.rows.get(token)
@@ -722,9 +724,10 @@ class ResultsPage:
             cover.set_pixmap(pm)
         elif row.cover_url:             # 缩略图缓存有上限，被挤掉的重新要一次（原图在磁盘上，不用再下载）
             self.thumbs.request(row.cover_url, v.info.get('webpage_url') or row.url)
-        title = ElidedLabel(v.title, 'cardTitle')
-        title.set_full_text(v.title, f'{v.title}\n{row.url}')
-        col.addWidget(title)
+        title = TitleLink(v.title, 'cardTitle')
+        title.set_full_text(v.title, f'{v.title}\n{row.url}\n点一下看全文，标题、简介都能复制')
+        title.clicked.connect(lambda: self._show_parsed(token))
+        col.addWidget(title, 0, Qt.AlignLeft)
         line = ui.TagFlow()         # 窗口窄、标签多时换行
         line.addWidget(PlatformTag(v.platform))
         badge = ui.IconTag('check', '', 'ok', 'tint_ok')       # 对勾是画出来的图标，不是文字符号
@@ -737,18 +740,19 @@ class ResultsPage:
             row.dm_tag.setToolTip(tip)
             line.addWidget(row.dm_tag)
         cm_url = v.info.get('webpage_url') or row.url
-        if (v.platform.startswith('B站') or v.platform == 'YouTube') and comments.supported(cm_url):
+        if (v.platform.startswith('B站') or v.platform in ('YouTube', '抖音')) and comments.supported(cm_url):
             n = v.info.get('comment_count') or 0
             cm = Chip((f'评论 {n / 10000:.1f}万'.replace('.0万', '万') if n >= 10000 else f'评论 {n}') if n else '评论', 'chat', height=24, font_px=12,
-                      tip='抓取这个视频的评论区（可以选条数、楼中楼、图片），导出成网页 / Excel / CSV')
+                      tip=f'抓取这个{"作品" if v.platform == "抖音" else "视频"}的评论区（可以选条数、{"" if v.platform == "抖音" else "楼中楼、"}图片），导出成网页 / Excel / CSV')
             cm.clicked.connect(lambda: self.open_comments(cm_url, v.title, v.info.get('comment_count') or 0))
             line.addWidget(cm)
         human, autos = core.pick_subtitles(v.info, self.settings.sub_langs)
         if human or autos:
             names = [core.sub_name(x) for x in human] + [core.sub_name(x, True) for x in autos]
             all_langs = [x for x in (v.info.get('subtitles') or {}) if x not in ('danmaku', 'live_chat')]
-            t = label('字幕 ' + '/'.join(names), 'tagInfo')
-            t.setToolTip(f'将下载：{"、".join(names)}\n该视频共有 {len(all_langs)} 种人工字幕')
+            t = label(core.subs_label(names), 'tagInfo')
+            t.setToolTip('会另存一份和歌曲同名的 .lrc 歌词，放在一起' if names == [core.LYRICS] else
+                         f'将下载：{"、".join(names)}\n该视频共有 {len(all_langs)} 种人工字幕')
             line.addWidget(t)
         if v.platform == '网页' and row.extra is None:
             sb = Chip('找网页里的其它视频', 'globe', height=24, font_px=12,
@@ -794,6 +798,8 @@ class ResultsPage:
             strip = GalleryStrip(core.gallery_items(v.info), self.gallery_images, row.pick)
             strip.clicked.connect(lambda _=False: open_picker(self, token))
             col.addWidget(strip)
+        if note := core.preview_note(v.info):
+            col.addWidget(label(note, 'st_warn', wrap=True))
         col.addStretch(1)
 
         act = QHBoxLayout()
@@ -1042,6 +1048,10 @@ class ResultsPage:
         failed = sum(map(len, self._failed_cards()))
         self.retry_btn.setText(f'重试失败的 {failed} 个')
         self.retry_btn.setVisible(failed > 1)
+        self.download_all_btn.setEnabled(bool(ok) or any(
+            shiboken6.isValid(card) and card.state == 'list' and not (card.result or {}).get('downloadNote')
+            and not card._stage_blocked for card in self.pan_cards.values()) or any(
+            shiboken6.isValid(card) and card.state == 'list' for card in self.tg_cards.values()))
         self.side_spark.set_busy(busy > 0)
         self._update_parse_mode()
 
@@ -1259,7 +1269,9 @@ class ResultsPage:
                 skipped += 1
         # 网盘分享：还没下载过、不需要先登录的，按卡片里勾选的文件下载
         for card in list(self.pan_cards.values()):
-            if shiboken6.isValid(card) and card.state == 'list' and card.tree is not None and not card.adding                     and not (card.result or {}).get('downloadNote') and card.lines.count() == 0 and card.tree.picked():
+            if (shiboken6.isValid(card) and card.state == 'list' and card.tree is not None and not card.adding
+                    and not card._stage_blocked and not (card.result or {}).get('downloadNote')
+                    and card.lines.count() == 0 and card.tree.picked()):
                 card.download()
                 n += 1
         # Telegram 频道：按卡片里勾选的文件下载（已经点过下载的不重复）
@@ -1276,14 +1288,13 @@ class ResultsPage:
 
     # ------------------------------------------------------------ 右键菜单
     def open_comments(self, url, title='', count=0):
-        """「抓取评论」窗口（不挡主界面；同一个视频已经开着就把它提到前面）"""
+        """「抓取评论」窗口（不挡主界面）。同一个作品已经开着的、转到后台还在抓的，把原来那个拿到前面"""
         from .comment_ui import CommentDialog
-        jobs = self.__dict__.setdefault('_comment_dialogs', [])
+        jobs = self._comment_dialogs
         jobs[:] = [d for d in jobs if shiboken6.isValid(d) and (d.isVisible() or d.running)]
         for d in jobs:
-            if d.url == url and d.isVisible():
-                d.raise_()
-                d.activateWindow()
+            if comments.video_key(d.url) == comments.video_key(url):
+                d.bring()
                 return
         dlg = CommentDialog(self, url, title, count)
         dlg.setAttribute(Qt.WA_DeleteOnClose, False)
@@ -1316,6 +1327,13 @@ class ResultsPage:
                 self.bridge.ui_call.emit(lambda: done(url))
         threading.Thread(target=work, daemon=True).start()
 
+    def _show_parsed(self, token):
+        """解析卡片的「详细信息」：标题、简介看全文，能单独复制"""
+        row = self.rows.get(token)
+        if row and row.video:
+            from . import library_ui
+            library_ui.show_parsed(self, row.video, row.url)
+
     def _result_menu(self, token, pos):
         row = self.rows.get(token)
         if not row:
@@ -1337,12 +1355,15 @@ class ResultsPage:
             if comments.supported(cm_url):
                 v = row.video
                 m.addAction(ic('chat'), '抓取评论…', lambda: self.open_comments(cm_url, v.title, v.info.get('comment_count') or 0))
+            m.addAction(ic('info'), '详细信息…', lambda: self._show_parsed(token))
             m.addSeparator()
         if row.state == 'list':
             m.addAction(ic('list'), '选择视频…', lambda: self._open_list(token))
             m.addSeparator()
         m.addAction(ic('refresh'), '重新解析', lambda: self._start_parse(token))
         m.addAction(ic('copy'), '复制链接', lambda: QGuiApplication.clipboard().setText(row.url))
+        for name, text in details.texts(row.video.title, row.video.info.get('description')) if row.state == 'ok' else ():
+            m.addAction(ic('copy'), f'复制{name}', lambda name=name, text=text: (QGuiApplication.clipboard().setText(text), self.notify(f'已复制{name}')))
         m.addAction(ic('external'), '在浏览器中打开', lambda: QDesktopServices.openUrl(QUrl(row.url)))
         if row.extra is None and row.state != 'list':
             m.addAction(ic('globe'), '从网页里找视频', lambda: self.sniff_start(row.url))

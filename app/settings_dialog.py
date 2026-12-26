@@ -6,8 +6,8 @@ import threading
 import weakref
 
 import shiboken6
-from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
     QWidget,
@@ -19,11 +19,12 @@ from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
 )
+from .ai_assistant import Problem
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
          ('notify', '通知', 'bell'), ('network', '网络与登录', 'globe'), ('core', '解析内核', 'cube'),
-         ('about', '关于', 'info')]
+         ('ai', 'AI 助手', 'sparkle'), ('about', '关于', 'info')]
 
 
 def _btn(text, slot, name=''):
@@ -161,6 +162,8 @@ class SettingsPanel(ui.Overlay):
             sa = ui_scroll(col)
             self.stack.addWidget(sa)
             self.pages[key] = sa
+        self._ai_timer = QTimer(self, interval=1500)
+        self._ai_timer.timeout.connect(self._refresh_ai_jobs)
         self._sig = _UpdateSignals()
         self._sig.progress.connect(lambda p: self.update_btn.setText(f'下载中 {p * 100:.0f}%'))
         self._sig.done.connect(self._frozen_update_done)
@@ -197,6 +200,9 @@ class SettingsPanel(ui.Overlay):
         if key == 'network':
             self._check_sites()
             self._check_pans()
+        elif key == 'ai':
+            self.refresh_ai()
+            self._ai_timer.start()
 
     def _section(self, lay, title, first=False):
         if not first:
@@ -342,7 +348,7 @@ class SettingsPanel(ui.Overlay):
         self._row(lay, '英文字体', '界面里的英文和数字用这个字体；中文不受影响。可以选电脑上已经安装的任何字体',
                   self._font_combo('font_latin', [('', '默认（VDSans，开源）')] + [(f, f) for f in latin], 260))
         self._row(lay, '中文字体', '界面里的中文用这个字体', self._font_combo('font_cjk', [('', '默认（微软雅黑）')] +
-                                                                [(f, f) for f in cjk if f != 'Microsoft YaHei UI'], 260))
+                                                                [(f, f) for f in cjk if f != theme.DEFAULT_SANS], 260))
         self._row(lay, '标题字体', '首页问候语、页面标题等用的衬线字体（英文部分）',
                   self._font_combo('font_serif', [('', '默认（VDSerif，开源）')] + [(f, f) for f in latin], 260))
         self._section(lay, '预览')
@@ -784,7 +790,7 @@ class SettingsPanel(ui.Overlay):
         if self.pan_busy:       # 登录窗口开着：现在重画会把正在响应点击的按钮删掉。窗口关了会重新刷新
             return
         desc, box = row
-        web, name = prov in pan.BROWSER_LOGIN, pan.PROVIDERS.get(prov, prov)
+        web, name = prov in pan.BROWSER_LOGIN or prov in ('uc', 'xunlei'), pan.PROVIDERS.get(prov, prov)
         if a.get('loggedIn'):
             gone = bool(a.get('expired'))
             who = a.get('nickname') or ''
@@ -803,7 +809,8 @@ class SettingsPanel(ui.Overlay):
             want = [(again, 'primary' if gone else '', self._pan_login), ('退出登录', 'danger', self._pan_logout)]
         else:
             desc.set_tip(a.get('note') or '')
-            desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）')
+            desc.set_status('未登录。使用独立的迅雷官网窗口，登录状态保存在本机。' if prov == 'xunlei' else
+                            '未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）')
             want = [('登录' if web else '扫码登录', 'primary', self._pan_login)]
         desc.show()
         have = [box.itemAt(i).widget() for i in range(box.count())]
@@ -832,7 +839,7 @@ class SettingsPanel(ui.Overlay):
                 return
             self.pan_accounts[prov] = res
             if (bool(was.get('expired')) != bool(res.get('expired'))
-                    and (was.get('expired') or prov in ('baidu', 'quark', 'pikpak'))):
+                    and (was.get('expired') or prov in ('baidu', 'quark', 'pikpak', 'uc', 'xunlei'))):
                 self.win.pan_recheck_cards(prov)
             self._show_pan_account(res)
         for prov, a in list(self.pan_accounts.items()):
@@ -852,12 +859,12 @@ class SettingsPanel(ui.Overlay):
             u = st.get('user') or {}
             bits = [u.get('name') or '已登录', '@' + u['username'] if u.get('username') else '', u.get('phone') or '',
                     'Premium 会员' if u.get('premium') else '']
-            desc.set_tip('用来读取频道、群组（包括你加入的私有频道）、机器人和收藏夹，下载里面的视频、音频和文件')
+            desc.set_tip('下载频道、群组、机器人、收藏夹里的图片、视频和其他附件。个人对话请从「我的对话 → 私聊」里选择')
             desc.set_status('已登录：' + ' · '.join(b for b in bits if b))
             box.addWidget(_btn('我的对话…', self.win.tg_pick_channel))
             box.addWidget(_btn('退出登录', self.win.tg_logout, 'danger'))
         else:
-            desc.set_tip('解析 Telegram 频道、群组里的视频和音频要先登录（公开频道也要）。可以扫码，也可以用手机号 + 验证码')
+            desc.set_tip('下载 Telegram 频道、群组、私聊等对话的附件要先登录（公开频道也要）。可以扫码，也可以用手机号 + 验证码')
             desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）' +
                             ('' if st.get('hasApi', True) else '；这个版本需要先填 API 凭据（登录窗口里有说明）'))
             box.addWidget(_btn('登录', lambda: self.win.tg_login(), 'primary'))
@@ -878,7 +885,11 @@ class SettingsPanel(ui.Overlay):
                           (f'想把给本软件的授权也收回，到 {name} 网页版的「账号与安全 → 已连接的应用」里移除。' if web else ''),
                           ok='退出登录', danger=True):
             return
-        self.win.pan.call('logout', {'provider': provider}, lambda r, e: self.refresh_pan_accounts())
+        def done(_res, error):
+            if error:
+                self.win.notify(f'退出登录失败：{error}', 'error')
+            self.refresh_pan_accounts()
+        self.win.pan.call('logout', {'provider': provider}, done)
 
     def _refresh_cookie_hint(self):
         from . import core
@@ -1059,6 +1070,109 @@ class SettingsPanel(ui.Overlay):
         else:
             self.win.notify(msg, 'ok')
 
+    # ------------------------------------------------------------ AI 助手
+    def _page_ai(self, lay):
+        self._section(lay, '让 AI 工具帮你下载', first=True)
+        self.ai_box = QHBoxLayout()
+        self.ai_box.setSpacing(6)
+        self.ai_desc = self._row(lay, '对话文件夹', '用 Codex 或 Claude Code 打开这个文件夹，把链接发给它，选好清晰度就会下载到电脑上。'
+                                 '第一次打开时，它会问要不要信任这个文件夹、启用 link_downloader，选允许', self.ai_box)
+        box = QHBoxLayout()
+        box.setSpacing(6)
+        for kind, name in (('claude', 'Claude Code'), ('codex', 'Codex'), ('json', '通用配置')):
+            box.addWidget(_btn(name, lambda k=kind: self._ai_copy(k)))
+        self._row(lay, '在别的文件夹里也能用', '点一下就复制好接入命令，到终端里粘贴，运行一次就行。用的时候说一声「下载」，再贴链接。'
+                  '别的 AI 工具用「通用配置」，贴进它的 MCP 设置里', box)
+        self._section(lay, '下载')
+        self._row(lay, '用软件里的网站登录', '关着时，AI 工具只能下不用登录就能看的内容。打开后，解析时会用你在「网络与登录」里登录过的网站。'
+                  '登录信息只在本机用，不会发给 AI', self._toggle('ai_login'), tip=False)
+        self.ai_files = self._row(lay, '下载的文件', '软件开着时由软件来下，关掉 AI 工具也不会断', _btn('打开文件夹', self._ai_files))
+
+    def refresh_ai(self):
+        """准备过对话文件夹没有：按钮不一样"""
+        ai = self.win.ai
+        ready = ai.ready()
+        self.ai_desc.set_status(ai.folder if ready else '')
+        _empty(self.ai_box)
+        for text, slot, name in ((('打开', self._ai_open, ''), ('复制路径', self._ai_copy_folder, ''), ('移除', self._ai_remove, 'danger'))
+                                 if ready else (('准备并打开', self._ai_open, 'primary'),)):
+            self.ai_box.addWidget(_btn(text, slot, name))
+        self._refresh_ai_jobs()
+
+    def _refresh_ai_jobs(self):
+        if not self.isVisible() or self.stack.currentWidget() is not self.pages['ai']:
+            self._ai_timer.stop()
+            return
+        jobs = self.win.ai.jobs()
+        counts = [(name, sum(jobs.get(k, 0) for k in keys)) for name, *keys in (
+            ('正在下载', 'running', 'processing', 'publishing', 'canceling'), ('排队', 'queued'), ('完成', 'completed'),
+            ('失败', 'failed', 'interrupted'))]
+        lately = ' · '.join(f'{name} {n} 个' for name, n in counts if n)
+        self.ai_files.set_status(f'保存在 {self.win.ai.output()}' + (f'\n最近一天：{lately}' if lately else ''))
+
+    def _ai_usable(self):
+        if self.win.ai.installed():
+            return True
+        ui.alert(self.win, '下载助手不见了', '软件文件夹里的 LinkDownloaderMCP.exe 没有了，多半是被杀毒软件删掉了，AI 工具会连不上。\n\n'
+                 '请在杀毒软件里恢复它、加到信任，或者重新安装软件。')
+        return False
+
+    def _ai_open(self):
+        from . import runtime_update
+        if not self._ai_usable():
+            return
+        ai, proxy, log = self.win.ai, (self.s.proxy or '').strip(), self.win.bridge.log.emit
+        kept = []
+        try:
+            kept = ai.prepare()
+        except (OSError, Problem) as e:
+            if not ai.ready():
+                ui.alert(self.win, '对话文件夹没有准备好', f'{e}\n\n{ai.folder}')
+                return
+            log('warning', f'对话文件夹里的说明没有更新（{type(e).__name__}）')       # 原来的照样能用，先打开
+        os.startfile(ai.folder)
+        self.refresh_ai()
+        if kept:            # 资源管理器会盖住窗口，写在这一行里，回来还看得到
+            self.ai_desc.set_status(f'{ai.folder}\n{"、".join(kept)} 改过，没有动。想换成软件自带的，删掉它再点一次「打开」')
+
+        def work():         # AI 工具只借用软件的 YouTube 组件，自己不下载：先准备好
+            try:
+                if runtime_update.supported():
+                    runtime_update.ensure(proxy=proxy)
+            except Exception as e:  # noqa: BLE001 - 用到时会提示去设置里下载
+                log('info', f'YouTube 组件没有下载成功（{type(e).__name__}）')
+        threading.Thread(target=work, daemon=True, name='deno').start()
+
+    def _ai_copy_folder(self):
+        QGuiApplication.clipboard().setText(self.win.ai.folder)
+        self.win.notify('已复制路径，在 AI 工具里选文件夹时粘贴', 'ok')
+
+    def _ai_copy(self, kind):
+        if not self._ai_usable():
+            return
+        QGuiApplication.clipboard().setText(self.win.ai.snippet(kind))
+        self.win.notify('已复制，贴进 AI 工具的 MCP 设置里' if kind == 'json' else '已复制，到终端里粘贴，运行一次', 'ok')
+
+    def _ai_remove(self):
+        if not ui.confirm(self.win, '移除对话文件夹？', '只删软件放进去的配置和说明，你自己放的、改过的文件和下载好的视频都留着。', ok='移除', danger=True):
+            return
+        try:
+            kept = self.win.ai.remove()
+        except (OSError, Problem) as e:
+            ui.alert(self.win, '没有移除', f'{e}\n\n{self.win.ai.folder}')
+        else:
+            if kept:
+                self.win.notify(f'{"、".join(kept)} 改过，留着没有删')
+        self.refresh_ai()
+
+    def _ai_files(self):
+        folder = self.win.ai.output()
+        try:
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+        except OSError:
+            self.win.notify(f'打不开 {folder}', 'error')
+
     # ------------------------------------------------------------ 谷歌云盘
     def _page_cloud(self, lay):
         self._section(lay, '账号', first=True)
@@ -1162,7 +1276,7 @@ class SettingsPanel(ui.Overlay):
         lay.addLayout(top)
         lay.addSpacing(20)
         text = _label('粘贴分享链接就能下载：视频支持 抖音、快手、视频号、B站、YouTube、X、TikTok 等上千个网站；'
-                      '网盘支持 百度网盘、夸克网盘、123云盘、Mega、PikPak 的分享。\n\n'
+                      '网盘支持 百度网盘、夸克网盘、123云盘、UC网盘、迅雷云盘、Mega、PikPak 的分享。\n\n'
                       '这个软件的代码几乎全部由 Claude 编写。图标「星芒落点」和界面风格都是向 Claude 应用致敬的原创设计，'
                       '不是 Anthropic 的官方作品，本项目与 Anthropic 没有任何官方关系。', 'rowDesc', wrap=True)
         text.setStyleSheet(f'font-size: {theme.fs(13)}px;')

@@ -6,6 +6,8 @@ import hashlib
 import http.server
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -582,6 +584,207 @@ class DownloadPackage(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 app_update.download_package(self.rel(**bad), self.dir.name)
         self.assertEqual((os.listdir(self.dir.name), self.asked), ([], []))
+
+
+
+class InstallHere(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from app import install_update as installer
+        self.installer = installer
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.base / '中文 跨盘 [我的安装目录]'
+        self.root.mkdir()
+        self.exe = self.root / 'LinkDownloader.exe'
+        self.exe.write_bytes(b'old')
+        self.launcher = self.base / 'LinkDownloader-9.9.9-windows-setup.exe'
+        self.launcher.write_bytes(b'new')
+        self.digest = hashlib.sha256(b'new').hexdigest()
+        self.enterContext(mock.patch.object(sys, 'frozen', True, create=True))
+        self.enterContext(mock.patch.object(sys, 'executable', str(self.exe)))
+        self.spawn_real, self.python = subprocess.Popen, sys._base_executable
+        self.spawn = self.enterContext(mock.patch.object(installer.subprocess, 'Popen'))
+        self.enterContext(mock.patch.object(installer.proc_job, 'detached'))
+        self.is_registered = installer._registered
+        self.registered = self.enterContext(mock.patch.object(installer, '_registered', return_value=False))     # 不看这台电脑上真的登记
+        self.dat = self.root / 'unins001.dat'
+        self.uninstall = self.dat.with_suffix('.exe')
+        self.uninstall.write_bytes(b'other')
+        self.dat.write_bytes(b'Inno Setup Uninstall Log (b) 64-bit'.ljust(64, b'\0') + installer.APP_ID.encode() + b'\0')
+
+    def test_uses_running_executable_even_with_stale_registration(self):
+        self.assertEqual(self.installer.directory(), self.root)
+        self.installer.launch(self.launcher, self.digest)
+        args, = self.spawn.call_args.args
+        self.assertIn('/DIR=' + str(self.root), args)
+        self.assertIn('/LDUPDATE=' + str(self.root), args)
+        self.assertIn('/WAITPID=' + str(os.getpid()), args)
+        self.assertIn('/SILENT', args)
+        self.assertEqual(self.exe.read_bytes(), b'old')
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 才有')
+    def test_moved_away_with_a_link_left_behind(self):
+        # 「C 盘搬家」以后，软件是从链接那条路启动的
+        import _winapi
+        link = self.base / '原来的位置'
+        for target, exe in ((self.root, link / self.exe.name), (self.base, link / self.root.name / self.exe.name)):
+            _winapi.CreateJunction(str(target), str(link))
+            with mock.patch.object(sys, 'executable', str(exe)):
+                self.assertEqual(self.installer.directory(), self.root)
+                self.installer.launch(self.launcher, self.digest)
+            os.rmdir(link)
+            self.assertIn('/DIR=' + str(self.root), self.spawn.call_args.args[0])
+
+    def old_files(self, *names):
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'x')
+        manifest = self.root / '_internal-2.9.5' / 'installed-files.sha256'
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.write_text(f'{"0" * 64} a.dll\n{hashlib.sha256(b"x").hexdigest()} mcp.new\n', 'utf-8-sig')
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 才有')
+    def test_helper_left_on_the_old_version(self):
+        """更新时助手没换上（被杀毒软件拦了、断了电）：它还靠旧版的文件。能补着换就换，换不了旧的一样都不删"""
+        old, helper, fresh = self.root / '_internal-2.9.3/a.dll', self.root / 'LinkDownloaderMCP.exe', self.root / '_internal-2.9.5/mcp.new'
+        with mock.patch('app.APP_VERSION', '2.9.5'), mock.patch.object(sys, '_MEIPASS', str(self.root / '_internal-2.9.5'), create=True):
+            for staged, dropped in ((None, 0), (b'broken', 0), (b'x', 1)):
+                with self.subTest(staged=staged):
+                    self.old_files('_internal-2.9.3/a.dll', 'LinkDownloader.previous-2.9.5.exe')
+                    helper.write_bytes(b'old helper')
+                    if staged:
+                        fresh.write_bytes(staged)
+                    self.assertEqual(self.installer.drop_old(), dropped)
+                    self.assertEqual((old.exists(), helper.read_bytes()), (not dropped, b'x' if dropped else b'old helper'))
+            self.old_files('_internal-2.9.3/a.dll')
+            (self.root / '_internal-2.9.5/installed-files.sha256').unlink()
+            self.assertEqual(self.installer.drop_old(), 0)
+            self.assertTrue(old.exists())
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 才有')
+    def test_drops_older_versions_only(self):
+        """新版开起来以后收走旧版。更新的那一份可能正在装，别的软件的、用户自己的都不能碰"""
+        ours = ['LinkDownloader.previous-2.9.5.exe', 'LinkDownloader.previous-2.9.3-0a1b2c3d.exe', '_internal-2.9.3/a/b.dll', '_internal-2.9.4.old/c.dll',
+                '_internal/pan-engine.exe', '_internal/x/y.pyd', 'ffmpeg/ffmpeg.exe', 'ffmpeg/avcodec-62.dll', 'ffmpeg/LICENSE.txt']
+        keep = ['LinkDownloader.exe', 'LinkDownloaderMCP.exe', '_internal-2.9.5/python313.dll', '_internal-2.9.10/new.dll', '_internal-2.9.10.old/new.dll',
+                'LinkDownloader.previous-2.9.10.exe', '_internal-mine/a.dll', '_internal-2.9.3-mine/a.dll', 'unins001.exe', 'unins001.dat', 'ffmpeg/我的.txt']
+        self.old_files(*ours, *keep[1:8])
+        (self.root / 'ffmpeg/我的.txt').write_bytes(b'x')
+        os.chmod(self.root / ours[0], 0o444)
+        os.chmod(self.root / ours[2], 0o444)
+        os.chmod(self.root / ours[-1], 0o444)
+        keep.append('_internal-2.9.5/installed-files.sha256')
+        with mock.patch('app.APP_VERSION', '2.9.5'), mock.patch.object(sys, '_MEIPASS', str(self.root / '_internal-2.9.5'), create=True):
+            self.assertEqual(self.installer.drop_old(), 3)
+            self.assertEqual(sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob('*') if p.is_file()), sorted(keep))
+            self.assertEqual(self.installer.drop_old(), 0)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 才有')
+    def test_keeps_old_files_when_unsure(self):
+        """旁边有别的程序时 _internal 可能是它在用；运行库对不上、是免安装版的，什么都不删"""
+        self.old_files('_internal/pan-engine.exe', 'ffmpeg/ffmpeg.exe', '_internal-2.9.5/a.dll', '_internal-2.9.3/a.dll')
+        old = self.root / '_internal-2.9.3'
+        with mock.patch('app.APP_VERSION', '2.9.5'), mock.patch.object(sys, '_MEIPASS', str(self.base), create=True) as _:
+            self.assertEqual(self.installer.drop_old(), 0)
+            sys._MEIPASS = str(self.root / '_internal-2.9.5')
+            with mock.patch.object(sys, 'executable', str(self.root / 'LinkDownloader.previous-2.9.6.exe')):
+                self.assertEqual(self.installer.drop_old(), 0)
+            self.assertTrue(old.is_dir())
+            self.old_files('别的软件.exe')
+            self.assertEqual(self.installer.drop_old(), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue((self.root / '_internal/pan-engine.exe').is_file() and (self.root / 'ffmpeg/ffmpeg.exe').is_file())
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 才有')
+    def test_old_files_in_use_wait_for_next_time(self):
+        """AI 工具还连着旧的助手：旧运行库一个文件都不能少，它退了再删。链接指到别处的不跟过去"""
+        import _winapi
+        self.old_files('_internal-2.9.5/a.dll', '_internal-2.9.3/a.dll', '_internal-2.9.3/z.dll', '../别处/留着.txt')
+        old = self.root / '_internal-2.9.3'
+        _winapi.CreateJunction(str(self.base / '别处'), str(self.root / '_internal-2.9.2'))
+        _winapi.CreateJunction(str(self.base / '别处'), str(old / '链接'))
+        with mock.patch('app.APP_VERSION', '2.9.5'), mock.patch.object(sys, '_MEIPASS', str(self.root / '_internal-2.9.5'), create=True):
+            self.old_files('_internal/pan-engine.exe', '_internal/a.dll', 'ffmpeg/avcodec-62.dll')
+            before = sorted(self.root.rglob('*'))
+            used = [self.root / folder / 'used.dll' for folder in ('_internal-2.9.3', '_internal')]
+            for path in used:           # 真的有程序在用：它的文件夹照样能改名，不能靠这个认
+                shutil.copy(os.path.join(os.environ['SystemRoot'], 'System32', 'version.dll'), path)
+            code = 'import ctypes, sys; [ctypes.WinDLL(p) for p in sys.argv[1:]]; print(1, flush=True); sys.stdin.read()'
+            with self.spawn_real([self.python, '-c', code, *map(str, used)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as busy:
+                self.assertEqual(busy.stdout.readline().strip(), b'1')
+                self.assertEqual(self.installer.drop_old(), 0)
+                self.assertEqual(sorted(p for p in self.root.rglob('*') if p not in used), before)
+                busy.stdin.close()
+            self.assertEqual(self.installer.drop_old(), 2)
+        self.assertFalse(old.exists())
+        self.assertTrue((self.base / '别处/留着.txt').is_file())
+
+    def test_portable_source_and_foreign_uninstaller(self):
+        with mock.patch.object(sys, 'frozen', False):
+            self.assertIsNone(self.installer.directory())
+        self.dat.write_bytes(b'not this app')
+        self.assertIsNone(self.installer.directory())
+        self.dat.unlink()
+        self.assertIsNone(self.installer.directory())
+        with self.assertRaisesRegex(RuntimeError, '安装位置'):
+            self.installer.launch(self.launcher, self.digest)
+        self.spawn.assert_not_called()
+
+    def test_uninstaller_was_deleted(self):
+        """卸载程序被杀毒软件、清理工具删掉了，照样能更新。记录也没了，就看系统里登记的是不是这里"""
+        self.uninstall.unlink()
+        self.assertEqual(self.installer.directory(), self.root)
+        self.dat.unlink()
+        self.assertIsNone(self.installer.directory())
+        self.registered.return_value = True
+        self.assertEqual(self.installer.directory(), self.root)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 才有')
+    def test_registered_place(self):
+        import winreg
+        for where, here in ((f'{self.root}\\', True), (str(self.root).upper(), True), (str(self.base), False), (str(self.base / '没有了'), False)):
+            with self.subTest(where=where), mock.patch.object(winreg, 'OpenKey'), mock.patch.object(winreg, 'QueryValueEx', return_value=(where, 1)):
+                self.assertEqual(self.is_registered(self.root), here)
+        with mock.patch.object(winreg, 'OpenKey', side_effect=FileNotFoundError):
+            self.assertFalse(self.is_registered(self.root))
+
+    def test_opens_after_update(self):
+        """入口到 ssPostInstall 才换好。[Run] 里不写 postinstall 的，Inno 在那之前就来问要不要打开：更新完永远不会自己打开"""
+        from pathlib import Path
+        setup = (Path(__file__).resolve().parents[1] / 'installer.iss').read_text(encoding='utf-8-sig')
+        opens = [line for line in setup.partition('[Run]')[2].partition('\n[')[0].splitlines() if line.startswith('Filename:')]
+        self.assertEqual([sorted({'postinstall', 'skipifsilent', 'skipifnotsilent'} & set(line.replace(';', ' ').split())) for line in opens],
+                         [['postinstall', 'skipifsilent'], ['postinstall', 'skipifnotsilent']])
+
+    def test_same_installation_identity_as_setup(self):
+        from pathlib import Path
+        setup = (Path(__file__).resolve().parents[1] / 'installer.iss').read_text(encoding='utf-8-sig')
+        self.assertIn('AppId={' + self.installer.APP_ID + '\n', setup)
+        self.assertIn('CloseApplications=no', setup)
+        self.assertNotIn('[InstallDelete]', setup)
+        # 安装、更新时不许结束任何程序，只有用户自己点卸载才行
+        self.assertEqual(setup.count('StopOurs('), 2)
+        self.assertIn('StopOurs(Dir)', setup.partition('procedure CurUninstallStepChanged(')[2])
+        self.assertIn('GetCustomSetupExitCode', setup)
+
+    def test_recheck_before_launch_and_refuse_unwritable_target(self):
+        self.launcher.write_bytes(b'changed')
+        with self.assertRaisesRegex(RuntimeError, '校验'):
+            self.installer.launch(self.launcher, self.digest)
+        self.launcher.write_bytes(b'new')
+        with mock.patch.object(tempfile, 'TemporaryFile', side_effect=PermissionError):
+            with self.assertRaisesRegex(RuntimeError, '以管理员身份运行'):
+                self.installer.launch(self.launcher, self.digest)
+        self.spawn.assert_not_called()
+        self.assertEqual(self.exe.read_bytes(), b'old')
+
+    def test_no_fallback_if_spawn_fails(self):
+        self.spawn.side_effect = OSError('busy')
+        with mock.patch.object(os, 'startfile', create=True) as fallback, self.assertRaises(OSError):
+            self.installer.launch(self.launcher, self.digest)
+        fallback.assert_not_called()
+        self.spawn.assert_called_once()
 
 
 if __name__ == '__main__':

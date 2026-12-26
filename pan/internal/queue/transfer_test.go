@@ -114,7 +114,7 @@ func TestTempTransferLifecycle(t *testing.T) {
 	}
 
 	// 2. 删除暂停中的任务也会清理；清理失败进入待清理清单
-	fs.setSlow(20 * time.Millisecond)
+	fs.setSlow(200 * time.Millisecond) // 要好几秒才下得完，暂停一定赶得上
 	r.mu.Lock()
 	r.failNext = 1
 	r.mu.Unlock()

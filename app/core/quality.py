@@ -222,6 +222,13 @@ def short_summary(info, options, length=''):
     return ' · '.join(x for x in (length, f'最高 {best}' if best else '') if x)
 
 
+def preview_note(info):
+    """要会员的歌，网页只给一段试听：下载前就说清楚。别的是空的"""
+    text = next((f['vd_preview'] for f in (info or {}).get('formats') or [] if f.get('vd_preview')), '')
+    part, _, full = text.removeprefix('试听 ').partition(' / 整首 ')
+    return f'这首歌要会员才能听整首，下载下来只有一段试听：{part}（整首 {full}）' if full else ''
+
+
 def gallery_options(info, codec_pref='compat', merge_audio=None, hdr=True):
     """图文帖的选项：有实况图时「图片 + 实况视频」排第一（帖子里的东西全要），再是「只要图片」；
     背景音乐是普通的音频格式，照常列在后面。"""
@@ -395,7 +402,7 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         guess = '' if any(a.get(k) for k in ('filesize', 'filesize_approx', 'tbr')) else '约 '        # 见 _size
         size = guess + fmt_size(sz) if sz else '' if info.get('is_live') else '大小未知'
         name = _audio_name(a, info)
-        return ' · '.join(x for x in ('仅音频', name, rate, ext if ext != name else '', size) if x)      # 网页里的 .mp3：编码和格式是同一个词
+        return ' · '.join(x for x in ('仅音频', a.get('vd_preview'), name, rate, ext if ext != name else '', size) if x)      # 网页里的 .mp3：编码和格式是同一个词
 
     for a in sorted(special_audios, key=lambda f: -(f.get('tbr') or 0)):
         sz = _size(a, duration)
@@ -416,7 +423,7 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         seen.add(k)
         sz = _size(a, duration)
         abr = a.get('abr') or a.get('tbr')
-        tag = '音频' if a is best_audio else f'{_audio_name(a, info)}{abr:.0f}k' if abr else _audio_name(a, info)
+        tag = ('试听' if a.get('vd_preview') else '音频') if a is best_audio else f'{_audio_name(a, info)}{abr:.0f}k' if abr else _audio_name(a, info)
         options.append(QualityOption(label=audio_label(a, sz), tag=tag, format=a['format_id'], kind='audio', size=sz,
                                      streams=[(a['format_id'], sz)]))
     def transfer(f):
@@ -442,7 +449,8 @@ def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
         src = best_audio or min(combined, key=transfer, default=None)
         if src is not None:
             sz = _size(src, duration)
-            options.append(QualityOption(label='仅音频 · 转为 MP3', tag='MP3', format=src.get('format_id') or 'best',
+            options.append(QualityOption(label=' · '.join(x for x in ('仅音频', src.get('vd_preview'), '转为 MP3') if x),
+                                         tag='试听 MP3' if src.get('vd_preview') else 'MP3', format=src.get('format_id') or 'best',
                                          kind='audio', size=sz, streams=[(src.get('format_id'), sz)],
                                          convert='mp3'))
     if not options:

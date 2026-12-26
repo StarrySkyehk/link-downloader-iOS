@@ -37,6 +37,27 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun DownloadOptionRows(vm: MainViewModel) {
     val tips = LocalShowTips.current
+    var choosingRes by remember { mutableStateOf(false) }
+    SettingsRow(LineIcons.Film, "默认清晰度",
+        if (vm.wantAudioOnly) "已打开「仅音频」，有声音时优先选音频"
+        else "当前和以后解析的视频都按这个档位选。没有时优先选低一档，还能在卡片上单独改",
+        subtitleIsTip = !vm.wantAudioOnly, onClick = { choosingRes = true }) {
+        Box {
+            Row(Modifier.background(P.subtle, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(VIDEO_RESOLUTIONS.getValue(vm.defaultRes), fontSize = 14.sp, color = P.text)
+                Spacer(Modifier.width(5.dp))
+                LIcon(LineIcons.ChevronDown, P.text3, 16.dp)
+            }
+            DropdownMenu(choosingRes, { choosingRes = false }, containerColor = P.surface, shape = RoundedCornerShape(14.dp)) {
+                VIDEO_RESOLUTIONS.forEach { (value, label) ->
+                    DropdownMenuItem(text = { Text(label, color = P.text) },
+                        trailingIcon = { if (value == vm.defaultRes) LIcon(LineIcons.Check, P.accent, 18.dp) },
+                        onClick = { choosingRes = false; vm.chooseDefaultRes(value) })
+                }
+            }
+        }
+    }
     SettingsRow(LineIcons.Monitor, "编码偏好", when (vm.codecPref) {
             "quality" -> "同一清晰度优先选 AV1 / H.265：画质差不多，文件小一半左右；很老的手机、电视可能放不了"
             "best" -> "同一清晰度选码率最高的版本，不管是什么编码：文件最大，画质最稳妥"
@@ -58,7 +79,7 @@ internal fun DownloadOptionRows(vm: MainViewModel) {
         subtitleIsTip = true) {
         Choice(listOf(1 to "1", 4 to "4", 8 to "8", 16 to "16"), vm.connections) { vm.chooseConnections(it) }
     }
-    SettingsRow(LineIcons.Subtitles, "同时下载字幕", "视频有中文或原语言字幕时一起下载，存在「字幕」文件夹里", subtitleIsTip = true) {
+    SettingsRow(LineIcons.Subtitles, "同时下载字幕", "视频有中文或原语言字幕、歌曲有歌词时一起下载，存在「字幕」文件夹里", subtitleIsTip = true) {
         Switch(vm.wantSubs, { vm.toggleSubs(it) })
     }
     SettingsRow(LineIcons.Image, "同时保存封面", "把视频封面原图存到相册", subtitleIsTip = true) {
@@ -247,7 +268,7 @@ internal fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: (
     val sections = listOf(
         Triple("personal", "个人与外观", LineIcons.User) to "头像、称呼、浅色 / 深色、字号与字体",
         Triple("download", "下载", LineIcons.Download) to "清晰度偏好、HDR、字幕、封面、弹幕版",
-        Triple("pan", "网盘与 Telegram", LineIcons.Folder) to "百度、夸克、123 云盘、PikPak 和 Telegram 账号，网盘下载速度",
+        Triple("pan", "网盘与 Telegram", LineIcons.Folder) to "百度、夸克、123 云盘、UC、迅雷、PikPak 和 Telegram 账号，网盘下载速度",
         Triple("cloud", "谷歌云盘", LineIcons.CloudUp) to "把下载的文件备份到谷歌云盘",
         Triple("background", "后台与网站登录", LineIcons.Globe) to "锁屏后继续下载、用移动数据时、导入网站登录信息",
         Triple("core", "解析内核", LineIcons.Refresh) to "网站改版解析不了时，在这里更新",

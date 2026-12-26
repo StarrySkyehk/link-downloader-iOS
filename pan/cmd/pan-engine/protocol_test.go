@@ -11,6 +11,7 @@ import (
 	"pandl/internal/config"
 	"pandl/internal/core"
 	"pandl/internal/provider/telegram"
+	"pandl/internal/provider/xunlei"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -108,8 +109,10 @@ func TestProtocol(t *testing.T) {
 	}
 	types := map[string]any{
 		"ready": &map[string]any{}, "tasks": &tasksChanged{}, "progress": &queue.Progress{},
-		"addProgress": &core.AddProgress{}, "listProgress": &core.ListProgress{}, "tgScanProgress": &telegram.ScanProgress{},
-		"fatal": new(string), "captcha": nil,
+		"cleanupWarning": &queue.CleanupWarning{},
+		"addProgress":    &core.AddProgress{}, "listProgress": &core.ListProgress{}, "tgScanProgress": &telegram.ScanProgress{},
+		"tgAuthLost": nil,
+		"fatal":      new(string), "captcha": nil, "xunleiWeb": &xunlei.Request{},
 	}
 	for _, e := range spec.Events {
 		if e.Event == "ready" {

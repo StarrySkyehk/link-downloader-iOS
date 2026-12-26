@@ -350,11 +350,7 @@ class CloudModel(private val app: Application) {
     /** 上传用的本地路径和「传完留不留」。自选文件夹里的文件读不到路径：复制一份到缓存再传，传完删掉缓存（原文件留着） */
     private suspend fun cachePath(uri: Uri, title: String): String? {
         CloudKeepAlive.beforeRead()
-        val name = runCatching {
-            app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { if (it.moveToFirst()) it.getString(0) else null }
-        }.getOrNull() ?: "$title.mp4"
-        return Storage.cacheCopy(app, uri, name, CloudKeepAlive::beforeRead)
+        return Storage.cacheCopy(app, uri, Storage.nameOf(app, uri) ?: "$title.mp4", CloudKeepAlive::beforeRead)
     }
 
     fun uploadBatch(b: PanBatch, manual: Boolean = true, owner: String = account, acknowledge: ((Boolean) -> Unit)? = null) {

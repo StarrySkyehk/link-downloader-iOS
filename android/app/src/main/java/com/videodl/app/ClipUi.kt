@@ -74,7 +74,7 @@ internal fun ClipDialog(item: VideoItem, vm: MainViewModel) {
     val b = to.seconds
     val error = when {
         b - a < 1 -> "结束时间要比开始时间晚至少 1 秒"
-        total > 0 && b > total + 1 -> "结束时间超过了视频总长 ${Clip.clock(total)}"
+        total > 0 && b > total + 1 -> "结束时间超过了总长 ${Clip.clock(total)}"
         else -> ""
     }
     AlertDialog(onDismissRequest = { vm.clipItem = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
@@ -82,7 +82,7 @@ internal fun ClipDialog(item: VideoItem, vm: MainViewModel) {
         text = {
             FitAboveKeyboard()
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                if (total > 0) Text("视频总长 ${Clip.clock(total)}，填开始和结束的时间：", color = P.text2, fontSize = 14.sp, lineHeight = 20.sp)
+                if (total > 0) Text("总长 ${Clip.clock(total)}，填开始和结束的时间：", color = P.text2, fontSize = 14.sp, lineHeight = 20.sp)
                 Spacer(Modifier.height(12.dp))
                 TimeRow("开始", from, long, next = to.focus[if (long) 0 else 1])
                 Spacer(Modifier.height(10.dp))
@@ -92,7 +92,8 @@ internal fun ClipDialog(item: VideoItem, vm: MainViewModel) {
                     color = if (error.isEmpty()) P.text else P.err, fontSize = 14.sp, lineHeight = 20.sp)
                 Text("清晰度：${item.options.getOrNull(item.selected)?.tag ?: ""}（在卡片上改）", color = P.text3, fontSize = 13.sp,
                     lineHeight = 19.sp, modifier = Modifier.padding(top = 4.dp))
-                Text("只下载这一段，不用下完整个视频。画质不变，开头会从最近的一个关键帧开始，可能比填的时间早几秒。", color = P.text3,
+                Text(if (item.options.getOrNull(item.selected)?.kind == "audio") "只下载这一段声音，不用全部下完。"
+                    else "只下载这一段，不用下完整个视频。画质不变，开头会从最近的一个关键帧开始，可能比填的时间早几秒。", color = P.text3,
                     fontSize = 13.sp, lineHeight = 19.sp, modifier = Modifier.padding(top = 6.dp))
             }
         },

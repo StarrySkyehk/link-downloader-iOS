@@ -61,6 +61,74 @@ class SniffCookieTest(unittest.TestCase):
             srv.close()
 
 
+SITE = types.SimpleNamespace(key='example.com')
+
+
+@needs('yt_dlp')
+class NamelessCookieTest(unittest.TestCase):
+    """#70：有的网站存的 Cookie 没有名字，只有内容。浏览器发出去的是光秃秃的内容，前面没有等号。
+    Python 里这样的 Cookie 写成 name=内容、value=None，存下来再读回来就是这样，不是名字和内容写反了。
+    （后台网页要的是另一种写法，见 PostsTabTest.test_cookie_without_name）"""
+
+    def test_saved_and_sent(self):
+        import yt_dlp.cookies
+        import yt_dlp.networking
+        from app import secure_store
+        url, path = 'https://www.example.com/', os.path.join(tempfile.mkdtemp(dir=_TMP), 'site_example.com.bin')
+
+        def sent(cookies):
+            jar = yt_dlp.cookies.YoutubeDLCookieJar()
+            for c in cookies:
+                jar.set_cookie(c)
+            return sorted(jar.get_cookie_header(url).split('; '))
+        # 登录窗口从浏览器读来的：名字是空的
+        rows = [{'name': '', 'value': 'Abc-123', 'domain': '.example.com'}, {'name': 'a', 'value': '1', 'domain': '.example.com', 'httpOnly': True},
+                {'name': 'empty', 'value': '', 'domain': '.example.com'}]
+        from app import site_login
+        for _ in range(3):          # 存了又存（每次刷新登录都会重新存），也不能变样
+            secure_store.save_cookies(path, rows if not isinstance(rows[0], dict) else [site_login._to_cookie(c) for c in rows])
+            secure_store.forget(path)
+            rows = secure_store.load_cookies(path)
+            self.assertEqual(sent(rows), ['Abc-123', 'a=1', 'empty='])
+            self.assertEqual([(c.name, c.value) for c in rows][:2], [('Abc-123', None), ('a', '1')])
+
+    def test_phone_login(self):
+        """手机上在网页里登录：系统只给一行字，没有名字的那条传过来是「内容 → null」"""
+        sys.path.insert(0, BRIDGE)
+        import android_bridge as b
+        from app import secure_store
+        path = os.path.join(tempfile.mkdtemp(dir=_TMP), 'site_example.com.bin')
+        import bridge_login
+        with mock.patch.object(bridge_login, '_cookie_path', lambda site: path), mock.patch.object(bridge_login, '_legacy_sites', lambda site: ()), \
+                mock.patch.object(bridge_login, 'cookies_status', lambda: '{}'):
+            self.assertEqual(b.site_cookies_save('example.com', json.dumps({'example.com': {'a': '1', 'Abc-123': None}})), '{}')
+        self.assertEqual([(c.name, c.value) for c in secure_store.load_cookies(path)], [('a', '1'), ('Abc-123', None)])
+
+    @needs('PySide6')
+    def test_sniffed_pages_and_videos(self):
+        """「从网页里找视频」：读网页源码、下载找到的视频，两处都要带上没有名字的那一条，发出去前面不能多一个等号"""
+        import requests
+        from app import secure_store, site_login, sniff_ui
+        rows = [site_login._to_cookie({'name': n, 'value': v, 'domain': '127.0.0.1'}) for n, v in (('', 'Abc-123'), ('a', '1'), ('empty', ''), ('', ''))]
+        self.assertEqual([(c.name, c.value) for c in rows], [('Abc-123', None), ('a', '1'), ('empty', ''), ('', None)])      # 刚读来的和存过再读的一个样
+        with mock.patch.object(site_login, 'for_url', lambda url: SITE), mock.patch.object(site_login, 'logged_in', lambda key: True), \
+                mock.patch.object(site_login, 'path_of', lambda key: key), mock.patch.object(secure_store, 'load_cookies', lambda path: rows):
+            page = sniff_ui.SniffMixin._sniff_cookies(None, 'http://127.0.0.1/')
+        self.assertEqual([c.name for c in page], ['Abc-123', 'a'])
+
+        def handle(h, _n):
+            h.send_response(200)
+            h.send_header('Content-Length', '0')
+            h.end_headers()
+        srv = _Server(handle)
+        self.addCleanup(srv.close)
+        for session in (requests.Session(), page_sniff._session()[0]):      # 后一个是软件真正用的：curl 会把它写成「Abc-123=」
+            page_sniff._fetch(session, f'http://127.0.0.1:{srv.port}/', cookies=page).close()
+            self.assertEqual(sorted(srv.seen[-1][2].split('; ')), ['Abc-123', 'a=1'])
+            page_sniff._fetch(session, f'http://127.0.0.1:{srv.port}/', cookies={'b': '2'}).close()
+            self.assertEqual(srv.seen[-1][2], 'b=2')
+
+
 class PageWatchTest(unittest.TestCase):
     """手机版「从网页里找视频」的第二步：网页组件在后台打开网页，把看到的交给 page_sniff.from_browser"""
     M3U8 = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\nv720.m3u8\n'
@@ -910,6 +978,130 @@ class YouTubeLoginTest(unittest.TestCase):
         r = subprocess.run([node, path], capture_output=True)
         self.assertEqual(json.loads(r.stdout or b'null'),
                          [[1, [2, 3]], [1, [2, 3, 4]], 1, True, True, 'a+gi', True, 'DataCloneError', 5], r.stderr.decode('utf-8', 'replace')[-400:])
+
+
+class UcWebLoginTest(unittest.TestCase):
+    def test_only_uc_login_items(self):
+        from app import uc_login as uc
+
+        def cookie(name='__pus', value='test', host='.uc.cn'):
+            return {'name': name, 'domain': host, 'value': value}
+
+        self.assertEqual(uc._login_cookie([cookie(), cookie('__puus', 'p==', 'pc-api.uc.cn'), cookie('extra')]),
+                         '__pus=test; __puus=p==')
+        for bad in (cookie(host='uc.cn.example.org'), cookie(host='fakeuc.cn'), cookie(host='.quark.cn'),
+                    cookie(value='bad; a=2'), cookie(value='bad\r\n'), cookie(value=''), cookie('extra')):
+            self.assertFalse(uc._login_cookie([bad]))
+        self.assertFalse(uc._login_cookie([cookie(), cookie(value='other')]))
+        self.assertFalse(uc._login_cookie([cookie('__puus')]))
+
+    def test_fresh_profile_and_scoped_session(self):
+        from app import uc_login as uc
+        events = []
+
+        class Browser:
+            def __init__(self, *, url, profile, **kw):
+                events.append(('open', profile, url))
+                self.cdp = self
+                self.alive = True
+
+            def pages(self):
+                return [{'targetId': 'unrelated', 'url': 'https://drive.uc.cn.evil.invalid/'},
+                        {'targetId': 'uc', 'url': 'https://drive.uc.cn/list'}]
+
+            def call(self, name, params, session=None, **kw):
+                events.append(name)
+                if name == 'Target.attachToTarget' and params['targetId'] == 'uc':
+                    return {'sessionId': 'temporary'}
+                if name == 'Network.getCookies' and session == 'temporary' and params['urls'] == ['https://pc-api.uc.cn/1/clouddrive/member']:
+                    return {'cookies': [{'name': '__pus', 'domain': '.uc.cn', 'value': 'test'}]}
+                raise AssertionError(name)
+
+            def close(self):
+                events.append('close')
+
+        with mock.patch.object(uc.browser, 'Browser', Browser), mock.patch.object(uc.browser, 'find_browser', return_value=('test', 'Edge')):
+            token = uc._wait_for_login(threading.Event())
+        self.assertEqual(token, '__pus=test')
+        self.assertEqual(events[0][2], 'https://drive.uc.cn/')
+        self.assertFalse(os.path.exists(events[0][1]))
+        self.assertEqual(events[1:], ['Target.attachToTarget', 'Network.getCookies', 'close'])
+
+    def test_cancel_does_not_open_browser(self):
+        from app import uc_login as uc
+        stop = threading.Event()
+        stop.set()
+        with mock.patch.object(uc.browser, 'Browser') as launch:
+            self.assertFalse(uc._wait_for_login(stop))
+            launch.assert_not_called()
+
+
+class XunleiWebLoginTest(unittest.TestCase):
+    @needs_program('node')
+    def test_transfer_receipts_and_recycle_guards(self):
+        script = os.path.join(ROOT, 'tools', 'offline', 'xunlei_web.cjs')
+        result = subprocess.run([PROGRAMS['node'], script], capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace')[-600:])
+
+    def test_only_managed_profile(self):
+        from pathlib import Path
+        from app import xunlei
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(xunlei, '_folders', Path(td)):
+            ident = '1' * 32
+            other = Path(td, ident)
+            other.mkdir()
+            existing = other / 'file'
+            existing.write_bytes(b'keep')
+            for bad in (ident, '', '../', '../' + ident, 'a' * 31, 'z' * 32, [], None):
+                self.assertIn('error', xunlei.execute({'op': 'forget', 'profile': bad}))
+                self.assertEqual(existing.read_bytes(), b'keep')
+
+            fake = mock.Mock()
+            fake.pages.return_value = [{'targetId': 'other', 'url': 'https://pan.xunlei.com.example.org/'},
+                                       {'targetId': 'ok', 'url': 'https://pan.xunlei.com/'}]
+            fake.cdp.call.side_effect = [{'sessionId': 's'}, {'result': {'value': True}}]
+            stop = mock.Mock()
+            stop.is_set.return_value = stop.wait.return_value = False
+            with mock.patch.object(xunlei.browser, 'Browser', return_value=fake) as launch:
+                key = xunlei.login(stop)
+                self.assertEqual(launch.call_args.kwargs['url'], xunlei.ORIGIN + '/')
+                self.assertEqual(Path(launch.call_args.kwargs['profile']), Path(td, key))
+                self.assertEqual(fake.cdp.call.call_args_list[0].args[1]['targetId'], 'ok')
+                fake.close.assert_called_once_with()
+            self.assertTrue(Path(td, key).is_dir())
+            self.assertEqual(xunlei.execute({'op': 'forget', 'profile': key}), {'status': 'OK'})
+            self.assertFalse(Path(td, key).exists())
+            self.assertEqual(existing.read_bytes(), b'keep')
+
+    def test_cancel_and_error_do_not_leave_login(self):
+        from pathlib import Path
+        from app import xunlei
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(xunlei, '_folders', Path(td)), \
+                mock.patch.object(xunlei.browser, 'Browser') as launch:
+            stop = threading.Event()
+            stop.set()
+            self.assertFalse(xunlei.login(stop))
+            self.assertIn('error', xunlei.execute({'op': 'list', 'shareId': 'sample'}, stop))
+            launch.assert_not_called()
+            stop.clear()
+            for bad in ('../abc123', 'file?test', '', 'a' * 129):
+                self.assertIn('error', xunlei.execute({'op': 'list', 'shareId': bad}))
+            launch.assert_not_called()
+            launch.return_value.alive = False
+            self.assertFalse(xunlei.login(stop))
+            launch.side_effect = xunlei.browser.BrowserError('test')
+            with self.assertRaises(xunlei.browser.BrowserError):
+                xunlei.login(stop)
+            self.assertFalse(list(Path(td).iterdir()))
+
+    def test_profile_and_script_stay_local(self):
+        from app import xunlei
+        payload = {'op': 'list', 'shareId': 'TestID', 'profile': 'b' * 32,
+                   'pass': '")//', 'script': 'unexpected-script'}
+        js = xunlei._script(payload)
+        self.assertNotIn(payload['profile'], js)
+        self.assertNotIn(payload['script'], js)
+        self.assertTrue(js.endswith(json.dumps({k: payload[k] for k in ('op', 'shareId', 'pass')}) + ')'))
 
 
 class PhoneLoginExpiryTest(unittest.TestCase):

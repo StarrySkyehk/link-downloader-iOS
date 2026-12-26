@@ -133,6 +133,27 @@ func TestShareSubmissionConcurrentRepeatAndRestart(t *testing.T) {
 	}
 }
 
+func TestTelegramPhotoAndPrivateSubmission(t *testing.T) {
+	key := func(raw string) string {
+		t.Helper()
+		k, err := telegramKey(7, "out", []queue.AddRequest{{Source: json.RawMessage(raw), Size: 300}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	base := `{"peer":{"k":"channel","id":3},"msg":30,"doc":44`
+	if key(base+"}") == key(base+`,"photo":"y"}`) || key(base+`,"photo":"x"}`) == key(base+`,"photo":"y"}`) {
+		t.Fatal("同 ID 的文档和不同尺寸的照片不能混为一份")
+	}
+	private := func(id int, sealed string) string {
+		return key(fmt.Sprintf(`{"private":"%064x","sealed":"%s"}`, id, sealed))
+	}
+	if private(1, "aa") != private(1, "bb") || private(1, "aa") == private(2, "aa") {
+		t.Fatal("私聊重新加密后仍要识别同一批，不能与其他私聊混淆")
+	}
+}
+
 func TestSubmissionIdentity(t *testing.T) {
 	file := share.Entry{ID: "1", Name: "same", Path: "a/same", Size: 10, ModTime: 1}
 	key := func(owner string, f share.Entry) string {

@@ -18,6 +18,78 @@ from .support import _Server, _small_buffer, slow_suite
 from . import _TMP
 
 
+@needs('yt_dlp', 'Cryptodome')
+class PhoneDecryptTest(unittest.TestCase):
+    """手机版没带 Cryptodome：加密的分片要交给系统自带的解密。yt-dlp 退回去用的纯 Python 在红米上一秒 60 KB，
+    3 MB 的视频 0.7 秒收完、解了 50 秒，进度条停在 92%，暂停和取消也没反应（2026-12-22 发现，2.9.2 就有）"""
+    KEY, IV = bytes(range(16)), bytes(range(50, 66))
+
+    def test_same_as_desktop(self):
+        sys.path.insert(0, BRIDGE)
+        import bridge_download
+        from Cryptodome.Cipher import AES
+        asked = []
+
+        class Cipher:           # 替身：手机上是 javax.crypto.Cipher
+            def init(self, mode, key, iv):
+                self.real = AES.new(key, AES.MODE_CBC, iv)
+                asked.append(mode)
+
+            def update(self, data):
+                asked.append(len(data))
+                return bytearray(self.real.decrypt(data))
+        names = {'javax.crypto.Cipher': types.SimpleNamespace(getInstance=lambda name: Cipher() if name == 'AES/CBC/NoPadding' else None),
+                 'javax.crypto.spec.SecretKeySpec': lambda key, kind: key if kind == 'AES' else None,
+                 'javax.crypto.spec.IvParameterSpec': lambda iv: iv}
+
+        def desktop(data, key, iv):
+            return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+        self.enterContext(mock.patch.dict(sys.modules, java=types.SimpleNamespace(jclass=names.__getitem__)))
+        for size in (0, 16, 1 << 20, (5 << 19) + 48):
+            data = os.urandom(size)
+            asked.clear()
+            self.assertTrue(bridge_download._aes_cbc(bytearray(data), self.KEY, self.IV) == desktop(data, self.KEY, self.IV), size)
+            self.assertEqual(asked, [2, *(min(1 << 20, size - at) for at in range(0, size, 1 << 20))])      # 一次最多交 1 MB
+        for bad in ((b'x' * 17, self.KEY, self.IV), (b'x' * 16, b'<html>', self.IV), (b'x' * 16, self.KEY, b'short')):
+            said = []
+            for f in (bridge_download._aes_cbc, desktop):
+                with self.assertRaises(ValueError) as e:
+                    f(*bad)
+                said.append(str(e.exception))
+            self.assertEqual(*said)         # 报的错和电脑版一样，后面换成大白话也就一样
+
+    def test_used_when_the_library_is_missing(self):
+        """照手机上启动的顺序走一遍，再真的解一片；电脑上有 Cryptodome 的不换"""
+        import subprocess
+        from testkit import ROOT
+        code = """
+import os, struct, sys
+sys.path.insert(0, sys.argv[1])
+if sys.argv[2] == 'phone':
+    sys.modules['Cryptodome'] = sys.modules['Crypto'] = None
+import android_bridge as bridge
+bridge.init(os.environ['APPDATA'], os.environ['APPDATA'])
+bridge.preload()
+from yt_dlp import YoutubeDL, aes
+from yt_dlp.dependencies import Cryptodome
+from yt_dlp.downloader import fragment
+ours = bridge._part_download._aes_cbc
+print(bool(Cryptodome.AES), aes.aes_cbc_decrypt_bytes is ours, fragment.aes_cbc_decrypt_bytes is ours)
+got = []
+if fragment.aes_cbc_decrypt_bytes is ours:
+    fragment.aes_cbc_decrypt_bytes = lambda *a: got.append(a) or b'video' + bytes([11]) * 11
+    with YoutubeDL({'quiet': True}, auto_init=False) as ydl:
+        one = fragment.FragmentFD(ydl, {}).decrypter({})
+        print(one({'decrypt_info': {'METHOD': 'AES-128', 'KEY': b'k' * 16}, 'media_sequence': 7}, b'x' * 16))
+    print(got == [(b'x' * 16, b'k' * 16, struct.pack('>8xq', 7))])
+"""
+        for where, want in (('phone', "False True True|b'video'|True"), ('desktop', 'True False False')):
+            with tempfile.TemporaryDirectory(dir=_TMP) as data:
+                p = subprocess.run([sys.executable, '-B', '-c', code, BRIDGE, where], cwd=ROOT, timeout=60,
+                                   env=dict(os.environ, APPDATA=data), capture_output=True, text=True)
+            self.assertEqual((p.returncode, '|'.join(p.stdout.split('\n')).strip('|')), (0, want), p.stderr[-900:])
+
+
 @needs('yt_dlp')
 class PhoneCoreInfoTest(unittest.TestCase):
     """第一次导入必须在独立进程。使用本机依赖的副本或自制坏包，测试目录与登录资料隔离。"""
@@ -237,6 +309,7 @@ class PhoneFinishTest(unittest.TestCase):
             result = json.loads(self.stalled(lambda: self.b.download('test', 0, self.tmp, self.cb), cancel=False))
         self.assertEqual(result['files'], [video])
         self.assertEqual(result['subs'], [])
+        self.assertIs(result['cover'], True)
         self.assertIn('字幕', result['note'])
         with open(video, 'rb') as f:
             self.assertEqual(f.read(), b'video')
@@ -303,8 +376,52 @@ class VideoRestoreTest(unittest.TestCase):
         n = self.b.history_add(self.key, self.choice, 'content://media/1', 42)
         self.assertIsInstance(n, int)
         self.assertEqual(json.loads(self.b.history_item(n))['filepath'], 'content://media/1')
+        result = self.b._video_result(self.i, self.url, None, types.SimpleNamespace(locked_formats=''), probe=False)
+        self.addCleanup(self.b.release_result, result['key'])
+        self.assertEqual([hit['id'] for hit in result['history']], [n])
         self.b.history_delete(n)
         self.assertFalse(json.loads(self.b.history_item(n)))
+
+    def test_details(self):
+        """「详细信息」：下载好的和解析好、还没下载的，都能单独复制标题、简介"""
+        self.i.update(title='第一行 第二行', description='第一行\n第二行', uploader='作者', comment_count=7)
+        n = self.b.history_add(self.key, self.choice, 'content://media/1', 42)
+        got = json.loads(self.b.history_details(n, '{"w": 1920, "h": 1080}', '下载/a.mp4'))
+        rows = {name: value for name, value, _ in got['rows']}
+        self.assertEqual((rows['分辨率'], rows['文件位置'], rows['下载时的数据'], rows['文案']), ('1920×1080', '下载/a.mp4', '评论 7', '第一行\n第二行'))
+        self.assertEqual(got['texts'], [['文案', '第一行\n第二行']])
+        got = json.loads(self.b.parsed_details(self.key, self.url))
+        self.assertEqual([name for name, _, _ in got['rows']], ['作者', '平台', '数据', '原链接', '文案'])
+        self.assertEqual(got['texts'], [['文案', '第一行\n第二行']])
+        self.i.update(title='标题')
+        self.assertEqual(json.loads(self.b.parsed_details(self.key, self.url))['texts'], [['标题', '标题'], ['简介', '第一行\n第二行']])
+        self.assertEqual((self.b.history_details(n + 1, '', ''), self.b.parsed_details('没有这个', '')), ('{}', '{}'))
+
+    def test_gallery_names(self):
+        """标题一样的图文（X 上同一个作者没写字的都叫「甲 的图片」）存进手机时各用各的名字，同一条再下、补下别的几张还用原来的。
+        原来全混在相册里的同一个文件夹，分不清是哪条的（议题 74）"""
+        def save(post, title='甲 的图片', name=None):          # name：Kotlin 那边去掉不能用的字、截短以后的
+            info = dict(id=post, title=title, vd_gallery=[dict(url=f'https://example.invalid/{post}.jpg', ext='jpg')])
+            key = self.b.results.remember((info, core.gallery_options(info)))
+            try:
+                got = self.b.gallery_name(key, name or title)
+                self.b.history_add(key, 0, f'content://media/{post}', 1)
+                return got
+            finally:
+                self.b.release_result(key)
+        names = [save(f'p{i}') for i in range(40)]
+        self.assertEqual((names[:3], len(set(names))), (['甲 的图片', '甲 的图片 (2)', '甲 的图片 (3)'], 40))
+        self.assertEqual([save('p0'), save('p2')], [names[0], names[2]])
+        # 以前的版本没有登记，都存在第一个名字里：新的一条不能再放进去，原来那条还是它自己的
+        self.h.add_record(':old', '乙 的图片', 'X', '', '', '原图', 'content://media/0', 1, count=1)
+        self.assertEqual([save(post, '乙 的图片') for post in ('new', 'new', 'old')], ['乙 的图片 (2)', '乙 的图片 (2)', '乙 的图片'])
+        # 以前就有两条混在第一个名字里的：分不清哪张是谁的，再下哪条都另起一个，不再往里放
+        for post in ('o1', 'o2'):
+            self.h.add_record(f':{post}', '丙 的图片', 'X', '', '', '原图', f'content://media/{post}', 1, count=1)
+        self.assertEqual([save(post, '丙 的图片') for post in ('o1', 'o2', 'o1', 'o2')], ['丙 的图片 (2)', '丙 的图片 (3)'] * 2)
+        # 手机上只差大小写的是同一个文件夹；标题前 40 个字一样的，截短以后也重名
+        self.assertEqual([save('u1', 'Tom'), save('u2', 'TOM')], ['Tom', 'TOM (2)'])
+        self.assertEqual([save(f'l{i}', '长' * 50 + str(i), '长' * 40) for i in (1, 2)], ['长' * 40, '长' * 40 + ' (2)'])
 
     def test_choice_and_identity(self):
         token = self.b.video_resume_token(self.key, self.choice)
@@ -558,10 +675,11 @@ class VideoRestoreTest(unittest.TestCase):
 class _FakeNet:
     """假的网站和网络：两个清晰度（hi / lo）和单独的声音（a），直链、HLS、DASH 三种给法。能在下到一半时出各种毛病：
     mode：'' 正常 / 'drop' 一连上就断（断网）/ 503、429 服务器忙 / 不管要什么都给登录网页（公共 Wi-Fi）：'page'、
-    'bare' 没写类型的、'static' 跳转到支持分段的静态网页
+    'bare' 没写类型的、'static' 跳转到支持分段的静态网页 / 'say' 服务器忙，回 200 加一句话
     ip：手机现在的出口 IP。地址里带着解析时的 IP，对不上就 403（YouTube 这样）"""
     SIZE, SEGS, SEG = 12_000_000, 60, 20_000
     PAGE = ('<!DOCTYPE html><html><body>请先登录 Wi-Fi' + ' ' * 1500 + '</body></html>').encode()
+    SAY = b'{"code":50013,"msg":"busy"}'
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -641,6 +759,9 @@ class _FakeNet:
             return self.drop(h)
         if mode == 'static':
             return self.reply(h, 302, extra=[('Location', f'http://127.0.0.1:{self.srv.port}/login.html')])
+        if mode == 'say':
+            self.reply(h, 200, self.SAY, 'application/json')
+            return h.wfile.write(self.SAY)
         if mode in ('page', 'bare') or not mode and (name in self.soft or q in self.soft or self.page_if_range and rng):
             return self.page(h, '' if mode == 'bare' else 'text/html; charset=utf-8')
         if mode or int(ip) != self.ip and not (self.free_list and name == 'i.m3u8') or name in self.gone:
@@ -734,7 +855,7 @@ class PhoneOfflineTest(unittest.TestCase):
     def complete(self, r, kind='direct', audio=False):
         """选的那个清晰度，一个字节不少"""
         self.assertNotIn('error', r)
-        self.assertEqual((r['tag'], r['fallback'], r['note']), ('1080p', '', ''))
+        self.assertEqual((r['tag'], r['fallback'], r['note'], r['cover']), ('1080p', '', '', False))
         want = [self.net.data['hi'] if kind == 'direct' else self.net.init + b''.join(self.net.parts['hi'])] + (
             [b''.join(self.net.parts['a'])] if audio else [])
         for path, data in zip(r['files'], want, strict=True):
@@ -809,14 +930,14 @@ class PhoneOfflineTest(unittest.TestCase):
                 self.b._clear_dir(self.dir)
 
     def test_wifi_login_page(self):
-        """连上了要登录的公共 Wi-Fi：不能把登录网页存成视频，也不能盖掉下了一半的"""
-        for at, mode in itertools.product((0, 6_000_000), ('page', 'bare', 'static')):
+        """连上了要登录的公共 Wi-Fi，或者服务器忙、只回一句话：不能把它存成视频，也不能盖掉下了一半的"""
+        for at, mode in itertools.product((0, 6_000_000), ('page', 'bare', 'static', 'say')):
             with self.subTest(at=at, mode=mode):
                 if at:
                     self.drop_at(sum(self.net.sent.values()) + at, mode)
                 else:
                     self.net.mode = mode
-                self.back_after, self.said, before = 2, 0, self.net.sent['hi']
+                self.back_after, self.said, before = 7, 0, self.net.sent['hi']     # 等得再久，也不能以为是这个清晰度的毛病、换低一档
                 self.complete(self.run_phone())
                 self.assertLess(self.net.sent['hi'] - before, 18_000_000)
                 self.b._clear_dir(self.dir)
@@ -824,10 +945,13 @@ class PhoneOfflineTest(unittest.TestCase):
     def test_quality_is_always_a_page(self):
         """这个清晰度的地址给的总是网页（不是 Wi-Fi 的事，别的清晰度好好的）：换低一档，不能把网页存下来"""
         self.net.soft = {'hi'}
-        r = self.run_phone()
-        self.assertEqual((r.get('tag'), r.get('fallback')), ('720p', '1080p'), r)
-        with open(r['files'][0], 'rb') as f:
-            self.assertTrue(f.read() == self.net.data['lo'])
+        for kind in ('direct', 'hls'):
+            with self.subTest(kind=kind):
+                r = self.run_phone(kind)
+                self.assertEqual((r.get('tag'), r.get('fallback')), ('720p', '1080p'), r)
+                with open(r['files'][0], 'rb') as f:
+                    self.assertTrue(f.read() == (self.net.data['lo'] if kind == 'direct' else b''.join(self.net.parts['lo'])))
+                self.b._clear_dir(self.dir)
 
     def reparse(self, kind='direct', fails=(), have=('hi', 'lo', 'a')):
         """重新解析：前几次抛 fails 里的异常，之后给新地址（have：新的里还有哪几个格式）"""
@@ -950,12 +1074,13 @@ class PhoneOfflineTest(unittest.TestCase):
         return '#EXTM3U\n#EXT-X-TARGETDURATION:4\n' + ''.join(f'#EXTINF:4,\ns{i}\n' for i in range(self.net.SEGS)) + '#EXT-X-ENDLIST\n'
 
     def test_segments_behind_login_page(self):
-        """下到第 20 片时连上了要登录的 Wi-Fi，之后每个请求（m3u8 也是）都回登录网页：不能混进视频里，也不能当成下完了"""
+        """下到第 20 片时连上了要登录的 Wi-Fi，之后每个请求（m3u8 也是）都回登录网页；或者服务器忙，都只回一句话：
+        不能混进视频里、跳过去，也不能当成下完了"""
         def before(_q, name):
             if name == 's20' and not self.said:
-                self.net.mode = 'page'
-        for kind in ('hls', 'dash'):
-            with self.subTest(kind=kind):
+                self.net.mode = mode
+        for kind, mode in itertools.product(('hls', 'dash'), ('page', 'say')):
+            with self.subTest(kind=kind, mode=mode):
                 self.net.before, self.back_after, self.said = before, 2, 0
                 self.complete(self.run_phone(kind), kind)
                 self.b._clear_dir(self.dir)
@@ -1045,6 +1170,30 @@ class PhoneOfflineTest(unittest.TestCase):
         cb = types.SimpleNamespace(on_progress=lambda *a: None, on_retry=lambda *a: None, is_cancelled=lambda: False)
         r = json.loads(self.b.clip_prepare('off', 0, 10, 130, self.dir, cb))
         self.assertEqual((r.get('error'), len(calls)), (None, 1))
+        self.assertIs(r['cover'], False)            # 本来就没有封面：手机不会说「部分附件未保存」
+
+    def test_cancel_clip_while_server_is_silent(self):
+        """只下一段：服务器收了请求不回话，点取消马上停，不等它超时。直链、分片都一样"""
+        hold, asked = threading.Event(), []
+
+        def silent(_h, _n):
+            asked.append(time.monotonic())      # 从这时候算起：软件要是一直卡着，连「取消了没有」都不会来问
+            hold.wait(20)
+        srv = _Server(silent)
+        self.addCleanup(srv.close)
+        self.addCleanup(hold.set)
+        url = f'http://127.0.0.1:{srv.port}/'
+        for f in ({'url': url + 'a.mp4', 'protocol': 'http', 'ext': 'mp4'}, {'url': url + 'a.m3u8', 'protocol': 'm3u8_native', 'ext': 'mp4'}):
+            with self.subTest(protocol=f['protocol']):
+                self.b._infos['off'] = ({'id': 'v', 'title': 'v', 'webpage_url': url, 'duration': 240, 'formats': [{'format_id': '0', **f}]},
+                                        [core.QualityOption('原画', '原画', '0', 'video', streams=[('0', 0)])])
+                self.addCleanup(self.b._infos.pop, 'off', None)
+                asked.clear()
+                cb = types.SimpleNamespace(on_progress=lambda *a: None, on_retry=lambda *a: None,
+                                           is_cancelled=lambda: bool(asked) and time.monotonic() > asked[0] + 0.3)
+                r = json.loads(self.b.clip_prepare('off', 0, 10, 130, self.dir, cb))
+                self.assertTrue(r.get('cancelled'), r)
+                self.assertLess(time.monotonic() - asked[0], 2)
 
     def test_network_lost_before_the_first_segment(self):
         """刚拿到 m3u8 就断网，一片都还没下成：等网络好了接着下，不换清晰度"""
@@ -1067,3 +1216,52 @@ class PhoneOfflineTest(unittest.TestCase):
         r = self.again()
         self.assertEqual((r.get('tag'), r.get('note')), ('1080p', '服务器上缺了 1 小段视频（约 4 秒），已跳过'), r)
         self.assertFalse(self.b._halfway)
+
+
+class HistoryBatchTest(unittest.TestCase):
+    def setUp(self):
+        from app.history import History
+        self.h = History(':memory:')
+        self.addCleanup(self.h.conn.close)
+
+    def test_all_results_and_selection_snapshot(self):
+        h = self.h
+        section = h.create_section('样本', kind='pan')
+        ids = [h.add_parse('pan', f'q{i}', '子分区_1', '测试', '', f'https://example.org/{i}') for i in range(1003)]
+        other = h.add_parse('pan', 'other', '子分区A1', '测试', '', 'other')
+        h.move_parses([other, *ids], section)
+        scope = ('parses', 'pan', section, '_1')
+        targets = h.targets(*scope)
+        self.assertEqual([x[0] for x in targets], ids[::-1])
+        h.move_parses([ids[0]], None)  # 确认时有一条已移出，一条新加入
+        extra = h.add_parse('pan', 'new', '子分区_1', '测试', '', 'new')
+        h.move_parses([extra], section)
+        self.assertEqual(set(h.delete_selected(*scope, ids + [other])), set(ids[1:]))
+        self.assertEqual(h.targets(*scope), [(extra, 'new')])
+        self.assertEqual(h.parse_count(), 3)
+
+    def test_downloads_and_parses_with_same_id(self):
+        h = self.h
+        parsed = h.add_parse('video', 'q1', '1', 'B站', '', 'parse')
+        one, two = [h.add_record('v1', '1', 'B站', '', 'video', q, 'keep', 1) for q in ('1080p', '720p')]
+        self.assertEqual(parsed, one)
+        sid = h.record(one)['section_id']
+        other = h.add_record('v2', '2', 'X', '', 'other', '720p', 'keep', 1)
+        scope = ('downloads', '', sid, '')
+        self.assertEqual(h.delete_selected(*scope, []), [])
+        self.assertEqual(h.delete_selected(*scope, [one, one, other]), [one])
+        self.assertEqual(h.targets(*scope), [(two, 'video')])
+        self.assertEqual(h.targets('parses', 'video', None, ''), [(parsed, 'parse')])
+        self.assertEqual(h.count(), 2)
+        with self.assertRaises(ValueError):
+            h.delete_selected('unknown', '', None, '', [two])
+
+    def test_single_delete_keeps_another_quality_and_its_owner(self):
+        h = self.h
+        one, two = [h.add_record('post', '图文', '测试', '', 'post', q, 'same', 1)
+                    for q in ('普通', '高清')]
+        h.placed('post', 'same')
+        h.delete(one)
+        self.assertEqual(h.places('same', only=True), [('same', 'post', 3)])
+        h.delete(two)
+        self.assertEqual(h.places('same', only=True), [])

@@ -246,7 +246,8 @@ fun TopBar(title: String, onBack: () -> Unit, actions: @Composable RowScope.() -
     Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp)) {
         RoundIcon(LineIcons.ArrowLeft, onBack, size = 44.dp, iconSize = 22.dp, tint = P.text,
             modifier = Modifier.align(Alignment.CenterStart))
-        Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = P.text, modifier = Modifier.align(Alignment.Center))
+        Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = P.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = 46.dp))        // 标题长的（看评论时是作品的标题）不盖住返回箭头
         Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically, content = actions)
     }
 }

@@ -1,13 +1,15 @@
 import os
 import sys
 
-# pythonw / 打包后的窗口程序没有控制台，给标准输出一个去处，避免第三方库写入时报错
-if sys.stdout is None or sys.stderr is None:
-    _devnull = open(os.devnull, 'w', encoding='utf-8')
-    sys.stdout = sys.stdout or _devnull
-    sys.stderr = sys.stderr or _devnull
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# pythonw / 打包后的窗口程序没有控制台，避免第三方库写入时报错
+if sys.stdout is None or sys.stderr is None:
+    from app.stdio import null_output
+    if sys.stdout is None:
+        sys.stdout = null_output()
+    if sys.stderr is None:
+        sys.stderr = null_output()
 
 if getattr(sys, 'frozen', False):
     # 打包版：如果在设置里更新过解析内核，优先使用 core_update 文件夹里的新版本

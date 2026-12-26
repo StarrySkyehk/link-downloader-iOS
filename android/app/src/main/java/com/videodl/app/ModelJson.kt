@@ -27,7 +27,8 @@ internal fun sheetOf(o: JSONObject): EpisodeSheet {
 
 internal fun episodesOf(arr: org.json.JSONArray, offset: Int = 0) = List(arr.length()) { i -> arr.getJSONObject(i).let {
     Episode(i + offset, it.getString("url"), it.optString("title"), it.optDouble("duration", 0.0), it.optBoolean("invalid"),
-        it.optString("group"), it.optInt("no"), it.optInt("p"), it.optJSONObject("playlet")?.toString().orEmpty())
+        it.optString("group"), it.optInt("no"), it.optInt("p"), it.optJSONObject("playlet")?.toString().orEmpty(),
+        it.optString("thumbnail"), it.optString("date"), it.optBoolean("image"))
 } }
 
 /** 片段的清晰度记成「1080P] [片段 1m23s-2m05s」（拼进文件名时两边正好各有一个方括号），显示时换成间隔点 */
@@ -61,9 +62,14 @@ internal fun galleryImages(r: JSONObject): List<GalleryImage> = r.optJSONArray("
 
 internal fun subtitleNames(r: JSONObject): List<String> = r.optJSONArray("subs")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
 
-internal fun historyHits(r: JSONObject): List<HistoryHit> = r.optJSONArray("history")?.let { a ->
-    List(a.length()) { a.getJSONObject(it).let { h -> HistoryHit(showTag(h.getString("quality")), h.getString("uri"), h.getDouble("ts")) } }
-} ?: emptyList()
+internal fun historyHits(r: JSONObject, removed: Set<Long> = emptySet()): List<HistoryHit> = buildList {
+    val rows = r.optJSONArray("history") ?: return@buildList
+    for (i in 0 until rows.length()) {
+        val h = rows.getJSONObject(i)
+        val id = h.optLong("id")
+        if (id !in removed) add(HistoryHit(showTag(h.getString("quality")), h.getString("uri"), h.getDouble("ts"), id))
+    }
+}
 
 internal fun collectionInfo(r: JSONObject): CollectionInfo? = r.optJSONObject("collection")?.let {
     CollectionInfo(it.getString("kind"), it.optString("title"), it.optInt("current", -1), it.optInt("count", -1),

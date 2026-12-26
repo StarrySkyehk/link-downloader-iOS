@@ -15,6 +15,7 @@ SUB_NAMES = {'zh-hans': '简中', 'zh-cn': '简中', 'zh-hans-cn': '简中', 'cm
              'ar': '阿拉伯文', 'th': '泰文', 'vi': '越南文', 'id': '印尼文', 'ms': '马来文', 'tr': '土耳其文', 'hi': '印地文',
              'pl': '波兰文', 'nl': '荷兰文', 'uk': '乌克兰文'}
 _ALL_SUBS = 20              # 「全部」最多下几种（TED 一个视频有 60 多种）
+LYRICS = '歌词'             # 歌曲的歌词（.lrc）当成一种「语言」放在字幕里：开关、重试、交付都和字幕一样，只有名字和说法不同
 
 
 def _lang_key(lang):
@@ -31,6 +32,11 @@ def sub_name(lang, auto=False):
     base = _lang_key(lang[:-5] if lang.endswith('-orig') else lang)
     name = SUB_NAMES.get(base) or SUB_NAMES.get(base.split('-')[0]) or lang
     return name + ('(自动)' if auto else '')
+
+
+def subs_label(names):
+    """「字幕 简中/英文」；歌曲的歌词就写「歌词」"""
+    return LYRICS if names == [LYRICS] else '字幕 ' + '/'.join(names)
 
 
 def _orig_lang(info):

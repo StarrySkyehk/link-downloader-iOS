@@ -1,0 +1,7 @@
+interface:
+  display_name: "链接解析下载器"
+  short_description: "从公开分享链接选择视频、原音轨、MP3、封面或图集，保存到本机"
+  default_prompt: "用 $link-downloader 解析我给的公开链接，弹出现成的选项让我点，选好再下载。"
+
+policy:
+  allow_implicit_invocation: true

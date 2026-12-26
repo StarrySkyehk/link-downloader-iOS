@@ -1,7 +1,9 @@
-"""评论区抓取（B站、YouTube）+ 导出（网页 / Excel / CSV）。
+"""评论区抓取（B站、YouTube、抖音）+ 导出（网页 / Excel / CSV）。
 
 YouTube：默认用 yt-dlp（软件里已经带着，不需要密钥）；填了 YouTube Data API v3 密钥时改用官方接口
 （时间、点赞数准确，也更快），官方接口用不了（额度用完、密钥无效）时自动换回 yt-dlp。
+
+抖音：在后台打开作品网页，看网页自己加载到的评论（见 douyin_comments.py）。
 
 B站：
 
@@ -15,10 +17,12 @@ B站：
 整个文件夹拷到哪里都能打开）、Excel（评论.xlsx，楼中楼可以在 Excel 里折叠）、CSV（评论.csv）。
 不依赖界面（Qt），以后 AI 总结等功能也可以直接用 fetch() 的结果。
 """
-import logging
+import contextlib
 import csv
+import errno
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -26,15 +30,17 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
+from html import escape
 
-from . import bilibili, fsutil
+from . import bilibili, fastdl, fsutil
 
 API = 'https://api.bilibili.com'
 PAGE = 20                                 # B站每页给 20 条（楼中楼也最多 20）
 MAX_IMAGE_BYTES = 30 * 1024 * 1024
+MAX_EMBED = 100 * 1024 * 1024         # 手机版：最多把这么多图片嵌进网页，再多手机就打不开了
 _MIXIN_TAB = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39,
               12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63,
               57, 62, 11, 36, 20, 34, 44, 52]
@@ -44,20 +50,22 @@ _ERRORS = {12002: '这个视频的评论区已关闭', 12009: '评论区不存�
 
 
 class CommentError(Exception):
-    """fatal：换一种方式也没用（评论区关闭、视频不存在），不要再试别的抓取方式"""
+    """fatal：换一种方式也没用（评论区关闭、视频不存在），不要再试别的抓取方式；need_login：见 Result"""
 
-    def __init__(self, msg, fatal=False):
+    def __init__(self, msg, fatal=False, need_login=False):
         super().__init__(msg)
-        self.fatal = fatal
+        self.fatal, self.need_login = fatal, need_login
 
 
 class Canceled(Exception):
     pass
 
 
-_BILI = re.compile(r'(bilibili\.com/(video|bangumi/play|list/)|b23\.tv/|bili2233\.cn/|\bBV[0-9A-Za-z]{10}\b'
-                   r'|\bav\d+\b|\bep\d+\b)', re.I)
+_BILI = re.compile(r'(bilibili\.com/(video|list/|\S*(bangumi/play|\bav\d+\b))|b23\.tv/|bili2233\.cn/'
+                   r'|\bBV[0-9A-Za-z]{10}\b)', re.I)         # 课程（cheese/play/ep…）的编号是另一套，抓不了
 _YT_ID = re.compile(r'(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\.be/)([0-9A-Za-z_-]{11})')
+_DY = re.compile(r'https?://(?:v\.douyin\.com/[\w-]+|(?:www\.|m\.)?(?:ies)?douyin\.com/(?:'
+                 r'(?:share/)?(?:video|note|slides)/(\d+)(?=[/?#]|$)|[^?#\s]*\?(?:[^#\s]*&)?(?:modal|aweme)_id=(\d+)(?=[&#]|$)))', re.I)
 
 
 _AGO_UNITS = {'second': '秒', 'minute': '分钟', 'hour': '小时', 'day': '天', 'week': '周', 'month': '个月', 'year': '年'}
@@ -73,14 +81,16 @@ def zh_ago(text):
 
 
 def platform_of(url):
-    """'youtube' / 'bili' / ''"""
+    """'youtube' / 'douyin' / 'bili' / ''"""
     if _YT_ID.search(url or ''):
         return 'youtube'
+    if _DY.search(url or ''):
+        return 'douyin'
     return 'bili' if _BILI.search(url or '') else ''
 
 
 def supported(url):
-    """能抓评论的链接：B站视频（BV / av）、番剧的某一集（ep）、b23.tv 短链；YouTube 视频（含 Shorts、直播回放）"""
+    """能抓评论的链接：B站视频（BV / av）、番剧的某一集（ep）、b23.tv 短链；YouTube 视频（含 Shorts、直播回放）；抖音的视频、图文"""
     return bool(platform_of(url))
 
 
@@ -90,6 +100,9 @@ def video_key(url):
     m = _YT_ID.search(url)
     if m:
         return 'yt:' + m.group(1)
+    m = _DY.search(url)
+    if m and (m.group(1) or m.group(2)):
+        return 'dy:' + (m.group(1) or m.group(2))
     for pat, pre in ((r'\b(BV[0-9A-Za-z]{10})', 'bili:'), (r'\bav(\d+)', 'bili:av'), (r'\bep(\d+)', 'bili:ep')):
         m = re.search(pat, url, re.I)
         if m:
@@ -103,7 +116,7 @@ class Options:
     max_main: int = 500               # 主评论最多多少条；0 = 全部
     sub_mode: str = 'all'             # all 每层全部 / limit 每层最多 sub_limit 条 / none 不要楼中楼
     sub_limit: int = 20
-    images: bool = True               # 评论里的图片（不含动图）
+    images: bool = True               # 评论里的图片（B站的动图不存，体积大；抖音的动图存）
     image_quality: str = 'compressed'  # compressed 压缩（长边 1600，webp）/ original 原图
     avatars: bool = True
     formats: tuple = ('html',)        # html / xlsx / csv
@@ -133,6 +146,7 @@ class Result:
     out_dir: str = ''
     files: dict = field(default_factory=dict)      # 格式 → 文件路径
     media: dict = field(default_factory=dict)      # 原网址 → 相对路径
+    need_login: bool = False          # 停下是因为没登录、登录过期了：窗口靠它提醒登录，不从 stopped 的文字里猜
 
     @property
     def n_main(self):
@@ -156,24 +170,20 @@ class Result:
 
 class Fetcher:
     """fetch(url) → Result。progress(dict) 在工作线程里调用；cancel 是 threading.Event（停止后返回已抓到的）。"""
+    to_jpg = None           # 图片怎么转成 JPG、缩小（抓抖音评论时才有）
 
-    def __init__(self, opts, proxy='', progress=None, cancel=None, settings=None, yt_key=''):
-        """settings：软件设置（YouTube 用 yt-dlp 抓时要用同一套网络、Cookie 设置）；yt_key：YouTube Data API v3 密钥（可选）"""
-        import requests
+    def __init__(self, opts, proxy='', progress=None, cancel=None, settings=None, yt_key='', spare=''):
+        """settings：软件设置（YouTube 用 yt-dlp 抓时要用同一套网络、Cookie 设置）；yt_key：YouTube Data API v3 密钥（可选）；
+        spare：抓完了、保存位置却打不开或存不下时，改存到这里"""
         self.opts = opts
+        self.spare = spare
         self.settings = settings
         self.yt_key = (yt_key or '').strip()
         self.proxy = (proxy or '').strip()
         self.progress = progress or (lambda d: None)
         self.cancel = cancel or threading.Event()
-        s = requests.Session()
-        s.headers.update(bilibili._HEADERS)
-        proxy = (proxy or '').strip()
-        if proxy:
-            s.proxies = {'http': proxy, 'https': proxy}
-        for c in bilibili.load_cookies():
-            s.cookies.set_cookie(c)
-        self.s = s
+        self.s = bilibili._session_with_cookies()
+        fastdl.use_proxy(self.s, self.proxy)
         self.logged_in = bilibili.is_logged_in()
         self._mixin = None
         self._state = {'count': 0, 'count_goal': 0, 'main': 0, 'main_target': 0, 'main_total': 0, 'sub': 0, 'sub_target': 0, 'media': 0, 'media_total': 0,
@@ -192,9 +202,16 @@ class Fetcher:
     def _pause(self):
         self._sleep(random.uniform(0.45, 0.9))      # 像人在翻页：太快会被限流
 
+    def _ask(self, get, url, **kw):
+        """发一次请求。点了「停止」、退出软件时马上放下它去存已经抓到的：网络卡住时要等十几秒才报错，退出等不了那么久"""
+        try:
+            return fastdl.cancellable(lambda: get(url, **kw), self.cancel.is_set)
+        except fastdl.Cancelled:
+            raise Canceled from None
+
     def _wbi(self, params):
         if self._mixin is None:
-            nav = self.s.get(API + '/x/web-interface/nav', timeout=12).json().get('data') or {}
+            nav = self._ask(self.s.get, API + '/x/web-interface/nav', timeout=12).json().get('data') or {}
             img = nav.get('wbi_img') or {}
             lookup = ''.join(u.rpartition('/')[2].partition('.')[0] for u in (img.get('img_url', ''), img.get('sub_url', '')))
             if len(lookup) < 64:
@@ -206,7 +223,7 @@ class Fetcher:
         return p
 
     def _get(self, path, params, sign=False):
-        """GET 接口，返回 data。被限流（412）时等 5 / 15 / 40 秒再试，网络错误重试两次。"""
+        """GET 接口，返回 data（番剧的接口叫 result）。被限流（412）时等 5 / 15 / 40 秒再试，网络错误重试两次。"""
         import requests
         waits = [5, 15, 40]
         net_fail = 0
@@ -214,7 +231,7 @@ class Fetcher:
             if self.cancel.is_set():
                 raise Canceled()
             try:
-                r = self.s.get(API + path, params=self._wbi(params) if sign else params, timeout=15)
+                r = self._ask(self.s.get, API + path, params=self._wbi(params) if sign else params, timeout=15)
                 limited = r.status_code == 412
                 j = {} if limited else r.json()
             except (requests.RequestException, ValueError) as e:
@@ -234,14 +251,14 @@ class Fetcher:
                 continue
             if code != 0:
                 raise CommentError(_ERRORS.get(code) or f'B站返回错误 {code}：{j.get("message") or ""}'.strip())
-            return j.get('data') or {}
+            return j.get('data') or j.get('result') or {}
 
     def _buvid(self):
         """没有 buvid3 时（比如没登录）先领一个，不然评论接口容易被拒"""
         if any(c.name == 'buvid3' for c in self.s.cookies):
             return
         try:
-            d = self.s.get(API + '/x/frontend/finger/spi', timeout=10).json().get('data') or {}
+            d = self._ask(self.s.get, API + '/x/frontend/finger/spi', timeout=10).json().get('data') or {}
             if d.get('b_3'):
                 self.s.cookies.set('buvid3', d['b_3'], domain='.bilibili.com')
                 self.s.cookies.set('buvid4', d.get('b_4', ''), domain='.bilibili.com')
@@ -254,29 +271,29 @@ class Fetcher:
         url = (url or '').strip()
         if re.search(r'b23\.tv|bili2233\.cn', url):
             try:
-                url = self.s.get(url, allow_redirects=True, timeout=12).url
+                url = self._ask(self.s.get, url, allow_redirects=True, timeout=12).url
             except Exception as e:  # noqa: BLE001
                 raise CommentError('短链接打不开，检查一下网络') from e
-        ep = re.search(r'\bep(\d+)', url)
+        ep = re.search(r'bangumi/play/ep(\d+)', url)
         bv = re.search(r'\b(BV[0-9A-Za-z]{10})', url)
         av = re.search(r'\bav(\d+)', url, re.I)
-        params = None
+        params = name = None
         if bv:
             params = {'bvid': bv.group(1)}
         elif av:
             params = {'aid': av.group(1)}
         elif ep:
             d = self._get('/pgc/view/web/season', {'ep_id': ep.group(1)})
-            eps = d.get('episodes') or []
+            eps = [x for part in (d, *(d.get('section') or [])) for x in part.get('episodes') or []]         # 预告、花絮在 section 里
             e = next((x for x in eps if str(x.get('id') or x.get('ep_id')) == ep.group(1)), None)
             if not e or not e.get('aid'):
                 raise CommentError('没找到这一集')
-            params = {'aid': e['aid']}
+            params, name = {'aid': e['aid']}, e.get('share_copy')       # 「《番剧名》第1话 小标题」；投稿的标题常常是另一回事
         if not params:
-            raise CommentError('这个链接不是 B站视频，暂时只支持 B站的评论')
+            raise CommentError('这个链接抓不了评论（支持 B站、YouTube 和抖音的作品）')
         v = self._get('/x/web-interface/view', params)
         owner = v.get('owner') or {}
-        return {'aid': v['aid'], 'bvid': v.get('bvid', ''), 'title': v.get('title') or '', 'owner': owner.get('name') or '',
+        return {'aid': v['aid'], 'bvid': v.get('bvid', ''), 'title': (name or '').strip() or v.get('title') or '', 'owner': owner.get('name') or '',
                 'owner_mid': owner.get('mid'), 'cover': v.get('pic') or '', 'pubdate': v.get('pubdate') or 0,
                 'reply_total': (v.get('stat') or {}).get('reply') or 0,
                 'url': f'https://www.bilibili.com/video/{v.get("bvid")}' if v.get('bvid') else url}
@@ -417,20 +434,22 @@ class Fetcher:
     # ------------------------------------------------------------ 图片
     def _media(self, result, out_dir):
         o = self.opts
-        jobs = {}                                        # 网址 → (下载用网址, 相对路径)
+        jobs = {}                                        # 网址 → (下载用网址, 相对路径, 缩到多宽)
 
-        def add(url, kind, fetch_url=None, ext=None):
+        def add(url, kind, fetch_urls=(), ext=None, width=0):
             if not url or url in jobs:
                 return
             path = urllib.parse.urlparse(url).path
-            ext = ext or (os.path.splitext(path)[1].lower() or '.jpg')
+            if not ext:
+                ext = os.path.splitext(path)[1].lower()
+                ext = ext if re.fullmatch(r'\.\w{1,5}', ext) else '.jpg'
             name = hashlib.md5(url.encode()).hexdigest()[:16] + ext
-            jobs[url] = (fetch_url or url, f'{kind}/{name}')
+            jobs[url] = (fetch_urls or [url], f'{kind}/{name}', width)
 
         def small(url, kind, suffix):
             """B站的图可以在网址后面加 @…w.webp 让服务器缩小；别的网站原样下载"""
             if 'hdslb.com' in url:
-                add(url, kind, url + suffix, '.webp')
+                add(url, kind, [url + suffix], '.webp')
             else:
                 add(url, kind)
 
@@ -448,55 +467,98 @@ class Fetcher:
                     if p['url'].lower().split('?')[0].endswith('.gif'):
                         p['gif'] = True                               # 动图：网页里只留个链接
                         continue
-                    if o.image_quality == 'original':
+                    if p.get('urls'):                                 # 抖音：同一张图给了几个地址
+                        add(p['url'], '图片', p['urls'], width=0 if o.image_quality == 'original' else 1080)
+                    elif o.image_quality == 'original':
                         add(p['url'], '图片')
                     else:
-                        w = min(1600, p['w'] or 1600)
-                        add(p['url'], '图片', f'{p["url"]}@{w}w.webp', '.webp')
+                        small(p['url'], '图片', f'@{min(1600, p["w"] or 1600)}w.webp')
         if not jobs:
             return
         total = len(jobs)
         self._report(stage='media', media=0, media_total=total)
-        done = [0]
+        done, silent = [0], [0, time.monotonic()]            # silent：连着几次没有反应、上一次有反应是什么时候
+        full = threading.Event()                             # 存不下了：换地址、下别的都没用
         lock = threading.Lock()
         import requests
+        from .core.gallery import sniff_ext
+
+        def load(url):
+            with self.s.get(url, timeout=25, stream=True) as r:
+                r.raise_for_status()
+                data, size = [], 0
+                for chunk in r.iter_content(256 * 1024):
+                    size += len(chunk)
+                    if size > MAX_IMAGE_BYTES:
+                        raise ValueError('too large')
+                    data.append(chunk)
+            return b''.join(data)
+
+        def save(data, rel, width):
+            kind = sniff_ext(data[:16])
+            if not kind and (self.to_jpg or not data):          # 抖音说成功了，给的可能是空的、一个网页：不算，换下一个地址
+                raise ValueError('不是图片')
+            moves = kind == 'gif' or kind == 'webp' and data[12:16] == b'VP8X' and data[20] & 2       # 会动的转成 JPG 就不动了
+            if self.to_jpg and (kind == 'heic' or width and not moves and len(data) > 200 << 10):       # heic：苹果手机拍的，浏览器不认
+                try:
+                    new = self.to_jpg(data, width)
+                    if kind == 'heic' or len(new) < len(data):
+                        data, kind = new, 'jpg'
+                except (RuntimeError, OSError):
+                    if kind == 'heic':
+                        raise ValueError('转不了') from None
+            if kind:                        # 网址里的后缀不一定对（抖音的都写 .image）
+                rel = f'{os.path.splitext(rel)[0]}.{kind}'
+            dest = os.path.join(out_dir, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                with open(dest, 'wb') as f:
+                    f.write(data)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.remove(dest)         # 存不下：别留半张
+                raise
+            return rel
 
         def get(item):
-            url, (fetch_url, rel) = item
-            if self.cancel.is_set():
-                return url, None
-            dest = os.path.join(out_dir, rel)
-            try:
-                if not os.path.exists(dest):
-                    with self.s.get(fetch_url, timeout=25, stream=True) as r:
-                        r.raise_for_status()
-                        data, size = [], 0
-                        for chunk in r.iter_content(256 * 1024):
-                            size += len(chunk)
-                            if size > MAX_IMAGE_BYTES:
-                                raise ValueError('too large')
-                            data.append(chunk)
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    with open(dest, 'wb') as f:
-                        f.write(b''.join(data))
-                ok = rel
-            except (requests.RequestException, ValueError, OSError):
-                ok = None
+            url, (fetch_urls, rel, width) = item
+            ok = None
+            for u in fetch_urls:
+                # 服务器一分钟都没有反应：剩下的不再一张一张等下去（一张要等 25 秒，抖音的还要换几个地址试）
+                if ok or full.is_set() or self.cancel.is_set() or silent[0] >= 12 and time.monotonic() - silent[1] > 60:
+                    break
+                try:
+                    ok = save(load(u), rel, width)
+                except (requests.ConnectionError, requests.Timeout):
+                    silent[0] += 1
+                    continue
+                except (requests.RequestException, ValueError, OSError) as e:
+                    if getattr(e, 'errno', None) == errno.ENOSPC:
+                        full.set()
+                silent[:] = 0, time.monotonic()
             with lock:
                 done[0] += 1
                 if done[0] % 5 == 0 or done[0] == total:
                     self._report(media=done[0])
             return url, ok
 
-        with ThreadPoolExecutor(6) as ex:
-            for url, rel in ex.map(get, list(jobs.items())):
-                if rel:
-                    result.media[url] = rel
+        pool = ThreadPoolExecutor(6)
+        tasks = [pool.submit(get, item) for item in jobs.items()]
+        while wait(tasks, 0.3).not_done and not self.cancel.is_set():
+            pass
+        pool.shutdown(wait=False, cancel_futures=True)      # 停下时手上那几张只再等一秒：没反应的服务器一张要等 25 秒
+        for t in wait([t for t in tasks if not t.cancelled()], 1).done:
+            url, rel = t.result()
+            if rel:
+                result.media[url] = rel
         if self.cancel.is_set():
             result.stopped = result.stopped or '已停止'
         for c in result.all():
             for p in c['pics']:
                 p['local'] = result.media.get(p['url'], '')
+        lost = sum(not p['local'] and not p.get('gif') for c in result.all() for p in c['pics']) if o.images else 0
+        if lost and not self.cancel.is_set():
+            result.notes.append(f'有 {lost} 张图片没有存下来：存储空间不够了' if full.is_set() else f'有 {lost} 张图片没有下到：网站没有给，或者已经删了')
 
     # ------------------------------------------------------------ YouTube
     def _fetch_youtube(self, url):
@@ -544,7 +606,8 @@ class Fetcher:
             c['up_reply'] = c['up_reply'] or any(r['up'] for r in c['replies'])
 
     @staticmethod
-    def _yt_comment(**kw):
+    def blank(**kw):
+        """一条评论（YouTube、抖音用；没有的项留空）"""
         d = {'id': '', 'uid': '', 'name': '', 'avatar': '', 'level': None, 'vip': False, 'up': False, 'pinned': False,
              'verified': False, 'text': '', 'reply_to': '', 'emotes': {}, 'pics': [], 'like': 0, 'time': 0, 'ip': '',
              'up_like': False, 'up_reply': False, 'rcount': 0, 'parent': 0, 'root': 0, 'dialog': 0, 'replies': [],
@@ -557,7 +620,7 @@ class Fetcher:
         """yt-dlp 的评论列表（主评论和回复混在一起）→ 主评论，每条带着它这一层的回复"""
         mains, by_id = [], {}
         for c in raw:
-            n = cls._yt_comment(
+            n = cls.blank(
                 id=c.get('id') or '', uid=c.get('author_id') or '', name=c.get('author') or '',
                 avatar=c.get('author_thumbnail') or '', up=bool(c.get('author_is_uploader')),
                 pinned=bool(c.get('is_pinned')), verified=bool(c.get('author_is_verified')), text=c.get('text') or '',
@@ -595,11 +658,14 @@ class Fetcher:
         warns = []
         stop_sent = [False]
 
+        def stop():
+            if fetcher.cancel.is_set() and not stop_sent[0]:
+                stop_sent[0] = True              # 只发一次：yt-dlp 收到后停止翻页，已经抓到的照样返回
+                raise KeyboardInterrupt
+
         class Log:
             def debug(self, msg):
-                if fetcher.cancel.is_set() and not stop_sent[0]:
-                    stop_sent[0] = True              # 只发一次：yt-dlp 收到后停止翻页，已经抓到的照样返回
-                    raise KeyboardInterrupt
+                stop()
                 if msg.startswith('[debug]'):
                     return
                 m = re.search(r'Downloading ~(\d+) comments', msg)
@@ -620,12 +686,13 @@ class Fetcher:
                 warns.append(msg)
 
         try:
-            core.ensure_js_runtime(url, st)
+            fastdl.cancellable(lambda: core.ensure_js_runtime(url, st), self.cancel.is_set)
         except Exception as fallback:  # noqa: BLE001 - 没装好 JS 运行环境也先试试
             logging.getLogger(__name__).info('准备评论运行环境失败：%s', type(fallback).__name__)
         opts = core.base_options(st, Log())
         opts['getcomments'] = True
         opts['skip_download'] = True
+        opts['vd_cancel_http'] = stop           # 网络卡住时好久都没有一行日志：等回应的时候也看着
         # max_comments：总数, 主评论数, 回复总数, 每条主评论的回复数, 层数。不要回复时要把层数设成 1：
         # yt-dlp 对「嵌在主评论里的回复」不看每层的上限
         per_thread = {'all': 'all', 'limit': str(max(1, o.sub_limit)), 'none': '0'}[o.sub_mode]
@@ -669,8 +736,7 @@ class Fetcher:
         import requests
         s = requests.Session()
         s.headers['User-Agent'] = bilibili._UA
-        if self.proxy:
-            s.proxies = {'http': self.proxy, 'https': self.proxy}
+        fastdl.use_proxy(s, self.proxy)
 
         def call(ep, **params):
             params['key'] = self.yt_key
@@ -678,7 +744,7 @@ class Fetcher:
                 if self.cancel.is_set():
                     raise Canceled()
                 try:
-                    r = s.get('https://www.googleapis.com/youtube/v3/' + ep, params=params, timeout=20)
+                    r = self._ask(s.get, 'https://www.googleapis.com/youtube/v3/' + ep, params=params, timeout=20)
                 except requests.RequestException as e:
                     if attempt == 2:
                         raise CommentError(f'连不上官方接口（{e.__class__.__name__}），检查网络或代理') from None
@@ -729,7 +795,7 @@ class Fetcher:
         def norm(c):
             p = c.get('snippet') or {}
             author = (p.get('authorChannelId') or {}).get('value') or ''
-            return self._yt_comment(
+            return self.blank(
                 id=c.get('id') or '', uid=author, name=p.get('authorDisplayName') or '',
                 avatar=p.get('authorProfileImageUrl') or '', up=bool(channel) and author == channel,
                 text=p.get('textOriginal') or p.get('textDisplay') or '', like=p.get('likeCount') or 0,
@@ -799,9 +865,18 @@ class Fetcher:
     # ------------------------------------------------------------ 总流程
     def fetch(self, url):
         """抓取 + 导出。中途停止或被限流时，已经抓到的照样导出（Result.stopped 写明原因）。"""
-        if platform_of(url) == 'youtube':
-            return self._finish(self._fetch_youtube(url))
-        return self._finish(self._fetch_bili(url))
+        who = platform_of(url)
+        try:
+            if who == 'douyin':
+                from . import douyin_comments
+                result = douyin_comments.fetch(self, url)
+            else:
+                result = self._fetch_youtube(url) if who == 'youtube' else self._fetch_bili(url)
+        except (Canceled, CommentError):
+            if self.cancel.is_set():        # 一条都没抓到就停了：别说成「短链接打不开」「还没有评论」
+                raise CommentError('已停止，还没抓到评论') from None
+            raise
+        return self._finish(result)
 
     def _fetch_bili(self, url):
         self._buvid()
@@ -831,15 +906,27 @@ class Fetcher:
 
     def _finish(self, result):
         """下载图片、头像（停止了就不下），导出文件"""
-        out_dir = make_out_dir(self.opts.out_root, result.meta)
-        result.out_dir = out_dir
+        import requests
         was_canceled = self.cancel.is_set()
         if was_canceled:                   # 停止后也要导出：图片就不下了
             self.cancel = threading.Event()
-        else:
-            self._media(result, out_dir)
-        self._report(stage='export')
-        export(result, out_dir)
+        try:
+            result.out_dir = make_out_dir(self.opts.out_root, result.meta)
+            if not was_canceled:
+                self._media(result, result.out_dir)
+            self._report(stage='export')
+            export(result, result.out_dir)
+        except OSError as e:
+            if not self.spare or isinstance(e, requests.RequestException):
+                raise
+            # 盘半路拔了、满了：抓了半天的别丢，文字先存到电脑上
+            result.files, result.media = {}, {}
+            for c in result.all():
+                for p in c['pics']:
+                    p['local'] = ''
+            result.out_dir = make_out_dir(self.spare, result.meta)
+            result.notes.append(f'保存位置打不开或者存不下，先存到了 {self.spare}，没有图片')
+            export(result, result.out_dir)
         return result
 
 
@@ -870,10 +957,12 @@ COLUMNS = [('楼层', 7), ('类型', 8), ('用户名', 18), ('UID', 13), ('等�
 
 
 def _columns(result):
-    """YouTube 没有等级、IP 属地、图片；「UP主」叫「作者」，时间是估算的"""
-    if result.meta.get('platform') != 'YouTube':
+    """别的网站没有「UP主」，叫「作者」。YouTube 没有等级、IP 属地、图片，时间是估算的；抖音没有等级"""
+    who = result.meta.get('platform')
+    if who not in ('YouTube', '抖音'):
         return COLUMNS
-    rename = {'UP主点赞': '作者点爱心', 'UP主回复': '作者回复', 'UID': '频道ID',
+    rename = {'UP主点赞': '作者点爱心' if who == 'YouTube' else '作者赞过', 'UP主回复': '作者回复',
+              'UID': '频道ID' if who == 'YouTube' else '用户编号',
               '发布时间': '发布时间（估算）' if result.meta.get('time_approx') else '发布时间'}
     return [(rename.get(n, n), w) for n, w in COLUMNS]
 
@@ -1055,28 +1144,43 @@ _MIME = {'.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.p
          '.bmp': 'image/bmp', '.avif': 'image/avif'}
 
 
-def _embedded(result, out_dir):
-    """相对路径 → data: 网址（每张图只嵌一次，网页里按路径查）"""
+def _embed(f, rel, path):
+    """一张图写进网页。一小段一小段地转：整张网页拼好再写，要占图片十几倍的内存，手机吃不消"""
     import base64
-    out = {}
-    for rel in set(result.media.values()):
-        p = os.path.join(out_dir, rel)
-        try:
-            with open(p, 'rb') as f:
-                b = base64.b64encode(f.read()).decode('ascii')
-        except OSError:
-            continue
-        out[rel] = f'data:{_MIME.get(os.path.splitext(rel)[1].lower(), "image/webp")};base64,{b}'
-    return out
+    with open(path, 'rb') as img:
+        f.write(f'<script type="text/plain" class="media" data-p="{escape(rel)}">data:{_MIME.get(os.path.splitext(rel)[1].lower(), "image/webp")};base64,')
+        while piece := img.read(3 << 18):               # 3 的倍数，一段一段接起来才和整张转的一样
+            f.write(base64.b64encode(piece).decode('ascii'))
+        f.write('</script>\n')
+
+
+def _to_embed(result):
+    """放进网页的图片，先后固定：封面、头像、表情都很小，先放；评论里的图片按评论的先后，放不下时少的是后面的。
+    不能照 media 里的先后：几张一起下，谁先下完谁在前"""
+    rows, media = list(result.all()), result.media
+    urls = [result.meta.get('cover'), *(u for c in rows for u in (c['avatar'], *c['emotes'].values())), *(p['url'] for c in rows for p in c['pics'])]
+    return dict.fromkeys(media[u] for u in urls if u in media)
 
 
 def write_html(result, path, logo_svg=''):
     from . import comment_page
-    data = _json_for_script(page_data(result))
-    media = _json_for_script(_embedded(result, os.path.dirname(path)) if result.options.embed else {})
-    html_text = comment_page.render(result.meta['title'], data, logo_svg, media)
+    head, middle, tail = comment_page.parts(result.meta['title'], logo_svg)
     with open(path, 'w', encoding='utf-8') as f:
-        f.write(html_text)
+        f.write(head)
+        room, left_out = MAX_EMBED, 0
+        for rel in _to_embed(result) if result.options.embed else ():
+            pic = os.path.join(os.path.dirname(path), rel)
+            size = os.path.getsize(pic) if os.path.isfile(pic) else 0
+            if size > room:
+                left_out += rel.startswith('图片/')          # 头像、表情没有另外存，网页里换成字
+            elif size:
+                _embed(f, rel, pic)
+                room -= size
+        if left_out:
+            result.notes.append(f'图片太多，有 {left_out} 张没有放进网页（在网页里看要联网），都存在「图片」文件夹里')
+        f.write(middle)
+        f.write(_json_for_script(page_data(result)))
+        f.write(tail)
 
 
 LOGO_SVG = ''          # 界面层启动时填上软件的标志（星芒落点），网页页眉用

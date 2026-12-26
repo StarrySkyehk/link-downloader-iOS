@@ -302,6 +302,8 @@ def parse(url, probe=True, token=0):
             if not core.worth_retry(*plain_fn(e, url)):
                 raise
             print(f'解析时网络出错，再试一次：{str(e)[:160]}')
+            if again and not again('网络不稳，正在重试'):
+                return json.dumps({'error': '已停止'}, ensure_ascii=False)
             time.sleep(1.5)
             raw_info = core.extract(opts, url, log=_print, again=again)
     except Exception as e:  # noqa: BLE001
@@ -331,9 +333,10 @@ def parse(url, probe=True, token=0):
 
 
 def _failed(why, raw, logger):
+    from app import explain
     core = _core
     return {'error': why.head, 'body': why.body, 'act': why.act, 'site': why.site, 'dead': why.dead, 'help': why.help,
-            'raw': raw[:500], 'outdated': core.looks_outdated(raw) and not why.dead,
+            'raw': raw[:500], 'outdated': explain.outdated(why, raw),
             'log': '\n'.join(w[:300] for w in logger.warnings),
             'latest_error': core.OUTDATED_LATEST_TEXT if why.head == core.OUTDATED_TEXT else ''}
 
@@ -430,6 +433,8 @@ def _playlist_result(raw_info, url, s, logger):
     if col:
         col['platform'] = _core.platform_name(raw_info)
         _list_record(col, url)
+        if col.get('posts'):
+            return {'playlist': _list_sheet(col)}
         col['label'], col['summary'] = collection.kind_label(col), collection.summary(col)
     out = {}
     if videos:
@@ -461,7 +466,7 @@ def _video_result(info, url, s, logger, probe=True):
     subs = [core.sub_name(x) for x in human] + [core.sub_name(x, True) for x in autos]
     hist = []
     try:
-        hist = [{'quality': h['quality'], 'uri': h['filepath'], 'ts': h['ts']} for h in _history.lookup(info)]
+        hist = [{'id': h['id'], 'quality': h['quality'], 'uri': h['filepath'], 'ts': h['ts']} for h in _history.lookup(info)]
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -483,6 +488,7 @@ def _video_result(info, url, s, logger, probe=True):
         'duration': info.get('duration') or 0,
         'thumbnail': _cover_url(info),
         'locked': logger.locked_formats,
+        'notice': core.preview_note(info),
         'subs': subs,
         'danmaku': core.has_danmaku(info),
         'comment_count': info.get('comment_count') or 0,
@@ -770,13 +776,27 @@ def download(key, index, out_dir, token, want_subs=True, pick=''):
                 if f.lower().endswith('.mp4'):
                     extractors.fix_mp4_ctts(f)
         subs = _download_subs(info, cand, out_dir, callback, sum(os.path.getsize(f) for f in files)) if want_subs and cand.kind == 'video' else []
+        tag_note = _tag_song(files[0], info) if len(files) == 1 and cand.kind == 'audio' else ''
+        note = '；'.join(x for x in (frag.note(info.get('duration')), tag_note) if x)
         ext = os.path.splitext(files[0].removesuffix('.part'))[1].lstrip('.') if len(files) == 1 else _merged_ext(info, cand)
         return json.dumps({'files': files, 'subs': subs, 'title': info.get('title') or info.get('id'),
                            'tag': cand.tag, 'index': options.index(cand),
-                           'fallback': opt.tag if cand is not opt else '', 'note': frag.note(info.get('duration')),
+                           'fallback': opt.tag if cand is not opt else '', 'note': note,
                            'ext': ext or 'mp4', 'nodes': nodes, 'extractAudio': cand.convert == 'm4a',
                            **({'gif': cand.limit} if cand.convert == 'gif' else {})}, ensure_ascii=False)
     return json.dumps({'error': core.friendly_error(first_error, info.get('webpage_url'))[0]}, ensure_ascii=False)
+
+
+def _tag_song(path, info):
+    """歌名、歌词写进歌曲文件（app/song_tags.py）。写失败时仅提示，不影响已下载文件。"""
+    from app import song_tags
+    if not (tags := song_tags.of(info)):
+        return ''
+    try:
+        song_tags.write(path, tags)
+    except Exception:  # noqa: BLE001
+        return song_tags.FAILED
+    return ''
 
 
 class _Cancelled(Exception):
@@ -816,7 +836,7 @@ def _answers(info, opt, callback, refused=True):
         with core.new_ydl(dict(core.base_options(_settings(), core._Logger()), socket_timeout=10)) as ydl:
             r = fastdl.connect(core.ydl_opener(ydl), url, _headers(info, f), callback.is_cancelled)
             try:
-                return not fastdl.got_page(r)
+                return not fastdl.got_page(r, _is_direct(f))
             finally:
                 r.close()
     except HTTPError as e:
@@ -867,8 +887,9 @@ def _refresh_info(key, opt, callback, strict=False):
             lambda: core.extract(o, url, again=lambda _text: not callback.is_cancelled()), callback.is_cancelled), True)
         if new.get('_type') == 'playlist' or not new.get('formats'):
             return None
-        new.update({k: old[k] for k in core._IDENTITY_KEYS if k in old})
         new, _ = _phone_options(new)
+        core.same_song(old, new)
+        new.update({k: old[k] for k in core._IDENTITY_KEYS if k in old})
     except fastdl.Cancelled:
         if strict:
             raise _Cancelled() from None
@@ -916,7 +937,7 @@ def _download_gallery(info, opt, out_dir, callback, pick=None):
             got['bytes'] += k
         report()
 
-    with core.new_ydl(core.base_options(_settings(), core._Logger())) as ydl:
+    with core.new_ydl(dict(core.base_options(_settings(), core._Logger()), vd_cancel_http=callback.is_cancelled)) as ydl:
         def one(i):
             _idx, urls, headers, _ext, _live = jobs[i]
             _size, final = core.fetch_file(ydl, urls, headers, paths[i], on_bytes, callback.is_cancelled)
@@ -1040,18 +1061,27 @@ def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
                 done[fid] = 0
         if not any(done.values()):
             callback.on_progress(0, 0, 0, '正在连接')
-        logger = core._Logger()
+        logger, said = core._Logger(), ['', 0.0]
+
+        def say(text):
+            said[1] = time.monotonic()
+            callback.on_progress(sum(done.values()), sum(totals.values()), 0, text)
+
+        def waiting():
+            if said[0] and time.monotonic() - max(data_at[0] + 1, said[1]) > 1:
+                say(said[0])
 
         def on_retry(text, n, total):
             if callback.is_cancelled():
                 raise core.yt().DownloadCancelled
-            if time.monotonic() - data_at[0] > 2:
-                callback.on_progress(sum(done.values()), sum(totals.values()), 0,
-                                     f'{core.retry_reason(text)}，正在重试（{n}/{total}）')
+            said[:] = f'{core.retry_reason(text)}，正在重试（{n}/{total}）', 0.0
+            waiting()
         logger.on_retry = on_retry
         o = core.base_options(s, logger)
+        core.rest_until_stopped(o, callback.is_cancelled, waiting)
         o.update({'format': fid, 'outtmpl': {'default': os.path.join(out_dir, f'%(id)s.{fid}.%(ext)s')},
-                  'progress_hooks': [hook], 'continuedl': True, 'concurrent_fragment_downloads': min(_connections, 16), 'vd_frag': frag})
+                  'progress_hooks': [hook], 'continuedl': True, 'concurrent_fragment_downloads': min(_connections, 16), 'vd_frag': frag,
+                  'vd_cancel_http': callback.is_cancelled, 'vd_on_stall': lambda: say('网络没有反应，正在重新连接')})
         try:
             with core.new_ydl(o) as ydl:
                 r = ydl.process_ie_result(dict(info), download=True)
@@ -1061,7 +1091,7 @@ def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
         if not path or not os.path.exists(path):
             raise RuntimeError('下载结束但没有找到文件')
         with open(path, 'rb') as fh:
-            page = fastdl.is_page(fh.read(512))
+            page = fastdl.is_reply(fh.read(1024))
         if page:
             os.remove(path)
             raise fastdl.DownloadFailed(fastdl.PAGE_TEXT)
@@ -1113,7 +1143,7 @@ def _fast_download(info, f, fid, out_dir, callback, on_prog, known, say):
         chunk = (f.get('downloader_options') or {}).get('http_chunk_size') or 0
         fastdl.FastDownloader(urls, headers, part, opener, on_progress=on_prog, is_cancelled=callback.is_cancelled,
                               connections=_connections, max_request=chunk, state_path=part + '.vdstate', adopt_partial=True,
-                              on_stall=lambda: say('网络没有反应，正在重新连接'),
+                              on_stall=lambda: say('网络没有反应，正在重新连接'), media=True,
                               total_hint=f.get('filesize') or f.get('filesize_approx') or 0).run()
     os.replace(part, path)
     return path, urlparse(urls[0]).hostname or ''
@@ -1139,7 +1169,7 @@ def _clip_failed(e, info):
 def _clip_reader(key, opt, info, f, callback):
     from app import clip
     core = _core
-    ydl = core.new_ydl(core.base_options(_settings(), core._Logger()))
+    ydl = core.new_ydl(dict(core.base_options(_settings(), core._Logger()), vd_cancel_http=lambda: r.closed or callback.is_cancelled()))
 
     def urls(x):
         return (x.get('url_candidates') or [x['url']]) if x else []
@@ -1171,7 +1201,7 @@ def _clip_fragments(info, f, fid, start, end, out_dir, callback, frag):
         if cut:
             f['fragments'] = cut[0]
     elif (f.get('protocol') or '').startswith('m3u8'):
-        with core.new_ydl(core.base_options(_settings(), core._Logger())) as ydl:
+        with core.new_ydl(dict(core.base_options(_settings(), core._Logger()), vd_cancel_http=callback.is_cancelled)) as ydl:
             resp = ydl.urlopen(Request(f['url'], headers=_headers(info, f)))
             cut = clip.trim_m3u8(resp.read().decode('utf-8', 'ignore'), start, end)
             if cut:
@@ -1233,7 +1263,7 @@ def clip_prepare(key, index, start, end, out_dir, token):
             f.get('ext') if f.get('ext') in ('webm', 'mp3') else 'm4a' if opt.kind == 'audio' else 'mp4'
         return json.dumps({'title': info.get('title') or info.get('id'), 'index': index, 'ext': ext,
                            'tag': f'{opt.tag}] [片段 {clip.label((start, end))}', 'note': frag.note(end - start),
-                           'streams': streams}, ensure_ascii=False)
+                           'streams': streams, 'cover': bool(_cover_url(info))}, ensure_ascii=False)
 
 
 def clip_read(n, start, end):
@@ -1359,6 +1389,16 @@ def history_add(key, index, uri, size, suffix=''):
     return json.dumps({'ok': True})
 
 
+def gallery_name(key, name):
+    """图文存进手机时用什么名字，标题一样的几篇不混在一起（见 History.own_name）"""
+    from app.history import video_key
+    with _lock:
+        info, _ = _infos.get(key, (None, None))
+    if not info:
+        return json.dumps({'name': name}, ensure_ascii=False)
+    return json.dumps({'name': _history.own_name(video_key(info), name, info.get('title') or info.get('id'))}, ensure_ascii=False)
+
+
 def history_details(row_id, media_json='{}', where=''):
     from app import details
     rec = _history.record(int(row_id))
@@ -1368,9 +1408,33 @@ def history_details(row_id, media_json='{}', where=''):
                                    json.loads(media_json or '{}'), where), ensure_ascii=False)
 
 
+def parsed_details(key, url):
+    from app import details
+    with _lock:
+        info, _ = _infos.get(key, (None, None))
+    if not info:
+        return '{}'
+    rec, meta = details.parsed(info, _core.platform_name(info), url)
+    return json.dumps({'rows': details.rows(rec, meta), 'texts': details.texts(rec['title'], (meta or {}).get('desc'))},
+                      ensure_ascii=False)
+
+
 def history_list(search='', section=-1):
     sec = None if int(section) < 0 else int(section)
     return json.dumps(_history.recent(search, section=sec, kind='video'), ensure_ascii=False)
+
+
+def history_targets(mode, kind, section, search=''):
+    sec = None if int(section) < 0 else int(section)
+    return json.dumps(_history.targets(mode, kind, sec, search), ensure_ascii=False)
+
+
+def history_delete_selected(mode, kind, section, search, ids_json):
+    sec = None if int(section) < 0 else int(section)
+    ids = json.loads(ids_json)
+    if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+        raise ValueError('记录编号无效')
+    return json.dumps({'deleted': _history.delete_selected(mode, kind, sec, search, ids)}, ensure_ascii=False)
 
 
 def history_sections():
@@ -1877,7 +1941,6 @@ def comments_fetch(url, opts, out_root, token, yt_key=''):
         o = comments.Options()
     o.out_root = out_root
     o.embed = True
-    os.makedirs(out_root, exist_ok=True)
     cancel, done = threading.Event(), threading.Event()
 
     def watch():
@@ -1894,9 +1957,10 @@ def comments_fetch(url, opts, out_root, token, yt_key=''):
 
     threading.Thread(target=watch, daemon=True).start()
     try:
+        os.makedirs(out_root, exist_ok=True)
         r = comments.Fetcher(o, '', progress, cancel, settings=_settings(), yt_key=yt_key or '').fetch(url)
     except comments.CommentError as e:
-        return json.dumps({'error': str(e)}, ensure_ascii=False)
+        return json.dumps({'error': str(e), 'need_login': e.need_login}, ensure_ascii=False)
     except Exception as e:  # noqa: BLE001
         return json.dumps({'error': _net_error(e)}, ensure_ascii=False)
     finally:
@@ -1907,7 +1971,7 @@ def comments_fetch(url, opts, out_root, token, yt_key=''):
         'files': {k: os.path.basename(v) for k, v in r.files.items()},
         'pics': sorted({rel for rel in r.media.values() if rel.startswith('图片/')}),
         'title': r.meta.get('title') or '', 'n_main': r.n_main, 'n_sub': r.n_sub, 'n_pics': r.n_pics,
-        'stopped': r.stopped, 'notes': [n for n in r.notes if not n.startswith('没有登录')],
+        'stopped': r.stopped, 'notes': [n for n in r.notes if not n.startswith('没有登录')], 'need_login': r.need_login,
     }, ensure_ascii=False)
 
 
@@ -1941,6 +2005,8 @@ def health_check():
 
 
 def _net_error(e):
+    if getattr(e, 'errno', None) == errno.ENOSPC:
+        return '手机的存储空间不够，清理一些空间再试'
     msg = str(e) or type(e).__name__
     if any(k in msg for k in ('timed out', 'Timeout', 'URLError', 'getaddrinfo', 'Connection', 'SSL', 'Errno')):
         return '网络连接失败，请检查网络后重试（' + msg[:120] + '）'
@@ -1965,9 +2031,13 @@ _FUNCS = {
     'comments_fetch': comments_fetch,
     'cover': cover,
     'danmaku_prepare': danmaku_prepare,
+    'gallery_name': gallery_name,
     'history_add': history_add,
     'history_details': history_details,
+    'parsed_details': parsed_details,
     'history_list': history_list,
+    'history_targets': history_targets,
+    'history_delete_selected': history_delete_selected,
     'history_sections': history_sections,
     'section_create': section_create,
     'section_update': section_update,

@@ -4,7 +4,7 @@ import re
 import urllib.parse
 
 
-_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.I)
+_URL_RE = re.compile(r"https?://(?:(?!\]\()[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%])+", re.I)       # 从聊天里复制的 [网址](网址) 在中间断开
 # 链接，或者单独复制的 B站 BV 号（「BV1xx411c7mD」，不带网址）：BV 号补成视频链接。
 # 现在的 BV 号都是 BV1 开头、一共 12 位；前后不能紧挨着字母数字（免得把长串里的一截认成 BV 号），区分大小写
 _LINK_RE = re.compile(_URL_RE.pattern + r'|(?<![A-Za-z0-9])(?-i:(BV1[0-9A-Za-z]{9}))(?![A-Za-z0-9])', re.I)
@@ -98,14 +98,14 @@ def no_link_reason(text):
 
 
 PLATFORM_NAMES = {
-    'Youtube': 'YouTube', 'YoutubeTab': 'YouTube', 'BiliBili': 'B站', 'BilibiliBangumi': 'B站番剧',
-    'BiliBiliPlayer': 'B站', 'BilibiliSpaceVideo': 'B站', 'BilibiliOpus': 'B站', 'BiliBiliDynamic': 'B站', 'Twitter': 'X', 'TwitterBroadcast': 'X',
+    'Youtube': 'YouTube', 'YoutubeTab': 'YouTube', 'BiliBili': 'B站', 'BiliBiliBangumi': 'B站番剧', 'DouyinUser': '抖音',
+    'BilibiliCheese': 'B站', 'BilibiliAudio': 'B站', 'BiliBiliPlayer': 'B站', 'BilibiliSpaceVideo': 'B站', 'BilibiliOpus': 'B站', 'BiliBiliDynamic': 'B站', 'Twitter': 'X', 'TwitterBroadcast': 'X',
     'TikTok': 'TikTok', 'TikTokPhoto': 'TikTok', 'DouyinShare': '抖音', 'DouyinMix': '抖音', 'Douyin': '抖音', 'KuaishouShare': '快手',
-    'XiaoHongShuNote': '小红书', 'WeixinChannels': '视频号',
+    'XiaoHongShuNote': '小红书', 'WeixinChannels': '视频号', 'QishuiTrack': '汽水音乐',
     'Instagram': 'Instagram', 'Weibo': '微博', 'WeiboVideo': '微博', 'XiaoHongShu': '小红书',
     'Vimeo': 'Vimeo', 'Facebook': 'Facebook', 'Reddit': 'Reddit', 'Twitch': 'Twitch',
     'BiliLive': 'B站', 'HuyaLive': '虎牙', 'DouyuTV': '斗鱼', 'TwitchStream': 'Twitch', 'TwitchVod': 'Twitch', 'TwitchClips': 'Twitch',
-    'Ixigua': '西瓜视频', 'Youku': '优酷', 'IqiyiIE': '爱奇艺', 'Generic': '网页', 'HTML5MediaEmbed': '网页',
+    'Ixigua': '西瓜视频', 'Youku': '优酷', 'Iqiyi': '爱奇艺', 'Generic': '网页', 'HTML5MediaEmbed': '网页',
 }
 
 

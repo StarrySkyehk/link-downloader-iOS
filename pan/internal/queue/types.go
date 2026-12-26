@@ -62,6 +62,12 @@ type CleanupCounts struct {
 	Retained int `json:"retained"`
 }
 
+// CleanupWarning 只报告本批新增的异常。界面无需知道账号、文件名或转存回执。
+type CleanupWarning struct {
+	Provider string `json:"provider"`
+	CleanupCounts
+}
+
 // EventSink 接收队列事件（由外壳转发给界面）。实现必须很快返回，且不能回调 Manager。
 type EventSink interface {
 	TaskUpdated(v TaskView)

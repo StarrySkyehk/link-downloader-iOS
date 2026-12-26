@@ -39,7 +39,7 @@ func (c *Core) shareOwner(provider string) string {
 	if !ok {
 		return ""
 	}
-	if provider == share.Quark {
+	if provider == share.Quark || provider == share.UC && acc.Cookies["__pus"] != "" {
 		// 夸克 UID 可能只是重名的昵称。与临时转存一样，不用会自动换的 __puus。
 		return staging.Owner(acc.Cookies["__pus"])
 	}
@@ -51,14 +51,26 @@ func telegramKey(user int64, dir string, reqs []queue.AddRequest) (string, error
 	files := make([]share.Entry, 0, len(reqs))
 	for _, req := range reqs {
 		var src struct {
-			Peer telegram.Peer `json:"peer"`
-			Msg  int           `json:"msg"`
-			Doc  int64         `json:"doc"`
+			Peer    telegram.Peer `json:"peer"`
+			Msg     int           `json:"msg"`
+			Doc     int64         `json:"doc"`
+			Photo   string        `json:"photo"`
+			Private string        `json:"private"`
 		}
-		if json.Unmarshal(req.Source, &src) != nil || src.Peer.Kind == "" || src.Msg <= 0 || src.Doc == 0 {
+		if json.Unmarshal(req.Source, &src) != nil {
 			return "", errors.New("无法确认 Telegram 文件，请重新扫描后再试")
 		}
-		id := fmt.Sprintf("%s:%d:%d:%d", src.Peer.Kind, src.Peer.ID, src.Msg, src.Doc)
+		var id string
+		if hashed, err := hex.DecodeString(src.Private); err == nil && len(hashed) == sha256.Size {
+			id = "private:" + src.Private
+		} else if src.Private == "" && src.Peer.Kind != "" && src.Msg > 0 && src.Doc != 0 {
+			id = fmt.Sprintf("%s:%d:%d:%d", src.Peer.Kind, src.Peer.ID, src.Msg, src.Doc)
+			if src.Photo != "" {
+				id += ":photo:" + src.Photo
+			}
+		} else {
+			return "", errors.New("无法确认 Telegram 文件，请重新扫描后再试")
+		}
 		files = append(files, share.Entry{ID: id, Size: req.Size})
 	}
 	return submissionKey(telegram.ProviderID, strconv.FormatInt(user, 10), "", dir, files), nil

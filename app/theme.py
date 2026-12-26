@@ -91,7 +91,8 @@ PLATFORM_COLORS = {
     'X': '#6b7280', 'TikTok': '#fe2c55', '微博': '#e6162d', '小红书': '#ff2442', 'Instagram': '#c13584',
     'Vimeo': '#1ab7ea', 'Facebook': '#1877f2', 'Twitch': '#9146ff', '西瓜视频': '#ff3b30',
     '百度网盘': '#06a7ff', '夸克网盘': '#4f6bf6', '123云盘': '#5a7cfa', 'Mega': '#d9272e', 'Telegram': '#2aabee',
-    'BT 种子': '#3fa34d', 'PikPak': '#478dff', '视频号': '#fa9d3b',
+    'UC网盘': '#f47a22', '迅雷云盘': '#2885ee',
+    'BT 种子': '#3fa34d', 'PikPak': '#478dff', '视频号': '#fa9d3b', '汽水音乐': '#12a870',
 }
 
 # 任务状态 → 颜色令牌
@@ -102,7 +103,8 @@ STATUS_ROLE = {'running': 'brand', 'merging': 'info', 'done': 'ok', 'exists': 'o
 # Claude 的「周一快乐，Moyer」就是中文黑体 + 英文衬线。
 SERIF = 'VDSerif'
 LATIN = 'VDSans'
-SANS = 'Microsoft YaHei UI'
+DEFAULT_SANS = SANS = 'Microsoft YaHei UI'
+MONO = 'Consolas'
 
 # 字体设置（设置 → 字体）：整体字号、侧边栏字号（在整体的基础上再调）、自选字体。启动时由 set_font_prefs 设好，改了要重启。
 FONT = {'scale': 1.0, 'side': 1.0, 'latin': '', 'cjk': '', 'serif': ''}
@@ -390,7 +392,7 @@ QPlainTextEdit#composer {{
 }}
 QPlainTextEdit#log {{
     background: transparent; border: none; padding: 4px; color: {p['text2']};
-    font-family: Consolas, "{SANS}"; font-size: 12px; selection-background-color: {p['selection']};
+    font-family: {MONO}, "{SANS}"; font-size: 12px; selection-background-color: {p['selection']};
 }}
 QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
 

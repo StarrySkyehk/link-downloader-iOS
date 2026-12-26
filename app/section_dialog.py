@@ -3,10 +3,10 @@ import re
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout,
+    QCheckBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout,
 )
 
-from .ui import Combo
+from .ui import Combo, Modal
 
 
 def parse_time(text):
@@ -38,7 +38,7 @@ def fmt_time(sec):
     return f'{h}:{m:02d}:{s:02d}' if h else f'{m}:{s:02d}'
 
 
-class SectionDialog(QDialog):
+class SectionDialog(Modal):
     def __init__(self, video, parent=None):
         super().__init__(parent)
         self.setWindowTitle('下载片段')
@@ -55,7 +55,7 @@ class SectionDialog(QDialog):
         title.setObjectName('sectionTitle')
         title.setWordWrap(True)
         v.addWidget(title)
-        tip = QLabel(f'视频总长 {fmt_time(self.duration)}。时间可以写成 1:23、83（秒）、1:02:03 或 1分23秒。'
+        tip = QLabel(f'总长 {fmt_time(self.duration)}。时间可以写成 1:23、83（秒）、1:02:03 或 1分23秒。'
                      if self.duration else '时间可以写成 1:23、83（秒）、1:02:03 或 1分23秒。')
         tip.setObjectName('hint')
         tip.setWordWrap(True)
@@ -103,7 +103,7 @@ class SectionDialog(QDialog):
         if s is None or e is None:
             return None, '时间格式不对'
         if self.duration and e > self.duration + 1:
-            return None, f'结束时间超过了视频总长 {fmt_time(self.duration)}'
+            return None, f'结束时间超过了总长 {fmt_time(self.duration)}'
         if e - s < 1:
             return None, '结束时间要比开始时间晚至少 1 秒'
         return (s, e), ''

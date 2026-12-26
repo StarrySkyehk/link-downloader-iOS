@@ -4,10 +4,11 @@ import time
 import segno
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from . import bilibili
 from .theme import P
+from .ui import Modal
 
 
 def qr_pixmap(text, target=264, border=4):
@@ -33,7 +34,7 @@ class _Signals(QObject):
     done = Signal(object)
 
 
-class BiliLoginDialog(QDialog):
+class BiliLoginDialog(Modal):
     """用哔哩哔哩手机 App 扫码登录。登录成功后 self.account 为账号信息。"""
 
     def __init__(self, parent=None, long_term=False):

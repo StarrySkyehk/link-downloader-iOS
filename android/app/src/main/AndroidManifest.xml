@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- 扫网盘分享二维码（只在点「扫二维码」时才申请；没有相机的设备也能装） -->
+    <!-- 扫二维码、用户确认 X 登录页的相机验证时才申请。没有相机的设备也能装 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- 判断是不是 Wi-Fi：只在不按流量计费的网络下自动更新解析内核 -->
@@ -92,17 +92,30 @@
         </activity-alias>
         <activity
             android:name=".BiliLoginActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".UcLoginActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".XunleiLoginActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
         <!-- 在 App 里登录网站（TikTok、X 等），登录后把 Cookie 加密保存 -->
         <activity
             android:name=".SiteLoginActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
         <!-- 在 App 里看导出的评论存档网页 -->
         <activity
             android:name=".CommentViewerActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
             android:exported="false" />
 
         <!-- 应用内更新：把下好的安装包给手机的安装程序读（只有点了「安装」才临时给，只能读那一个文件夹） -->

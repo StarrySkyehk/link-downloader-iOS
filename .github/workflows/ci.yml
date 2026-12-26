@@ -30,7 +30,7 @@ jobs:
       - name: 安装依赖
         run: python -X utf8 -m pip install -c constraints.txt -r requirements.txt pyflakes==4.1.0
       - name: 检查
-        run: python -X utf8 tools/release_check.py 两端一致性 没用到的变量和拼错的名字 核心离线测试 软件更新测试 审计用例 内核接口 主窗口冒烟测试
+        run: python -X utf8 tools/release_check.py 两端一致性 没用到的变量和拼错的名字 核心离线测试 软件更新测试 审计用例 内核接口 主窗口冒烟测试 "AI 助手测试"
 
   linux:
     name: 解析核心（Linux，只装几样）

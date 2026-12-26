@@ -4,7 +4,7 @@
 退出码：有问题 1，没问题 0
 
 - 安卓包：解开里面的 Python（Chaquopy 的 .imy 也是 zip），和项目里的源码编译出来的比；该带的一个不能少，也不能多；
-- 电脑免安装版：和 dist\\链接解析下载器 一个字节一个字节比；exe 里打包的 main.py 和 Python 模块、字体也和源码比；
+- 电脑免安装版：和 dist\\链接解析下载器 一个字节一个字节比；两个 exe（软件、AI 助手）里打包的入口和 Python 模块、字体也和源码比；
 - 网盘引擎（Go）：编译时会把当时的提交号写进去，从那以后 pan/ 改过就算不过，所以要先提交、再打包；
 - Kotlin、安装版（setup.exe）拆不开看：只看打好包以后有没有又改过源码。安装版装到电脑上以后，用 --dir 安装位置 和 dist 里的比；
 - 全部内容里找：密钥、用户名、邮箱、手机编号和型号、私人分享链接、测试用的假地址（规则见 no_leak.py）、测试代码。"""
@@ -21,7 +21,7 @@ import zipfile
 from pathlib import Path
 import no_leak
 import notices
-from make_portable_zip import output_root
+from make_portable_zip import EXE_NAME, MCP_NAME, output_root
 from no_leak import ROOT
 
 NOW = re.search(r"APP_VERSION = '([\d.]+)'", open(os.path.join(ROOT, 'app', '__init__.py'), encoding='utf-8').read()).group(1)
@@ -31,8 +31,9 @@ FOLDER = os.path.join(DIST, '链接解析下载器')
 APK, ZIP, SETUP = (os.path.join(DIST, 'installer', f'LinkDownloader-{VER}-{x}') for x in ('android.apk', 'windows.zip', 'windows-setup.exe'))
 PHONE = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'python')
 PHONE_ONLY = {'app.motion_photo'}       # 只有手机版用到的，电脑版不打包
-# 别人的东西里本来就有的：yt-dlp 各网站公开的网页 key、OpenSSL 里的「BEGIN PRIVATE KEY」字样
-OTHERS = re.compile(r'yt_dlp[./]extractor|ffmpeg/av|Qt6Network|Cryptodome|/libcrypto|/libssl')
+INSTALLED = {EXE_NAME: 'installed-entry.exe', MCP_NAME: 'installed-mcp.exe'}      # 安装版换用的入口，装好后还叫前面的名字
+# 别人的东西里本来就有的：yt-dlp 各网站公开的网页 key、OpenSSL 和 cryptography 里的「BEGIN PRIVATE KEY」字样
+OTHERS = re.compile(r'yt_dlp[./]extractor|ffmpeg/av|Qt6Network|Cryptodome|/libcrypto|/libssl|!cryptography\.hazmat\.primitives\.serialization\.ssh$')
 ENGINE = re.compile(r'/(?:pan-engine\.exe|libpanengine\.so)$')            # 嵌着软件自己的 Telegram api_hash，本来就要带上
 try:
     rules, links = no_leak.rules(), {k.encode() for k in no_leak.private_links()}
@@ -186,35 +187,13 @@ def check_apk(path):
 
 
 def check_exe(folder):
-    from PyInstaller.archive.readers import CArchiveReader
-    exe = os.path.join(folder, 'LinkDownloader.exe')
-    arch = CArchiveReader(exe)
-    for name, entry in arch.toc.items():
-        if entry[-1] in ('s', 'm', 'M'):
-            data = arch.extract(name)
-            look(f'exe!{name}', data if isinstance(data, bytes) else repr(data).encode())
-    want = {os.path.relpath(p, ROOT)[:-3].replace('\\', '.').removesuffix('.__init__'): p
-            for p in glob.glob(os.path.join(ROOT, 'app', '**', '*.py'), recursive=True)}
-    want = {'main': os.path.join(ROOT, 'main.py'), **{k: p for k, p in want.items() if k not in PHONE_ONLY}}
-    got = {'main': arch.extract('main')} if 'main' in arch.toc else {}
-    pyz = arch.open_embedded_archive(next(k for k in arch.toc if k.endswith('.pyz')))
-    n = same = 0
-    for name in pyz.toc:
-        code = pyz.extract(name)
-        if isinstance(code, types.CodeType):
-            n += 1
-            look(f'exe!{name}', '\0'.join(texts(code, [])).encode('utf-8', 'replace'))
-            if name.split('.')[0] == 'app':
-                got[name] = code
-    for name in sorted(set(want) | set(got)):
-        if name not in got:
-            found.append(f'电脑版  少了 {name}')
-        elif name not in want:
-            found.append(f'电脑版  多了 {name}：源码里没有，或者只有手机版用')
-        else:
-            with open(want[name], 'rb') as f:
-                same += same_source('电脑版', got[name], name, f.read())
-    print(f'电脑版 exe：{n} 个 Python 模块；自己的该有 {len(want)} 个，{same} 个和源码一致')
+    exe, used = os.path.join(folder, EXE_NAME), set()
+    source = {os.path.relpath(p, ROOT)[:-3].replace('\\', '.').removesuffix('.__init__'): p
+              for where in ('app', 'link_agent') for p in glob.glob(os.path.join(ROOT, where, '**', '*.py'), recursive=True)}
+    for file, entry, tag in ((EXE_NAME, 'main', '电脑版'), (MCP_NAME, 'agent_main', 'AI 助手')):
+        used |= check_program(os.path.join(folder, file), entry, tag, source)
+    for name in sorted(set(source) - used - PHONE_ONLY):
+        found.append(f'电脑版  两个程序里都没有 {name}')
     data = tree(os.path.join(folder, '_internal', 'app'))           # 图标、字体
     for rel, p in data.items():
         src = os.path.join(ROOT, 'app', rel)
@@ -227,7 +206,50 @@ def check_exe(folder):
     newer('电脑版', exe, 'build.spec')
 
 
+def check_program(exe, entry, tag, source):
+    """exe 里打包的自己的代码和源码一样不一样。返回里面有哪些自己的模块"""
+    from PyInstaller.archive.readers import CArchiveReader
+    arch = CArchiveReader(exe)
+    for name, info in arch.toc.items():
+        if info[-1] in ('s', 'm', 'M'):
+            data = arch.extract(name)
+            look(f'{tag} exe!{name}', data if isinstance(data, bytes) else repr(data).encode())
+    want = {entry: os.path.join(ROOT, entry + '.py'), **source}
+    got = {entry: arch.extract(entry)} if entry in arch.toc else {}
+    pyz = arch.open_embedded_archive(next(k for k in arch.toc if k.endswith('.pyz')))
+    n = same = 0
+    for name in pyz.toc:
+        code = pyz.extract(name)
+        if isinstance(code, types.CodeType):
+            n += 1
+            look(f'{tag} exe!{name}', '\0'.join(texts(code, [])).encode('utf-8', 'replace'))
+            if name.split('.')[0] in ('app', 'link_agent'):
+                got[name] = code
+    # 软件本身该有全部 app 模块。link_agent 分在两个程序里，合起来齐不齐由 check_exe 看
+    for name in sorted({entry, *(k for k in source if entry == 'main' and k.split('.')[0] == 'app' and k not in PHONE_ONLY)} - set(got)):
+        found.append(f'{tag}  少了 {name}')
+    for name in sorted(got):
+        if name not in want or name in PHONE_ONLY:
+            found.append(f'{tag}  多了 {name}：源码里没有，或者只有手机版用')
+        else:
+            with open(want[name], 'rb') as f:
+                same += same_source(tag, got[name], name, f.read())
+    print(f'{tag} exe：{n} 个 Python 模块；自己的有 {len(got)} 个，{same} 个和源码一致')
+    return set(got)
+
+
 def check_setup(path):
+    from PyInstaller.archive.readers import CArchiveReader
+    for name, file in INSTALLED.items():
+        entry = os.path.join(DIST, file)
+        if not os.path.exists(entry):
+            found.append(f'没有本次安装版入口文件 {file}')
+            continue
+        original, installed = CArchiveReader(os.path.join(FOLDER, name)), CArchiveReader(entry)
+        if (f'pyi-contents-directory _internal-{VER}' not in installed.options or
+                set(original.toc) != set(installed.toc) or
+                any(original.extract(k) != installed.extract(k) for k in original.toc)):
+            found.append(f'安装版入口 {file}  运行库版本不对或与免安装版代码不一致')
     with open(path, 'rb') as f:
         look('setup.exe', f.read())
     if os.path.getmtime(path) < os.path.getmtime(os.path.join(FOLDER, 'LinkDownloader.exe')):
@@ -266,6 +288,10 @@ def check_zip(path):
 def check_dir(folder):
     """装好的那份和 dist 里的一样不一样"""
     want, got = tree(FOLDER), tree(folder)
+    if os.path.exists(os.path.join(DIST, 'installed-entry.exe')) and not os.path.samefile(folder, FOLDER):
+        prefix = f'_internal-{VER}/'
+        want = {prefix + k.removeprefix('_internal/'): v for k, v in want.items() if k not in INSTALLED}
+        want.update({name: os.path.join(DIST, file) for name, file in INSTALLED.items()})
     diff = [k for k in want if k not in got or open(want[k], 'rb').read() != open(got[k], 'rb').read()]
     print(f'{folder}：应有 {len(want)} 个文件，{len(want) - len(diff)} 个一样；多出来的 {sorted(set(got) - set(want))[:8]}')
     if diff:

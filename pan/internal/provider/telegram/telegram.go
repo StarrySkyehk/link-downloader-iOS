@@ -99,7 +99,8 @@ type Manager struct {
 	sessions map[string]*chanSession
 	events   Events
 
-	resolveMu sync.Mutex // 查用户名一个一个来（Telegram 对它限制得很严）
+	resolveMu sync.Mutex    // 查用户名一个一个来（Telegram 对它限制得很严）
+	checks    messageChecks // 仅合并同时开始的核对，不缓存校验结果
 
 	laneMu sync.Mutex
 	lanes  map[int]*lane // 数据中心 → 下载文件的通道
@@ -312,6 +313,7 @@ func (m *Manager) connect(ctx context.Context, proxyAddr string) (*telegram.Clie
 		return nil
 	})
 	var c *telegram.Client
+	initialLogin := m.store.currentLogin()
 	c = telegram.NewClient(id, hash, telegram.Options{
 		SessionStorage: m.store,
 		UpdateHandler:  d,
@@ -323,8 +325,14 @@ func (m *Manager) connect(ctx context.Context, proxyAddr string) (*telegram.Clie
 		PingInterval: 15 * time.Second,
 		Middlewares:  []telegram.Middleware{telegram.MiddlewareFunc(floodWait)},
 		OnAuthLost: func(_ context.Context, err error) error {
-			log.Printf("Telegram 登录已失效：%v", err)
-			_ = m.store.clearLogin()
+			m.mu.Lock()
+			current := m.cl == c
+			m.mu.Unlock()
+			login := initialLogin
+			if current {
+				login = m.store.currentLogin()
+			}
+			m.authLost(c, login)
 			return err // 停掉这个客户端；下次用到时会用空会话重新连接
 		},
 	})
@@ -348,6 +356,8 @@ func (m *Manager) device() telegram.DeviceConfig {
 	switch runtime.GOOS {
 	case "android":
 		model, system = "Android", "Android"
+	case "ios":
+		model, system = "iPhone", "iOS"
 	case "darwin":
 		model, system = "Mac", "macOS"
 	case "linux":
@@ -389,20 +399,53 @@ func (m *Manager) api(ctx context.Context) (*telegram.Client, *tg.Client, error)
 
 // call 执行一个需要登录的请求，把错误转成中文；发现登录失效时标记为未登录。
 func (m *Manager) call(ctx context.Context, fn func(api *tg.Client) error) error {
-	_, api, err := m.api(ctx)
+	login := m.store.currentLogin()
+	client, api, err := m.api(ctx)
 	if err != nil {
 		return err
 	}
 	err = fn(api)
 	if err != nil && telegram.IsAuthLost(err) {
-		_ = m.store.clearLogin()
-		m.dropClientAsync()
+		m.authLost(client, login)
 		return ErrNotLoggedIn
 	}
 	return friendly(err)
 }
 
-func (m *Manager) dropClientAsync() { go m.dropClient() }
+// 旧连接或旧账号迟到的错误不能退出新账号。同一次失效只清理和通知一次。
+func (m *Manager) authLost(client *telegram.Client, login loginStamp) {
+	m.mu.Lock()
+	if m.cl != client && (m.cl != nil || m.starting == nil) {
+		m.mu.Unlock()
+		return
+	}
+	st := m.store
+	st.mu.Lock()
+	if st.loggingOut || st.st.User == nil || st.generation != login.generation || st.st.User.ID != login.user {
+		st.mu.Unlock()
+		m.mu.Unlock()
+		return
+	}
+	_ = st.clearLoginLocked()
+	st.mu.Unlock()
+	old := m.cl
+	m.cl = nil
+	m.mu.Unlock()
+	if old != nil {
+		go old.Close()
+	}
+	m.sessMu.Lock()
+	for id, s := range m.sessions {
+		if s.login == login {
+			delete(m.sessions, id)
+		}
+	}
+	events := m.events
+	m.sessMu.Unlock()
+	if events != nil {
+		events.AuthLost()
+	}
+}
 
 // floodWait：Telegram 要求等一会儿（FLOOD_WAIT_X，X ≤ 30 秒）时等够了自动重试；等得更久就把错误交给调用方。
 // 下载文件的请求不在这里等：交给下载引擎按要求的时间退避（见 resolver.go）。
@@ -548,6 +591,7 @@ func (m *Manager) gcLoop() {
 			return
 		case <-t.C:
 			m.gcSessions()
+			m.store.expireChoices(time.Now())
 		}
 	}
 }

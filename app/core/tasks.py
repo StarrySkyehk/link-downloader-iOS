@@ -73,7 +73,6 @@ class DownloadTask:
     cloud_account: str
     # 只在实际开始下载、创建图文目录或第一次报告进度时写入。
     _slot: bool
-    _new_gallery_dir: str
     _last_emit: float
     _slim_info: tuple[dict, dict]  # 保存或恢复任务时才缓存原始信息和精简副本
 

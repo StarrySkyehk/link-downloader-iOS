@@ -11,6 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -37,22 +38,33 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
-/** 下载好的视频的「详细信息」：下载时记下来的（app/details.py）+ 从文件里读出来的 */
+/** 视频的「详细信息」（app/details.py）：下载好的是下载时记下来的 + 从文件里读出来的，还没下载的是这次解析到的 */
 object VideoDetails {
     class Line(val name: String, val value: String, val kind: String)
 
-    fun load(ctx: Context, h: HistoryRecord): List<Line> {
+    /** [texts]：能单独复制的几段（叫什么, 内容）：标题、简介，或者抖音那样只有一段的「文案」 */
+    class Got(val rows: List<Line> = emptyList(), val texts: List<Pair<String, String>> = emptyList())
+
+    private fun read(o: JSONObject): Got {
+        fun <T> rows(key: String, make: (JSONArray) -> T) = o.optJSONArray(key)?.let { a -> List(a.length()) { make(a.getJSONArray(it)) } }.orEmpty()
+        return Got(rows("rows") { Line(it.getString(0), it.getString(1), it.getString(2)) }, rows("texts") { it.getString(0) to it.getString(1) })
+    }
+
+    fun parsed(item: VideoItem) = read(PyBridge.parsedDetails(item.key, item.url))
+
+    fun load(ctx: Context, h: HistoryRecord): Got {
         val uri = Uri.parse(h.uri)
         val media = if (h.exists) runCatching { probe(ctx, uri) }.getOrDefault(JSONObject()) else JSONObject()
         val where = if (h.exists) runCatching { where(ctx, uri) }.getOrDefault("") else "文件已被删除"
-        val got = PyBridge.historyDetails(h.id, media.toString(), where)
-        return (0 until got.length()).map { i -> got.getJSONArray(i).let { Line(it.getString(0), it.getString(1), it.getString(2)) } }
+        return read(PyBridge.historyDetails(h.id, media.toString(), where))
     }
 
     /** 分辨率、帧率、编码、时长：details.rows 的 media（字段名和电脑版 ffprobe 读出来的一样） */
@@ -103,18 +115,41 @@ object VideoDetails {
     }
 }
 
+@Composable
+fun DetailsSheet(h: HistoryRecord, vm: MainViewModel) = DetailsSheet(h.id, h.title, { vm.detailsOf = null }, { rows ->
+    if (rows.any { it.name in setOf("发布时间", "简介", "文案", "下载时的数据", "标签") }) ""
+    else "没有发布时间、简介这些：可能是旧版本下载的，也可能网站没有给。"
+}) { VideoDetails.load(it, h) }
+
+/** 解析好、还没下载的 */
+@Composable
+fun DetailsSheet(item: VideoItem, vm: MainViewModel) = DetailsSheet(item.key, item.title, { vm.detailsItem = null }, { rows ->
+    if (rows.isEmpty()) "这次解析的结果已经不在了，重新解析一下再看。" else ""
+}) { VideoDetails.parsed(item) }
+
+/** [tip]：内容下面要不要补一句说明 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DetailsSheet(h: HistoryRecord, vm: MainViewModel) {
+private fun DetailsSheet(id: Any, title: String, close: () -> Unit, tip: (List<VideoDetails.Line>) -> String, load: (Context) -> VideoDetails.Got) {
     val ctx = LocalContext.current
-    var lines by remember(h.id) { mutableStateOf<List<VideoDetails.Line>?>(null) }
-    LaunchedEffect(h.id) { lines = withContext(Dispatchers.IO) { runCatching { VideoDetails.load(ctx, h) }.getOrDefault(emptyList()) } }
-    ModalBottomSheet(onDismissRequest = { vm.detailsOf = null }, containerColor = P.bg,
+    var got by remember(id) { mutableStateOf<VideoDetails.Got?>(null) }
+    LaunchedEffect(id) { got = withContext(Dispatchers.IO) { runCatching { load(ctx) }.getOrDefault(VideoDetails.Got()) } }
+    var copied by remember(id) { mutableStateOf("") }        // 刚才复制的是哪一样。页面底下的提示会被这个面板挡住，写在按钮上
+    val copy = @Composable { name: String, text: () -> String ->
+        TextButton(enabled = got?.rows?.isNotEmpty() == true, onClick = {
+            (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("details", text()))
+            copied = name
+        }) { Text(if (copied == name) "已复制" else "复制$name", color = P.text2) }
+    }
+    ModalBottomSheet(onDismissRequest = close, containerColor = P.bg,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxHeight(0.88f).padding(start = 22.dp, end = 22.dp, bottom = 12.dp)) {
-            val rows = lines
+            val rows = got?.rows
             Column(Modifier.weight(1f).nestedScroll(KeepUpwardScroll).verticalScroll(rememberScrollState())) {
-                SelectionContainer { Text(h.title, fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold, color = P.text) }
+                // 抖音的标题就是整段文案：下面有完整的，这里只留两行
+                val short = rows == null || rows.any { it.name == "文案" }
+                SelectionContainer { Text(title, fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold, color = P.text,
+                    maxLines = if (short) 2 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis) }
                 Spacer(Modifier.height(14.dp))
                 if (rows == null) Text("正在读取…", fontSize = 14.sp, color = P.text3)
                 rows?.forEach { row ->
@@ -127,17 +162,17 @@ fun DetailsSheet(h: HistoryRecord, vm: MainViewModel) {
                         }
                     }
                 }
-                if (rows != null && rows.none { it.name in setOf("发布时间", "简介", "下载时的数据", "标签") })
-                    Text("没有发布时间、简介这些：可能是旧版本下载的，也可能网站没有给。", fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(top = 6.dp))
+                val more = rows?.let(tip).orEmpty()
+                if (more.isNotEmpty()) Text(more, fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(top = 6.dp))
             }
             Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(enabled = !rows.isNullOrEmpty(), onClick = {
-                    val text = (listOf(h.title) + rows.orEmpty().map { if (it.kind == "long") "${it.name}：\n${it.value}" else "${it.name}：${it.value}" }).joinToString("\n")
-                    (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("details", text))
-                    vm.toast("已复制")
-                }) { Text("复制全部", color = P.text2) }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { vm.detailsOf = null }) { Text("关闭", color = P.accent) }
+                FlowRow(Modifier.weight(1f)) {
+                    copy("全部") {
+                        (listOf(title) + rows.orEmpty().map { if (it.kind == "long") "${it.name}：\n${it.value}" else "${it.name}：${it.value}" }).joinToString("\n")
+                    }
+                    got?.texts?.forEach { (name, text) -> copy(name) { text } }
+                }
+                TextButton(onClick = close) { Text("关闭", color = P.accent) }
             }
         }
     }

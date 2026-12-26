@@ -205,10 +205,22 @@ class AndroidLayoutTest(unittest.TestCase):
         self.assertIn('data class QualityOpt', read(KOTLIN, 'Models.kt'))
         for name in ('HistoryModel', 'CommentModel', 'CoreUpdateModel', 'SettingsModel', 'LoginModel'):
             self.assertIn(f'class {name}(', read(KOTLIN, name + '.kt'))
+        self.assertIn('optBoolean("need_login")', read(KOTLIN, 'CommentModel.kt'))         # 名字和 bridge_comments 给的一样，写错了登录按钮就不出来
         src = read(KOTLIN, 'ModelJson.kt')
         for func in ('coreInfoOf', 'parseCookies', 'episodesOf', 'parseRecords', 'parseParses', 'qualityOptions'):
             self.assertIn('fun ' + func + '(', src)
         self.assertNotRegex(src, r'\b(?:MainViewModel|PyBridge|viewModelScope|getApplication)\b')
+
+    def test_turning_the_phone(self):
+        """看得见网页的界面，转屏时不能重来：网页会从头加载，看到哪、填到一半的都没了"""
+        manifest = read(ROOT, 'android', 'app', 'src', 'main', 'AndroidManifest.xml')
+        screens = [name for s in sources(KOTLIN, '.kt').values() if re.search(r'\bWebView\(|\bXunleiWeb\.', s)
+                   for name in re.findall(r'class (\w+) : ComponentActivity\(', s)]
+        self.assertEqual(sorted(screens), ['BiliLoginActivity', 'CommentViewerActivity', 'SiteLoginActivity',
+                                           'UcLoginActivity', 'XunleiLoginActivity'])
+        for name in screens:
+            with self.subTest(name):
+                self.assertIn('android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"', one(rf'<activity\s+android:name="\.{name}"([^>]*)>', manifest, name))
 
     def test_bridge_exports(self):
         sys.path.insert(0, BRIDGE)
@@ -238,6 +250,17 @@ class BridgeTest(unittest.TestCase):
 
     def test_every_call_back_into_kotlin(self):
         report(self, callback_problems(self.kotlin, self.python))
+
+    def test_shared_files_call_the_page(self):
+        """app/ 里两端共用的文件，在手机上拿着 PageFetcher（douyin_posts.phone）叫它：名字、参数个数也要对"""
+        methods, n = Kt(self.kotlin['PageFetcher.kt']).methods('PageFetcher'), 0
+        for file, who in (('douyin_posts.py', ('phone', 'self.tab', 'tab')), ('douyin_comments.py', ('self.phone', 'douyin_posts.phone'))):
+            for x in ast.walk(ast.parse(read(APP, file))):
+                if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and ast.unparse(x.func.value) in who:
+                    n += 1
+                    self.assertIn(x.func.attr, methods, file)
+                    self.assertIn(len(x.args), methods[x.func.attr], f'{file} 里的 {ast.unparse(x)[:80]}')
+        self.assertEqual(n, 7, '叫它的写法变了，上面的查法要跟着改')
 
     def test_catches_a_deleted_bridge_function(self):
         """真的查得出来：桥里少一个函数、多一个必填的参数、Kotlin 少给一个参数"""
@@ -418,7 +441,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual('session_expired', spec['failure']['code'])
 
     def test_engine_side(self):
-        want = {'openShare': {'link', 'pwd'}, 'tgOpen': {'url'}, 'shutdown': set(), 'cancel': {'request'}, 'removeMany': {'ids', 'deleteFile'}}
+        want = {'openShare': {'link', 'pwd'}, 'tgDialogs': {'kind'}, 'tgOpen': {'url', 'token'}, 'shutdown': set(), 'cancel': {'request'}, 'removeMany': {'ids', 'deleteFile'}}
         self.assertEqual(want, {k: self.methods.get(k) for k in want})
         inline = set(re.findall(r'"(\w+)":\s*\{inline: true,', read(ENGINE)))
         self.assertTrue({'cancel', 'pause', 'resume', 'listTasks'} <= inline <= set(self.methods))
@@ -464,12 +487,19 @@ class EngineTest(unittest.TestCase):
 
 # 没带上，但只在电脑上走得到的：哪个函数里 → 用到谁
 PC_ONLY = {
+    ('douyin_posts._Page.__init__', 'webpage'),  # 手机上的同一页由 PageFetcher 管理
+    ('douyin_comments.fetch', 'webpage'),        # 作品网页也是
+    ('douyin_comments._open', 'webpage'),
+    ('douyin_comments._ffmpeg_jpg', 'ffmpeg_runner'),    # 手机用系统自带的解码（PageFetcher.toJpeg）
+    ('browser.Browser.__init__', 'stdio'),   # 安卓用系统 WebView，不启动电脑版浏览器
+    ('browser.open_plain', 'stdio'),
     ('danmaku._work_dir', 'render_files'),   # 手机自己烧录弹幕
     ('danmaku.burn', 'render_files'),
     ('danmaku.burn', 'ffmpeg_runner'),
     ('core/errors.site_cookies_fresh', 'site_login'),                    # 前面先判断了是不是 Windows
     ('core/errors.site_logged_in', 'site_login'),
     ('core/manager.DownloadManager._build_opts', 'ffdl'),                 # DownloadManager 是电脑版的下载队列，手机用 android_bridge.download
+    ('core/manager._cover_optional', 'ffmpeg_runner'),                    # 只有上面这个队列会叫它
     ('core/manager.DownloadManager._embed_subs', 'proc_job'),
     ('core/manager.DownloadManager._make_gif', 'gif'),
     ('core/manager.DownloadManager._extract_audio', 'ffmpeg_runner'),  # 手机由 Muxer 取音轨
@@ -575,7 +605,7 @@ class CoreLayoutTest(unittest.TestCase):
         task_store._snapshot([a])
         self.assertIs(a._slim_info[0], video.info)
         self.assertFalse(hasattr(b, '_slim_info'))
-        self.assertEqual(set(vars(a)) | {'_slot', '_last_emit', '_new_gallery_dir'}, fields)
+        self.assertEqual(set(vars(a)) | {'_slot', '_last_emit'}, fields)
         self.assertIs(task.__eq__, object.__eq__)
         self.assertIs(task.__repr__, object.__repr__)
         self.assertEqual((a.id + 1, 7, False, True), (b.id, b.total, b.save_cover, b._settled.is_set()))
@@ -665,7 +695,9 @@ class PrivateLinkTest(unittest.TestCase):
 class LinkRuleTest(unittest.TestCase):
     """哪些链接交给网盘引擎、交给 Telegram，两端各有一份正则，要一字不差。只改了一边，同一条链接在另一边会被当成网页去解析"""
     RULES = [('pan.py', '_PAN_URL_RE', 'PanModel.kt', 'PAN_URL'), ('pan.py', '_PAN_TEXT_RE', 'PanModel.kt', 'PAN_TEXT'),
-             ('tg.py', '_TG_URL_RE', 'TgModel.kt', 'TG_URL'), ('tg.py', '_TG_TEXT_RE', 'TgModel.kt', 'TG_TEXT')]
+             ('tg.py', '_TG_URL_RE', 'TgModel.kt', 'TG_URL'), ('tg.py', '_TG_TEXT_RE', 'TgModel.kt', 'TG_TEXT'),
+             ('comments.py', '_BILI', 'CommentUi.kt', 'BILI_RE'), ('comments.py', '_YT_ID', 'CommentUi.kt', 'YT_RE'),
+             ('comments.py', '_DY', 'CommentUi.kt', 'DY_RE')]
 
     def test_same_on_both_sides(self):
         for py, a, kt, b in self.RULES:
@@ -1036,7 +1068,7 @@ class VersionTest(unittest.TestCase):
             top = app_update.parse_notes(read(path), platform)[0]
             self.assertEqual('', top['title'], '「## 更新内容」下面先写署名和镜像地址，再分「### 新功能」这些组')
             self.assertEqual(2, len(top['items']), top['items'])
-            self.assertRegex(top['items'][0], r'^本次更新(?:主要)?由.+完成(?:，.+收尾)?$')
+            self.assertRegex(top['items'][0], r'^本次更新(?:(?:主要)?由.+完成(?:，.+收尾)?|全程使用.+(?:模式|完成))$')
             self.assertTrue(top['items'][1].endswith(f'：{app_update.MIRROR}LinkDownloader-{self.version}-{tail}'), top['items'][1])
 
 

@@ -17,7 +17,7 @@ from app.help_guide import anchor  # noqa: E402
 SAME = ('使用条款与免责声明', '权利人联系', '许可证')      # 用户说过一字不改
 # 机主明确同意过的改动：线上还是旧写法时，先按这里换成新写法再比。发布后线上已是新写法，这一条不再起作用，可以删。
 # 2026-12-18：随包的 FFmpeg 是 GPL 构建，原来写的「LGPL / GPL」不准确。
-APPROVED = (('FFmpeg（LGPL / GPL）', 'FFmpeg（GPL-3.0，仅电脑版随包）'),)
+APPROVED = (('FFmpeg（GPL-3.0，仅电脑版随包）', 'FFmpeg（电脑版随包的是 GPL-3.0，安卓版随包的是 LGPL-2.1）'),)
 ROBOT = {'https://claude.ai'}          # 不让脚本打开（403），浏览器里是好的
 OLD = r'\d\.\d(?:\.\d)? 起[）)，。、：]|（\d\.\d 起|别用 Edge|不要用 Edge|赞助'      # 不该再有的说法
 bad = []

@@ -1879,6 +1879,17 @@ class Dialog(Overlay):
             super().keyPressEvent(e)
 
 
+class Modal(QDialog):
+    """单独一个窗口的弹窗，用 exec() 打开，关掉就删，结果从 self.xxx 里读。
+    QDialog 自己不删：关掉的会一直留在主窗口下面，没停的定时器、没回来的请求也还在对着它跑。"""
+
+    def exec(self):
+        try:
+            return super().exec()
+        finally:
+            self.deleteLater()
+
+
 def _host_of(w):
     """对话框盖在哪个控件上：主窗口的中间区域。"""
     win = w.window() if w is not None else None

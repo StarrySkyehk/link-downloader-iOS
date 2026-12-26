@@ -43,6 +43,15 @@ def tidy_live(info, ydl=None):
     return info
 
 
+def secure_covers(info):
+    """B站给的封面地址有的是 http 开头：没加密的图在有的网络里会被换成网页、广告，下下来打不开。它的图片服务器都支持 https"""
+    for x in (info, *(info.get('entries') or ())):
+        for d, key in ((x, 'thumbnail'), *((t, 'url') for t in (x or {}).get('thumbnails') or ())):
+            if d and re.match(r'http://[\w.-]+\.hdslb\.com/', d.get(key) or ''):
+                d[key] = 'https' + d[key][4:]
+    return info
+
+
 def name_hls_audio(ydl, info):
     """HLS 把声音单独放时，yt-dlp 给的声音没写编码。有的网站放了好几条（普通的 AAC，加上杜比 AC-3、E-AC-3），选错了手机上合并不了。
     主播放列表里其实写着：每个清晰度配哪一组声音、那一组是什么编码（CODECS）。读出来补上（有写明编码的声音时不用多读这一次）"""
@@ -149,9 +158,10 @@ def _extract(opts, url, cookies, log):
             if explain.page_kind(url) and not any(ie.suitable(url) for key, ie in ydl._ies.items() if key != 'Generic'):
                 raise core.yt().DownloadError(f'Unsupported URL: {url}')
             try:
-                return one_list(tidy_live(name_hls_audio(ydl, ydl.sanitize_info(ydl.extract_info(url, download=False))), ydl))
+                info = name_hls_audio(ydl, ydl.sanitize_info(ydl.extract_info(url, download=False)))
+                return one_list(tidy_live(secure_covers(info), ydl))
             except Exception as e:
-                if had and not core.friendly_error(e, url)[0].startswith('网络连接失败'):
+                if had and '抖音主页' not in str(e) and not core.friendly_error(e, url)[0].startswith('网络连接失败'):
                     state['dead'] = login_check.dead_login(url, ydl, had, str(e), log)
                 raise
 

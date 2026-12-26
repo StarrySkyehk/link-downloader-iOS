@@ -61,7 +61,7 @@ func tgKindIcon(_ kind: String, _ name: String) -> String {
     switch kind {
     case "video", "round": return "film"
     case "audio", "voice": return "music"
-    case "photo": return "image"
+    case "photo", "animation": return "image"
     case "post": return "file_text"
     default: return fileIcon(name)
     }
@@ -129,6 +129,7 @@ final class TgShare: ObservableObject, Identifiable {
     let id: String = UUID().uuidString
     let detected: [String: Any]
     let url: String
+    let token: String
 
     @Published var state: String = "opening" // opening, login, list, error
     @Published var session: String = ""
@@ -156,12 +157,13 @@ final class TgShare: ObservableObject, Identifiable {
         self.detected = detected
         let rawUrl = (detected["url"] as? String) ?? (detected["raw"] as? String) ?? ""
         self.url = rawUrl
+        self.token = (detected["token"] as? String) ?? ""
         self.username = (detected["username"] as? String) ?? ""
         self.channelId = (detected["channel"] as? NSNumber)?.int64Value ?? 0
         let isSaved = ((detected["saved"] as? Bool) ?? false) || rawUrl == TG_SAVED_URL
-        self.peerKind = isSaved ? "saved" : ((detected["kind"] as? String) ?? "channel")
+        self.peerKind = isSaved ? "saved" : ((detected["kind"] as? String) ?? (token.isEmpty ? "channel" : "user"))
         let t = (detected["title"] as? String) ?? ""
-        self.title = !t.isEmpty ? t : (isSaved ? "Saved Messages" : (username.isEmpty ? rawUrl : "@\(username)"))
+        self.title = !t.isEmpty ? t : (isSaved ? "Saved Messages" : (username.isEmpty ? (token.isEmpty ? rawUrl : "私聊") : "@\(username)"))
     }
 
     func visible() -> [TgItem] {
@@ -211,10 +213,14 @@ final class TgLogin: ObservableObject, Identifiable {
 @MainActor
 final class TgPicker: ObservableObject, Identifiable {
     let id: String = UUID().uuidString
+    @Published var tab: String = "group" // "group" | "private"
     @Published var search: String = ""
     @Published var dialogs: [[String: Any]]?
+    @Published var privateDialogs: [[String: Any]]?
     @Published var checked: Set<String> = []
+    @Published var checkedPrivate: Set<String> = []
     @Published var error: String = ""
+    @Published var privateError: String = ""
 }
 
 @MainActor
@@ -265,6 +271,18 @@ final class TgModel: ObservableObject {
             }
         }
 
+        let prevAuthLost = eng.onTgAuthLost
+        eng.onTgAuthLost = { [weak self] in
+            prevAuthLost?()
+            Task { @MainActor in
+                guard let self else { return }
+                self.picker = nil
+                self.shares.filter { $0.peerKind == "user" }.forEach { self.remove($0) }
+                self.refreshStatus()
+                self.vm?.toast("Telegram 登录已失效，已清理对话列表")
+            }
+        }
+
         if eng.alive {
             onEngineReady()
         }
@@ -287,9 +305,11 @@ final class TgModel: ObservableObject {
     func addLinks(_ list: [[String: Any]]) -> Int {
         var n = 0
         for d in list {
+            let tok = (d["token"] as? String) ?? ""
             let url = (d["url"] as? String) ?? (d["raw"] as? String) ?? ""
-            if url.isEmpty { continue }
-            if shares.contains(where: { $0.url == url }) { continue }
+            if tok.isEmpty && url.isEmpty { continue }
+            if !tok.isEmpty && shares.contains(where: { $0.token == tok }) { continue }
+            if tok.isEmpty && shares.contains(where: { $0.token.isEmpty && $0.url == url }) { continue }
             let s = TgShare(detected: d)
             shares.insert(s, at: 0)
             n += 1
@@ -311,7 +331,8 @@ final class TgModel: ObservableObject {
         s.scans.removeAll()
         s.byId.removeAll()
 
-        s.reqId = PanEngine.shared.call("tgOpen", params: ["url": s.url]) { [weak self, weak s] res, err in
+        let openParams: [String: Any] = s.token.isEmpty ? ["url": s.url] : ["token": s.token]
+        s.reqId = PanEngine.shared.call("tgOpen", params: openParams) { [weak self, weak s] res, err in
             guard let self, let s else { return }
             s.reqId = 0
             if !err.isEmpty {
@@ -542,7 +563,7 @@ final class TgModel: ObservableObject {
                 ts: nowMs,
                 state: "active"
             )
-            if self.vm?.cloud.wanted == true {
+            if self.vm?.cloud.wanted == true && s.token.isEmpty && s.peerKind != "user" {
                 self.vm?.cloud.flagBatch(batch.id)
             }
             self.vm?.pan.addBatch(batch)
@@ -834,11 +855,28 @@ final class TgModel: ObservableObject {
         }
     }
 
+    func loadPrivateDialogs(_ p: TgPicker) {
+        guard p.privateDialogs == nil else { return }
+        p.privateError = ""
+        _ = PanEngine.shared.call("tgDialogs", params: ["kind": "private"]) { [weak self, weak p] res, err in
+            guard let self, let p, self.picker === p else { return }
+            guard err.isEmpty, let arr = res as? [[String: Any]] else {
+                p.privateError = "读取失败：\(err)"
+                return
+            }
+            p.privateDialogs = arr
+        }
+    }
+
     func openPicked(_ p: TgPicker) {
         let urls = Array(p.checked)
+        let privateTokens = Array(p.checkedPrivate)
+        let privateMap: [String: [String: Any]] = (p.privateDialogs ?? []).reduce(into: [:]) { acc, d in
+            if let tok = d["token"] as? String, !tok.isEmpty { acc[tok] = d }
+        }
         picker = nil
-        guard !urls.isEmpty else { return }
-        let links: [[String: Any]] = urls.map { u in
+        guard !urls.isEmpty || !privateTokens.isEmpty else { return }
+        var links: [[String: Any]] = urls.map { u in
             var o: [String: Any] = ["url": u]
             if let range = u.range(of: #"https://t\.me/c/(\d+)"#, options: .regularExpression) {
                 let sub = String(u[range]).replacingOccurrences(of: "https://t.me/c/", with: "")
@@ -848,6 +886,15 @@ final class TgModel: ObservableObject {
                 o["username"] = user
             }
             return o
+        }
+        for tok in privateTokens {
+            let d = privateMap[tok] ?? [:]
+            links.append([
+                "token": tok,
+                "kind": (d["kind"] as? String) ?? "user",
+                "title": (d["title"] as? String) ?? "私聊",
+                "username": (d["username"] as? String) ?? "",
+            ])
         }
         vm?.openTelegramLinks(links)
     }

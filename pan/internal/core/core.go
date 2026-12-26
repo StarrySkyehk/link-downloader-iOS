@@ -28,6 +28,8 @@ import (
 	"pandl/internal/provider/quark"
 	"pandl/internal/provider/telegram"
 	"pandl/internal/provider/torrent"
+	"pandl/internal/provider/uc"
+	"pandl/internal/provider/xunlei"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -92,6 +94,7 @@ type Core struct {
 	stagers      map[string]stager
 	// Telegram 是 Telegram 频道 / 群组的解析和登录（下载走同一个队列）。
 	Telegram *telegram.Manager
+	Xunlei   *xunlei.Provider
 	torrents *torrent.Manager // 磁力链接 / BT 种子
 
 	dataDir string
@@ -177,11 +180,13 @@ func New(opts Options) (*Core, error) {
 	c.torrents = torrent.New(opts.DataDir, q.Client())
 	pk := pikpak.New(api, accounts)
 	c.pikpak = pk
+	web, _ := opts.Events.(xunlei.WebSink)
+	c.Xunlei = xunlei.New(accounts, web, opts.Protector)
 	for _, p := range []share.Provider{mega.New(api), baidu.New(api, accounts), quark.New(api, accounts), pan123.New(api, accounts),
-		pk, torrent.NewProvider(c.torrents)} {
+		uc.New(api, accounts), c.Xunlei, pk, torrent.NewProvider(c.torrents)} {
 		c.providers[p.ID()] = p
 	}
-	for _, l := range []account.Loginer{pan123.NewLoginer(api), baidu.NewLoginer(api), quark.NewLoginer(api), pk.Loginer()} {
+	for _, l := range []account.Loginer{pan123.NewLoginer(api), baidu.NewLoginer(api), quark.NewLoginer(api), uc.NewLoginer(api), c.Xunlei, pk.Loginer()} {
 		c.loginers[l.Provider()] = l
 		c.asking[l.Provider()] = &sync.Mutex{}
 	}
@@ -191,6 +196,8 @@ func New(opts Options) (*Core, error) {
 	bd, qk := baidu.NewResolver(api, accounts), quark.NewResolver(api, accounts)
 	q.Register(share.Baidu, bd)
 	q.Register(share.Quark, qk)
+	q.Register(share.UC, uc.NewResolver(api, accounts))
+	q.Register(share.Xunlei, c.Xunlei)
 	q.Register(share.PikPak, pk.Resolver())
 	c.stagers = map[string]stager{share.Baidu: bd, share.Quark: qk} // PikPak 的临时文件下完进回收站，不会腾出空间
 	q.Register(share.Torrent, torrent.NewResolver(c.torrents))

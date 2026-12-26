@@ -1,7 +1,9 @@
 """几份离线测试共用的小工具（自己不是测试）。"""
 import atexit
+import contextlib
 import functools
 import importlib.util
+import ntpath
 import os
 import re
 import shutil
@@ -9,13 +11,15 @@ import sys
 import tempfile
 import traceback
 import unittest
+from unittest import mock
 
 if os.environ.get('VD_BARE'):
     # 装作没装这些：GitHub 上有一项（Linux）只装了解析用的。用到它们又没写 @needs 的测试，在这里先露馅（release_check.py 会这样跑一遍）
     sys.modules.update(dict.fromkeys(('PySide6', 'shiboken6', 'zxingcpp', 'segno', 'PyInstaller', 'fontTools')))
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROGRAMS = {'ffmpeg': os.path.join(ROOT, 'ffmpeg', 'ffmpeg.exe'), 'node': shutil.which('node') or r'D:\AI\nodejs\node.exe'}
+EXE = '.exe' if os.name == 'nt' else ''      # 和 app/config.py 的 exe_name 一样（这里还不能导入 app）
+PROGRAMS = {'ffmpeg': os.path.join(ROOT, 'ffmpeg', 'ffmpeg' + EXE), 'node': shutil.which('node') or r'D:\AI\nodejs\node.exe'}
 BRIDGE = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'python')       # 手机版的 Python（android_bridge、cloud_bridge）
 _box = None
 
@@ -52,12 +56,42 @@ def needs_program(name):
     """要用到 ffmpeg、node 的测试（在哪见 PROGRAMS），没有就跳过。发布前检查（VD_FULL）里少了就算没过，除非说好了没有（VD_WITHOUT）"""
     paths = [PROGRAMS[name]]
     if name == 'ffmpeg':
-        paths.append(os.path.join(ROOT, 'ffmpeg', 'ffprobe.exe'))
+        paths.append(os.path.join(ROOT, 'ffmpeg', 'ffprobe' + EXE))
     missing = [p for p in paths if not os.path.isfile(p)]
     have = not missing
     if not have and os.environ.get('VD_FULL') and os.environ.get('VD_WITHOUT') != name:
         raise FileNotFoundError('没有 ' + '、'.join(missing))
     return unittest.skipUnless(have, f'没有 {name}')
+
+
+@contextlib.contextmanager
+def unplugged(home, code=0):
+    """装作 home 是没插的盘、没连上的网络盘：进不去，也建不出来。
+    code：盘在、只是打不开时 Windows 回的错误码（没联网的 NAS 1231，没解锁的 BitLocker 盘 -2144272384），只有 Windows 上有用"""
+    home, real = str(home), getattr(ntpath, '_getfinalpathname', None)
+
+    def ask(path):
+        if home in path:
+            raise OSError(22, '打不开', path, code)
+        return real(path)
+    os.rename(home, home + '.away')
+    open(home, 'w').close()             # 占住名字
+    try:
+        with mock.patch.object(ntpath, '_getfinalpathname', ask) if real and code else contextlib.nullcontext():
+            yield
+    finally:
+        os.remove(home)
+        os.rename(home + '.away', home)
+
+
+def net_drive(home, real):
+    """装作 home 是映射的网络盘 Z:，连上以后真实位置是 real（没连上用 unplugged(home)，问到的还是 home 自己）"""
+    os.makedirs(real)
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(str(real), str(home))
+    else:
+        os.symlink(real, home)
 
 
 def known_bug(item, looks):

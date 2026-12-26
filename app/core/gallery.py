@@ -1,7 +1,8 @@
 """图文资源与文件下载。"""
 import os
 import re
-from .. import core
+import time
+from .. import core, fastdl
 
 
 def gallery_items(info):
@@ -100,6 +101,21 @@ def existing_variant(path, video=False):
     return ''
 
 
+def _put(tmp, dest, should_stop):
+    """改成正式的文件名。Windows 上常被杀毒软件，或者同一篇图文的另一个任务短暂占着：等一会儿再试，和下视频时一样"""
+    for wait in (*(core._FILE_RETRY_WAIT if os.name == 'nt' else ()), None):
+        try:
+            return os.replace(tmp, dest)
+        except PermissionError:
+            if wait is None:
+                raise
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            if should_stop and should_stop():
+                raise core._Stopped()
+            time.sleep(0.05)
+
+
 def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=256 * 1024):
     """下载一个小文件（图片 / 实况视频）：先写 dest.part，下完改名。地址依次试，网站返回网页（不是图片 / 视频）也算失败。
     扩展名和文件真实格式不符时按真实格式改名。on_bytes(增加的字节数)：失败时会把这个地址已经报过的字节数减回去。
@@ -139,19 +155,21 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
             cur = os.path.splitext(dest)[1].lstrip('.').lower().replace('jpeg', 'jpg')
             if real and real != cur:
                 dest = f'{os.path.splitext(dest)[0]}.{real}'
-            os.replace(tmp, dest)
+            _put(tmp, dest, should_stop)
             return n, dest
-        except core._Stopped:
+        except (core._Stopped, fastdl.Cancelled):
             if getattr(ydl, "vd_gallery_files", False) is True:
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
-            raise
+            raise core._Stopped() from None
         except Exception as e:  # noqa: BLE001 - 换下一个地址
             last = e
             if n and on_bytes:
                 on_bytes(-n)
+            if isinstance(e, PermissionError):      # 存不进去，换个地址也没用
+                break
     try:
         os.remove(tmp)
     except OSError:

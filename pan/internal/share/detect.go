@@ -20,7 +20,7 @@ type DetectResult struct {
 
 // 候选链接：带 http(s) 的任意链接，或省略了 https:// 的常见网盘链接。
 // 遇到空白、引号和中文标点就结束（中文字符本身不结束，因为直链里可能有中文文件名）。
-var candRe = regexp.MustCompile(`(?i)(?:https?://|\b(?:pan\.baidu\.com|yun\.baidu\.com|pan\.quark\.cn|mega\.nz|mega\.co\.nz|mypikpak\.(?:com|net))/)[^\s"'<>，。；！？、（）【】《》「」]+`)
+var candRe = regexp.MustCompile(`(?i)(?:https?://|\b(?:pan\.baidu\.com|yun\.baidu\.com|pan\.quark\.cn|drive\.uc\.cn|pan\.xunlei\.com|mega\.nz|mega\.co\.nz|mypikpak\.(?:com|net))/)[^\s"'<>，。；！？、（）【】《》「」]+`)
 
 // 提取码：如 “提取码: abcd”“密码：1234”“提取码【abcd】”“提取码是 abcd”“?pwd=xxxx” 以外写在文字里的形式。
 var codeRe = regexp.MustCompile(`(?i)(提取码|提取碼|访问码|訪問碼|密码|密碼|passcode|pwd|code)\s*(?:为|為|是)?\s*[:：=]?\s*[【\[（(「『“"]?\s*([A-Za-z0-9]{4,8})\b`)
@@ -64,9 +64,12 @@ func findCodes(s string) []string {
 var megaKeyRe = regexp.MustCompile(`(?i)(?:密钥|解密密钥|key)\s*[:：=]?\s*#?([A-Za-z0-9_-]{22,43})\b`)
 
 var (
-	baiduRe     = regexp.MustCompile(`(?i)^https?://(?:pan|yun)\.baidu\.com/(?:p/)?s/(1[A-Za-z0-9_-]+)`) // /p/s/：分享二维码、新版 App 分享出来的格式
+	// /p/s/：分享二维码、新版 App 分享出来的格式。编号多是 1 开头，也有别的；别的至少 6 位才算，/s/9/…、/s/help 这类网页不是分享
+	baiduRe     = regexp.MustCompile(`(?i)^https?://(?:pan|yun)\.baidu\.com/(?:p/)?s/(1[A-Za-z0-9_-]+|[A-Za-z0-9_-]{6,})`)
 	baiduInitRe = regexp.MustCompile(`(?i)^https?://(?:pan|yun)\.baidu\.com/(?:share|wap)/init\?(?:[^#]*&)?surl=([A-Za-z0-9_-]+)`)
 	quarkRe     = regexp.MustCompile(`(?i)^https?://pan\.quark\.cn/s/([A-Za-z0-9]+)`)
+	ucRe        = regexp.MustCompile(`(?i)^https?://drive\.uc\.cn/s/([A-Za-z0-9_-]{6,})`)
+	xunleiRe    = regexp.MustCompile(`(?i)^https?://pan\.xunlei\.com/s/([A-Za-z0-9_-]{6,})`)
 	pan123Re    = regexp.MustCompile(`(?i)^https?://(?:www\.)?(?:123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com)/s/([A-Za-z0-9_-]+)`)
 	pan123NewRe = regexp.MustCompile(`(?i)^https?://\d+\.share\.123pan\.cn/123pan/([A-Za-z0-9_-]+)`)
 	megaRe      = regexp.MustCompile(`(?i)^https?://mega\.(?:nz|co\.nz|io)/(file|folder)/([A-Za-z0-9_-]{8})(?:#([A-Za-z0-9_-]+))?(?:/(file|folder)/([A-Za-z0-9_-]{8}))?`)
@@ -79,7 +82,7 @@ var (
 	btmhRe        = regexp.MustCompile(`(?i)xt=urn:btmh:1220([0-9a-f]{64})(?:[^0-9a-f]|$)`) // v2 种子（SHA-256）
 	torrentURLRe  = regexp.MustCompile(`(?i)^https?://[^?#]+\.torrent(?:[?#]|$)`)
 	torrentPathRe = regexp.MustCompile(`(?im)^[ \t]*["']?((?:[A-Za-z]:[\\/]|/|file:///)[^"'\r\n]*?\.torrent)["']?[ \t]*$`)
-	diskHostRe    = regexp.MustCompile(`(?i)^https?://([a-z0-9-]+\.)*(baidu\.com|quark\.cn|123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com|mega\.nz|mega\.co\.nz|mega\.io|mypikpak\.com|mypikpak\.net)(:\d+)?(/|$)`)
+	diskHostRe    = regexp.MustCompile(`(?i)^https?://([a-z0-9-]+\.)*(baidu\.com|quark\.cn|drive\.uc\.cn|pan\.xunlei\.com|123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com|mega\.nz|mega\.co\.nz|mega\.io|mypikpak\.com|mypikpak\.net)(:\d+)?(/|$)`)
 )
 
 // Detect 从任意文字（例如整段分享文案）里找出所有链接和对应的提取码。
@@ -225,6 +228,14 @@ func matchShare(raw string) (Link, int, bool) {
 	if m := quarkRe.FindStringSubmatchIndex(raw); m != nil {
 		id := raw[m[2]:m[3]]
 		return Link{Provider: Quark, ID: id, URL: "https://pan.quark.cn/s/" + id, Pwd: pwd}, m[1], true
+	}
+	if m := ucRe.FindStringSubmatchIndex(raw); m != nil {
+		id := raw[m[2]:m[3]]
+		return Link{Provider: UC, ID: id, URL: "https://drive.uc.cn/s/" + id, Pwd: pwd}, m[1], true
+	}
+	if m := xunleiRe.FindStringSubmatchIndex(raw); m != nil {
+		id := raw[m[2]:m[3]]
+		return Link{Provider: Xunlei, ID: id, URL: "https://pan.xunlei.com/s/" + id, Pwd: pwd}, m[1], true
 	}
 	for _, re := range []*regexp.Regexp{pan123Re, pan123NewRe} {
 		if m := re.FindStringSubmatchIndex(raw); m != nil {

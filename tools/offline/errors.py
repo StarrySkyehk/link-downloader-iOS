@@ -46,6 +46,22 @@ class FriendlyErrorTest(unittest.TestCase):
         raw = 'ERROR: [twitter] 123: Unable to download JSON metadata: <urlopen error [Errno 11001] getaddrinfo failed>'
         self.assertEqual(core.friendly_error(Exception(raw), 'https://twitter.com/a/status/123')[0], core.NEED_PROXY)
 
+    def test_ffmpeg_failure_hints(self):
+        """合并、转换失败：说人话，说得出原因的说原因。原来卡片上只有一句英文「Preprocessing: Conversion failed!」"""
+        for raw, want in (('Preprocessing: Conversion failed!', '合并 / 转换没有成功'), ('Postprocessing: Conversion failed!', '合并 / 转换没有成功'),
+                          ('Postprocessing: Error opening output files: Permission denied', 'ffmpeg.exe 加进信任'),
+                          ('Postprocessing: Conversion failed!（No space left on device）', '磁盘空间不足')):
+            hint, kept = core.friendly_error(Exception('ERROR: ' + raw))
+            self.assertIn(want, hint)
+            self.assertEqual(kept, raw)
+        # 新版的 ffmpeg 在「_internal-版本」里，更新以后位置会变，要说清是哪一个
+        from app.core import errors
+        with mock.patch.object(errors, 'ffmpeg_dir', lambda: os.path.join(errors.ROOT, '_internal-9.9', 'ffmpeg')):
+            self.assertEqual(errors._ffmpeg(), os.path.join('_internal-9.9', 'ffmpeg', 'ffmpeg.exe'))
+        # 别的程序（杀毒软件检查刚写完的文件）只占一会儿的：先等一下再试
+        self.assertTrue(core.DownloadManager._LOCKED_RE.search('ERROR: Postprocessing: Conversion failed!（Permission denied）'))
+        self.assertFalse(core.DownloadManager._LOCKED_RE.search('ERROR: unable to open for writing: [Errno 13] Permission denied'))
+
     def test_extractor_chinese_message_is_used(self):
         raw = 'ERROR: [DouyinShare] 7311: 抖音未返回作品数据（可能已删除或设为私密）; please report this issue'
         self.assertEqual(core.friendly_error(Exception(raw))[0], '抖音未返回作品数据（可能已删除或设为私密）')
@@ -99,7 +115,7 @@ class ExplainTest(unittest.TestCase):
         for url, kind in (('https://x.com/', 'home'), ('https://x.com/home', 'home'), ('https://twitter.com/elonmusk', 'user'), ('https://x.com/elonmusk/media', 'user'),
                           ('https://x.com/a/status/1', ''), ('https://x.com/i/status/1', ''), ('https://x.com/i/broadcasts/1abc', ''), ('https://www.douyin.com/', 'home'),
                           ('https://www.douyin.com/?recommend=1', 'home'), ('https://www.douyin.com/jingxuan?modal_id=123', ''), ('https://www.douyin.com/user/MS4?modal_id=7', ''),
-                          ('https://www.douyin.com/user/MS4', 'user'), ('https://www.douyin.com/video/1', ''), ('https://v.douyin.com/abc/', ''),
+                          ('https://www.douyin.com/user/MS4', ''), ('https://www.douyin.com/video/1', ''), ('https://v.douyin.com/abc/', ''),
                           ('https://www.instagram.com/instagram/', 'user'), ('https://www.instagram.com/p/C0/', ''), ('https://www.instagram.com/reel/C0/', ''),
                           ('https://www.xiaohongshu.com/explore', 'home'), ('https://www.xiaohongshu.com/explore/65f0', ''), ('https://www.bilibili.com/', 'home'),
                           ('https://space.bilibili.com/1', ''), ('https://www.bilibili.com/video/BV1', ''), ('https://weibo.com/u/1', 'user'), ('https://weibo.com/tv/show/1', ''),
@@ -111,6 +127,52 @@ class ExplainTest(unittest.TestCase):
         self.assertEqual(self.why('https://abc.com/v/1', 'Unsupported URL: https://abc.com/v/1').act, e.SNIFF)       # 别的网站照旧去网页里找
         self.assertTrue(self.why('https://www.instagram.com/instagram/', '[instagram:user] instagram: Unable to extract data; please report this issue on').dead)
 
+    def test_dead_share_link(self):
+        """分享短链失效了，网站转到自己的首页：直说打不开。以前说「暂不支持」，再去首页上把随便一个推荐的当成结果"""
+        from app import explain as e
+        for url, raw in (('https://vm.tiktok.com/ZM1/', 'Unsupported URL: https://www.tiktok.com/?_r=1'), ('https://www.tiktok.com/t/ZM1/', 'Unsupported URL: https://www.tiktok.com/'),
+                         ('https://www.reddit.com/r/videos/s/abc', 'Unsupported URL: https://www.reddit.com/r/videos/'), ('https://b23.tv/abc', '[bilibili:share] ' + e.DEAD_SHARE),
+                         *((u, 'Unsupported URL: https://www.tiktok.com/') for u in ('https://vt.tiktok.com/ZS1/', 'https://lite.tiktok.com/t/ZM1/', 'https://m.tiktok.com/v/1.html')),
+                         *((f'https://www.reddit.com/{p}', 'Unsupported URL: https://www.reddit.com/') for p in ('u/a/s/abc', 'user/a/s/abc', 'video/abc', 'r/a/s/abc')),
+                         ('https://reddit.com/r/a/s/abc', 'Unsupported URL: https://www.reddit.com/r/a/'), ('https://www.reddit.com/u/a/s/abc', 'Unsupported URL: https://www.reddit.com/user/a/')):
+            w = self.why(url, raw)
+            self.assertEqual((w.head, w.act, w.dead), ('这条分享链接打不开', '', True), url)
+            self.assertIn('重新复制', w.body)
+        # 原地不动的，可能是要登录、要验证；不是分享短链的，首页上也可能真有视频
+        for url, to in (('https://www.instagram.com/share/reel/abc', 'https://www.instagram.com/share/reel/abc/'), ('https://www.reddit.com/r/a/s/abc', 'https://www.reddit.com/r/a/s/abc'),
+                        ('https://www.reddit.com/r/ab/s/abc', 'https://www.reddit.com/r/a/'), ('https://abc.com/v/1', 'https://abc.com/')):
+            self.assertEqual(self.why(url, f'Unsupported URL: {to}').act, e.SNIFF, url)
+        for page in ('login', 'suspended'):
+            w = self.why('https://www.instagram.com/share/reel/abc', f'Unsupported URL: https://www.instagram.com/accounts/{page}/?next=x')
+            self.assertEqual((w.act, w.site), (e.LOGIN, 'instagram.com'), page)
+        # 转到个人主页的，和直接粘贴主页一样：不给「重试」「从网页里找视频」
+        home = e.wrong_page('https://www.kuaishou.com/profile/3x')
+        self.assertEqual(self.why('https://v.kuaishou.com/abc', f'[kuaishou:share] {home.head}：{home.body}'), home)
+
+    def test_bilibili_refuses(self):
+        """B站 限制访问：多半是代理节点用的人太多，关掉代理就好。别的网站不这么说"""
+        raw = '[BiliBili] 1xx: Unable to download webpage: HTTP Error 412: Precondition Failed'
+        for url, phone, word in (('https://b23.tv/abc', False, '开着代理的话，先关掉再试'), ('https://www.bilibili.com/video/BV1', True, '开着 VPN 的话，先关掉再试')):
+            self.assertIn(word, self.why(url, raw, phone=phone).body)
+        self.assertNotIn('关掉', self.why('https://abc.com/v/1', raw).body)
+
+    def test_bilibili_gives_nothing(self):
+        """番剧、课程下架了，B站 明说「没有」，内核没有认出来，报的错像是网站改版了：说清楚，也不叫人去更新内核。
+        整季的只看得出网页里没有数据，真改版了也是这句话：有新内核还是让人试试"""
+        from app import explain as e
+        oops = 'An extractor error has occurred. (caused by KeyError({})); please report this issue on'
+        for url, raw, old in (('https://b23.tv/ep101', '101: ' + oops.format("'result'"), False), ('https://www.bilibili.com/cheese/play/ep101', '101: ' + oops.format("'data'"), False),
+                              ('https://www.bilibili.com/bangumi/play/ss5', '[BiliBiliBangumiSeason] 5: Unable to extract info; please report this issue on', True),
+                              ('https://www.bilibili.com/bangumi/media/md7', '[BiliBiliBangumiMedia] 7: Unable to extract initial_state; please report this issue on', True)):
+            w = self.why(url, raw)
+            self.assertEqual((w.head, w.act, w.dead, e.outdated(w, raw)), (e.NOT_GIVEN, '', False, old), url)
+            self.assertIn('重试', w.body)
+        for url, raw in (('https://abc.com/v/1', '1: ' + oops.format("'result'")), ('https://www.bilibili.com/video/BV1xx411c7mD', '1: ' + oops.format("'videoData'"))):         # 别的网站、网页真的变了：照旧
+            w = self.why(url, raw)
+            self.assertNotEqual(w.head, e.NOT_GIVEN)
+            self.assertTrue(e.outdated(w, raw))
+        self.assertFalse(e.outdated(e.Why('x', dead=True), raw))
+
     def test_wrong_page_is_not_parsed(self):
         """X 的个人主页里有时带着视频，通用解析器会随便抓一个出来，看着像解析成功：首页、个人主页不去解析，马上说复制错了。
         有专门解析器的（微博主页、YouTube 首页、B站 空间）照旧"""
@@ -120,12 +182,13 @@ class ExplainTest(unittest.TestCase):
         def offline(self, url, *a, **k):
             raise RuntimeError('联网了')
         with mock.patch.object(core.yt().YoutubeDL, 'extract_info', offline), mock.patch.object(core, 'folder_cookies', lambda: []):
-            for url in ('https://x.com/NASA', 'https://x.com/', 'https://twitter.com/elonmusk/media', 'https://www.douyin.com/', 'https://www.douyin.com/user/MS4',
+            for url in ('https://x.com/NASA', 'https://x.com/', 'https://twitter.com/elonmusk/media', 'https://www.douyin.com/',
                         'https://www.kuaishou.com/profile/3x', 'https://www.xiaohongshu.com/explore', 'https://www.xiaohongshu.com/user/profile/65f0', 'https://www.bilibili.com/'):
                 with self.assertRaisesRegex(Exception, 'Unsupported URL') as got:
                     core.extract(opts, url)
                 self.assertTrue(self.why(url, str(got.exception)).dead, url)
-            for url in ('https://x.com/a/status/1', 'https://weibo.com/u/2066652961', 'https://www.youtube.com/', 'https://space.bilibili.com/1', 'https://abc.com/'):
+            for url in ('https://x.com/a/status/1', 'https://weibo.com/u/2066652961', 'https://www.youtube.com/', 'https://space.bilibili.com/1', 'https://abc.com/',
+                        'https://www.douyin.com/user/MS4'):
                 with self.assertRaisesRegex(RuntimeError, '联网了'):
                     core.extract(opts, url)
 
@@ -178,6 +241,8 @@ class ExplainTest(unittest.TestCase):
         self.assertNotEqual(self.why(url, '[generic] 1: Unable to download webpage: HTTP Error 404: Not Found').act, e.SNIFF)
         self.assertNotEqual(self.why('https://www.tiktok.com/@a/video/1', '[TikTok] 1: HTTP Error 403: Forbidden').act, e.SNIFF)      # 有专门解析器的：不是这个问题
         msg, raw = core.friendly_error(Exception('[generic] 1: HTTP Error 403: Forbidden'), url)
+        self.assertIn('登录这个网站', msg)
+        self.assertEqual(core.friendly_error(Exception(raw), 'https://qishui.douyin.com/s/abc/')[0], '网站不让访问：过一会儿再重试')      # 汽水音乐没有登录的地方
         for phone in (False, True):
             with mock.patch.object(e, 'PHONE', phone):
                 w = e.explain(url, msg, raw, None, check=_login('none'), looked=True)
@@ -189,6 +254,20 @@ class ExplainTest(unittest.TestCase):
                 for title in ('', '海边日落 免费视频', 'Are We There Yet? (2005)', '验证胶囊'):
                     self.assertEqual(e.nothing_found(url, None, check=_login('none'), title=title).head, '这个网页里没有找到视频', title)
         self.assertEqual(g.help, help_guide.FAIL)
+
+    def test_secure_covers(self):
+        """B站的封面地址改成 https（没加密的在有的网络里会被换成网页）；合集里的每一集也改；别的网站不动"""
+        info = {'thumbnail': 'http://i0.hdslb.com/a.png', 'thumbnails': [{'url': 'http://i1.hdslb.com/b.jpg'}, {'id': '1'}],
+                'entries': [{'thumbnail': 'http://archive.biliimg.hdslb.com/c.png'}, None, {'thumbnail': 'http://example.com/hdslb.com/d.png'}]}
+        self.assertIs(core.secure_covers(info), info)
+        self.assertEqual((info['thumbnail'], info['thumbnails'][0]['url']), ('https://i0.hdslb.com/a.png', 'https://i1.hdslb.com/b.jpg'))
+        self.assertEqual([e and e['thumbnail'] for e in info['entries']],
+                         ['https://archive.biliimg.hdslb.com/c.png', None, 'http://example.com/hdslb.com/d.png'])
+        self.assertEqual(core.secure_covers({'id': 'a'}), {'id': 'a'})
+        # 解析的时候真的会走这一步
+        got = {'id': '1', 'title': 't', 'thumbnail': 'http://i0.hdslb.com/a.png'}
+        with mock.patch.object(core.yt().YoutubeDL, 'extract_info', lambda *_a, **_k: dict(got)), mock.patch.object(core, 'folder_cookies', lambda: []):
+            self.assertEqual(core.extract({'quiet': True}, 'https://www.bilibili.com/video/BV1')['thumbnail'], 'https://i0.hdslb.com/a.png')
 
     def test_channel_page(self):
         """YouTube 频道主页：视频、Shorts 各是一个列表，拆成一层才能在选集窗口里列出来（以前报「无法展开播放列表」）"""
@@ -395,6 +474,15 @@ class BotCheckTest(unittest.TestCase):
                     mock.patch.dict(b._infos, {'k': (info, [])}):
                 new = b._refresh_info('k', opt, types.SimpleNamespace(is_cancelled=lambda c=cancelled: c))
             self.assertEqual((bool(new), len(left)), (not cancelled, int(cancelled)))
+        # 偶发的断连也自动再试一次：同样说一声，卡片移除了就不试
+        for keep, want in ((True, ('网络连接失败', 0)), (False, ('已停止', 1))):
+            run, left = self.results('[x] 1: timed out', '[x] 1: timed out')
+            said = []
+            note = types.SimpleNamespace(show=lambda text, keep=keep: said.append(text) or keep)
+            with mock.patch.object(b, '_core', core), mock.patch.object(b, '_plain_error', core.friendly_error), mock.patch.object(b, '_print'), \
+                    mock.patch.object(core, '_extract', run):
+                r = json.loads(b.parse('https://v.douyin.com/Abc/', True, note))
+            self.assertEqual((r['error'], len(left), said), (*want, ['网络不稳，正在重试']))
 
     @needs('yt_dlp')
     def test_comments(self):
@@ -594,6 +682,8 @@ class CodeTest(unittest.TestCase):
             'offline': ('is offline', 'is online'), 'soon': ('will begin shortly', 'will end shortly'),
             'ended': ('live event has ended', 'live event has begun'),
             'lock': ('[WinError 32]', '[WinError 5]'), 'access': ('[Errno 13]', '[Errno 130]'),
+            'blocked': ('Postprocessing: x: Permission denied', 'unable to open for writing: Permission denied'),
+            'processing': ('Preprocessing: Conversion failed!', 'Conversion failed!'),
             'bot': ('not a bot', 'not a member'), 'limited': ('rate-limited by YouTube', 'rate-limited'),
             'login': ('sign in', 'sign out'), 'private': ('Private video', 'Public video'),
             'member': ('members-only', 'members'), 'yuanbao': ('腾讯元宝网页', '腾讯视频'),

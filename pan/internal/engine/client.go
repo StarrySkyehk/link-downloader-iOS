@@ -7,6 +7,32 @@ import (
 	"time"
 )
 
+// HTTPClient 保留共用的连接池、代理和超时，只为当前来源设置请求限制。
+func (s *Source) HTTPClient(base *http.Client) *http.Client {
+	if !s.NoRedirect {
+		return base
+	}
+	c := *base
+	c.Jar = nil
+	if c.Transport == nil {
+		c.Transport = http.DefaultTransport
+	}
+	c.Transport = noRedirectTransport{c.Transport}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &c
+}
+
+type noRedirectTransport struct{ http.RoundTripper }
+
+func (t noRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err == nil && resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		// net/http 在调用 CheckRedirect 前就解析 Location。移除它，避免解析失败时把带签名的地址写进错误。
+		resp.Header.Del("Location")
+	}
+	return resp, err
+}
+
 // NewHTTPClient 创建适合下载的 HTTP 客户端。
 //
 //   - 关闭 HTTP/2：HTTP/2 会把多条“连接”合并成一条 TCP 连接，而网盘 CDN 通常按连接限速，

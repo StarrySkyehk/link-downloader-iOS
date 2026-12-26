@@ -7,13 +7,13 @@ B站 合集里有分P的那几集（entries 带 'group'）：先放一行组名�
 import threading
 from collections import Counter
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
+    QCheckBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
 )
 
-from .ui import Combo
+from .ui import Combo, Modal
 
 
 def _dur(sec):
@@ -28,7 +28,7 @@ def _dur(sec):
 GROUP = Qt.UserRole + 1         # 分P属于第几集（组名那一行也有）；组名那一行的 Qt.UserRole 是 None
 
 
-class EpisodeDialog(QDialog):
+class EpisodeDialog(Modal):
     _loaded = Signal(object, object, str)
     _page = Signal(object, object, str)
 
@@ -111,6 +111,11 @@ class EpisodeDialog(QDialog):
         v.addLayout(bar)
 
         self.list = QListWidget()
+        self._thumbs = getattr(parent, 'thumbs', None) if col['kind'] == '抖音主页' else None
+        if self._thumbs:
+            self.list.setIconSize(QSize(42, 46))
+            self.list.verticalScrollBar().valueChanged.connect(self._covers)
+            self._thumbs.loaded.connect(self._covers)
         self.list.setUniformItemSizes(True)
         self.list.itemChanged.connect(self._item_changed)
         self.list.itemDoubleClicked.connect(self._toggle)
@@ -192,7 +197,13 @@ class EpisodeDialog(QDialog):
                 num = ''  # 有可靠集号时标题已包含，缺集号时不能拿列表位置代替
             text = f'{num}{e["title"]}' + (f'　·　{_dur(e.get("duration"))}' if e.get('duration') else '') \
                 + ('　·　已失效' if bad else '') + mark
+            if self.col['kind'] == '抖音主页':
+                meta = ['图文' if e.get('image') else '视频', e.get('date'), _dur(e.get('duration'))]
+                text = f'{num}{e["title"]}\n' + '  ·  '.join(s for s in meta if s)
             item = QListWidgetItem(text)
+            if self._thumbs:
+                item.setSizeHint(QSize(0, 56))
+                item.setToolTip(e['title'])
             item.setData(GROUP, e.get('no') if group else None)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if e['url'] in self.picked else Qt.Unchecked)
@@ -215,8 +226,26 @@ class EpisodeDialog(QDialog):
         self._set_head()
         self._update_count()
 
+    def _covers(self, *_):
+        if not self._thumbs or not self.isVisible():
+            return
+        first = self.list.indexAt(self.list.viewport().rect().topLeft()).row()
+        for i in range(max(0, first), self.list.count()):
+            item = self.list.item(i)
+            if item.isHidden():
+                continue
+            if self.list.visualItemRect(item).top() > self.list.viewport().height():
+                break
+            url = self.entries[i].get('thumbnail')
+            if url and item.icon().isNull():
+                pixmap = self._thumbs.get(url)
+                if pixmap:
+                    item.setIcon(QIcon(pixmap))
+                else:
+                    self._thumbs.request(url, 'https://www.douyin.com/')
+
     def _is_posts(self):
-        return self.posts is not None and not self._loading and self.col.get('source', '').startswith('up:')
+        return self.posts is not None and not self._loading and self.col.get('source', '').startswith(('up:', 'douyin:'))
 
     def _post_status(self, message=''):
         cursor = self.col['posts']
@@ -276,7 +305,8 @@ class EpisodeDialog(QDialog):
         self.col['posts'] = cursor
         self._source().update(loaded=len(self.entries), count=cursor['total'])
         if read_all and cursor['next']:
-            QTimer.singleShot(500, self, lambda: self._next_page(token, True))
+            delay = 4000 if self.col['kind'] == '抖音主页' else 500
+            QTimer.singleShot(delay, self, lambda: self._next_page(token, True))
         else:
             self._reading = None
         self._fill(self.entries, start=start)
@@ -385,6 +415,8 @@ class EpisodeDialog(QDialog):
 
     def _filter(self, text, start=0):
         """按标题搜。组名对上时整集都显示；组里有对上的分P时也显示组名"""
+        if self._thumbs:
+            QTimer.singleShot(0, self, self._covers)
         text = text.strip().lower()
         items = [self.list.item(i) for i in range(start, self.list.count())]
         i = 0

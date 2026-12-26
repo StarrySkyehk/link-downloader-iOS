@@ -6,7 +6,7 @@
 //
 //	标准输入：请求 {"id":1,"method":"openShare","params":{...}}（id 为 0 表示不需要回复）
 //	标准输出：回复 {"id":1,"result":...} 或 {"id":1,"error":"...","code":"..."}；
-//	          事件 {"event":"ready"|"tasks"|"progress"|"addProgress"|"listProgress"|"tgScanProgress"|"captcha"|"fatal","data":...}
+//	          事件 {"event":"ready"|"tasks"|"progress"|"addProgress"|"listProgress"|"tgScanProgress"|"tgAuthLost"|"captcha"|"fatal","data":...}
 //	标准错误：日志
 //
 // 标准输入关闭（界面退出或崩溃）时保存进度后退出；也可以发 shutdown 请求。
@@ -34,6 +34,7 @@ import (
 	"pandl/internal/engine"
 	"pandl/internal/problem"
 	"pandl/internal/provider/telegram"
+	"pandl/internal/provider/xunlei"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -159,6 +160,7 @@ type request struct {
 
 // params 是所有方法参数的并集（各方法只用到其中几个）。
 type params struct {
+	WebResult  xunlei.Result    `json:"webResult"`
 	Text       string           `json:"text"`
 	Link       share.Link       `json:"link"`
 	Pwd        string           `json:"pwd"`
@@ -357,8 +359,12 @@ var methods = map[string]method{
 	"refreshAccount": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) { // 问网盘登录还有没有效（expired）；10 分钟内问过的不再问，force 除外
 		return s.core.RefreshAccount(ctx, p.Provider, p.Force)
 	}},
-	"logout": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
-		return nil, s.core.Logout(p.Provider)
+	"xunleiWebReply": {inline: true, run: func(s *server, ctx context.Context, p params) (any, error) {
+		s.core.Xunlei.Reply(p.ID, p.WebResult)
+		return nil, nil
+	}},
+	"logout": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		return nil, s.core.Logout(ctx, p.Provider)
 	}},
 
 	// 下载队列
@@ -476,9 +482,18 @@ var methods = map[string]method{
 
 	// 频道
 	"tgDialogs": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Kind == "private" {
+			return s.core.Telegram.PrivateDialogs(ctx)
+		}
 		return s.core.Telegram.Dialogs(ctx)
 	}},
 	"tgOpen": {inline: false, run: func(s *server, ctx context.Context, p params) (any, error) {
+		if p.Token != "" {
+			if p.URL != "" {
+				return nil, errors.New("请单独选择 Telegram 私聊")
+			}
+			return s.core.Telegram.OpenPrivate(ctx, p.Token)
+		}
 		l, ok := telegram.ParseLink(p.URL)
 		if !ok {
 			return nil, errors.New("不是 Telegram 频道 / 消息链接")
@@ -689,6 +704,19 @@ func (b *bridge) ScanProgress(p telegram.ScanProgress) {
 	b.scanProg[p.SessionID+"\x00"+p.Kind] = p
 	b.mu.Unlock()
 	b.signal()
+}
+
+// 登录已失效，立即让两端清理私聊，不附带账号或对话信息。
+func (b *bridge) AuthLost() {
+	b.out.send(event{Event: "tgAuthLost"})
+}
+
+func (b *bridge) XunleiWeb(q xunlei.Request) {
+	b.out.send(event{Event: "xunleiWeb", Data: q})
+}
+
+func (b *bridge) CleanupWarning(w queue.CleanupWarning) {
+	b.out.send(event{Event: "cleanupWarning", Data: w})
 }
 
 func (b *bridge) CaptchaAsked() {

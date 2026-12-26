@@ -75,6 +75,7 @@ final class PanEngine: ObservableObject {
     var onAddProgress: (([String: Any]) -> Void)?
     var onListProgress: (([String: Any]) -> Void)?
     var onTgScanProgress: (([String: Any]) -> Void)?
+    var onTgAuthLost: (() -> Void)?
     var onReady: (() -> Void)?
 
     var activeCount: Int {
@@ -100,7 +101,7 @@ final class PanEngine: ObservableObject {
         stopping = false
         let dataDir = StorageManager.panDataDir.path
         let dlDir = StorageManager.panDownloadRootURL.path
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.2"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.7"
         let keyHex = PanKey.getHex() ?? ""
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -321,6 +322,20 @@ final class PanEngine: ObservableObject {
             if let d = payload as? [String: Any] { onListProgress?(d) }
         case "tgScanProgress":
             if let d = payload as? [String: Any] { onTgScanProgress?(d) }
+        case "tgAuthLost":
+            onTgAuthLost?()
+        case "cleanupWarning":
+            if let d = payload as? [String: Any] {
+                let retained = (d["retained"] as? NSNumber)?.intValue ?? 0
+                if retained > 0 {
+                    let provider = (d["provider"] as? String) ?? ""
+                    let name = PAN_PROVIDERS[provider] ?? (provider.isEmpty ? "网盘" : provider)
+                    let msg = "\(name)有 \(retained) 个临时转存副本无法确认归属，已保留，请在网盘中核对"
+                    if !startupWarning.contains(msg) {
+                        startupWarning = startupWarning.isEmpty ? msg : "\(startupWarning)；\(msg)"
+                    }
+                }
+            }
         case "captcha":
             onCaptcha?()
         case "fatal":

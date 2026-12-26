@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -503,12 +504,18 @@ class FastDownloadTest(unittest.TestCase):
 
 
     @staticmethod
-    def _range_server(data, delay=lambda start: 0.0, sent=None, strong=False):
-        """支持 Range 的服务器：每 64KB 停 delay(这一段的起点) 秒（模拟慢线路），sent 记下一共发了多少字节"""
+    def _range_server(data, delay=lambda start: 0.0, sent=None, strong=False, busy=lambda a, b: False):
+        """支持 Range 的服务器：每 64KB 停 delay(这一段的起点) 秒（模拟慢线路），sent 记下一共发了多少字节。busy(起点, 终点)：这次只回一句话"""
         def handle(h, n):
             rng = h.headers.get('Range', '') or f'bytes=0-{len(data) - 1}'
             a, b = rng.replace('bytes=', '').split('-')
             a, b = int(a), min(int(b), len(data) - 1)
+            if busy(a, b):
+                h.send_response(200)
+                h.send_header('Content-Type', 'application/json')
+                h.end_headers()
+                h.wfile.write(b'{"code":50013,"msg":"busy"}')
+                return
             h.send_response(206)
             if strong:
                 h.send_header('ETag', '"same"')
@@ -826,7 +833,7 @@ class FastFDTest(unittest.TestCase):
     def test_retry_only_resets_on_saved_progress(self):
         """反复从头收到相同前缀要限次。每次续传都能多下一段时可继续重连。"""
         from app import fastfd
-        data = b'aaaabbbbcccc'
+        data = b'\0aaabbbbcccc'         # 开头有个不是文字的，不然像是一句出错的话
         for mode in ('single', 'changed', 'resume'):
             with self.subTest(mode=mode):
                 root = Path(tempfile.mkdtemp(dir=_TMP))
@@ -850,7 +857,7 @@ class FastFDTest(unittest.TestCase):
                     if start >= limit:
                         raise ConnectionError('断流')
                     end = 1 if probe else limit
-                    if not probe:
+                    if not probe and span != 'bytes=0-1023':        # 不到 1 KB 的多要一次开头，看是不是一句出错的话
                         received.append(start)
                     response = io.BytesIO(data[start:end])
                     response.status = 206
@@ -877,6 +884,67 @@ class FastFDTest(unittest.TestCase):
                         self.assertEqual(len(list(root.glob('a.mp4.part.old-*'))), 1)
                         self.assertEqual((root / 'a.mp4.part').read_bytes()[:4], data[:4])
                 self.assertEqual(neighbor.read_bytes(), b'keep')
+
+    def test_reply_or_media(self):
+        """该是视频、声音的，不到 1 KB 又全是文字的，就是一句出错的话。很短的一小段声音、只有一个字节的不能认错"""
+        for head in (b'{"code":50013}', b'<?xml version="1.0"?>\n<Error/>', b'busy\r\n', '请稍后再试'.encode(), b'<html>' + b' ' * 2000):
+            self.assertTrue(fastdl.is_reply(head), head)
+        for head in (b'', b'G', b'G@\0\x10\0' + b'\xff' * 183, b'\0\0\0\x18ftypmp42', b'ID3\x03\0\0\0\0\0#TSSE', b'\xff\xfb\x90d' * 9, b'\xff\xf1P\x80%?\xfc!!!',
+                     b'\x1aE\xdf\xa3', b'fLaC\0\0\0"', b'RIFFaaaaWAVEfmt \x10\0', b'a' * 1024):
+            self.assertFalse(fastdl.is_reply(head), head)
+
+    def test_busy_once_loses_nothing(self):
+        """服务器忙了一次，回 200 加一句话：等会儿再试。以前当成「不支持分段」，已经下好的扔掉，改成一条连接从头下"""
+        from yt_dlp.utils import DownloadCancelled
+        data, half = os.urandom(6 * 1024 * 1024), 3 * 1024 * 1024
+        for name, size, strong in (('再继续时，问文件多大', True, True), ('接着下', False, True), ('核对已经下好的', False, False)):
+            with self.subTest(name), mock.patch.object(core, '_retry_sleep', lambda n: 0):
+                said, seen, stop, on = [], [], threading.Event(), threading.Event()
+
+                def busy(a, b):
+                    if on.is_set() and not said and (a == b) == size:
+                        said.append((a, b))
+                        return True
+
+                def hook(d):
+                    if d['status'] == 'downloading':
+                        seen.append(d['downloaded_bytes'])
+                        if seen[-1] > half:
+                            stop.set()
+                srv = FastDownloadTest._range_server(data, delay=lambda a: 0.02, strong=strong, busy=busy)
+                self.addCleanup(srv.close)
+                out, url = tempfile.mkdtemp(dir=_TMP), f'http://127.0.0.1:{srv.port}/v'
+                with self.assertRaises(DownloadCancelled):
+                    self._run(url, out, should_stop=stop.is_set, hook=hook)
+                on.set()
+                seen.clear()
+                self.assertEqual(self._sha(self._run(url, out, hook=hook)), hashlib.sha256(data).hexdigest())
+                self.assertTrue(said)
+                self.assertGreater(min(seen), half // 2)        # 从停下的地方接着，没有从头
+
+    def test_error_text_is_not_the_video(self):
+        """地址过期了，有的服务器照样回 200，内容是一句 JSON：以前存成一个几十字节的 .mp4，还显示「下载完成」"""
+        say, ranges = b'{"code":403,"msg":"sign expired"}', False
+
+        def handle(h, n):
+            m = ranges and re.match(r'bytes=(\d+)-(\d+)', h.headers.get('Range') or '')
+            a, b = (int(m[1]), min(int(m[2]), len(say) - 1)) if m else (0, len(say) - 1)
+            h.send_response(206 if m else 200)
+            if m:
+                h.send_header('Content-Range', f'bytes {a}-{b}/{len(say)}')
+            h.send_header('Content-Type', 'video/mp4')
+            h.send_header('Content-Length', str(b - a + 1))
+            h.end_headers()
+            h.wfile.write(say[a:b + 1])
+        srv = _Server(handle)
+        self.addCleanup(srv.close)
+        for conns, ranges in ((4, False), (4, True), (1, False)):
+            with self.subTest(conns=conns, ranges=ranges), mock.patch.object(core, '_retry_sleep', lambda n: 0):
+                out = tempfile.mkdtemp(dir=_TMP)
+                with self.assertRaises(Exception) as e:
+                    self._run(f'http://127.0.0.1:{srv.port}/a.mp4', out, conns)
+                self.assertIn(fastdl.PAGE_TEXT, str(e.exception))
+                self.assertFalse(os.path.exists(os.path.join(out, 'v.mp4')))
 
     def test_direct_format_uses_several_connections(self):
         data = os.urandom(5 * 1024 * 1024 + 5)
@@ -932,7 +1000,7 @@ class FastFDTest(unittest.TestCase):
                 self._run(url, out)
         sent.clear()
         self.assertEqual(self._sha(self._run(url, out)), hashlib.sha256(data).hexdigest())
-        self.assertLess(sum(sent), 1000)
+        self.assertLess(sum(sent), 2000)
         self.assertEqual(sorted(os.listdir(out)), ['v.mp4'])
 
     def test_single_connection_part_is_continued(self):

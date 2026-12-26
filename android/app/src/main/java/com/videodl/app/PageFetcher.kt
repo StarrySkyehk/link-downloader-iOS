@@ -2,9 +2,12 @@ package com.videodl.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -20,8 +23,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+
+/** 和浏览器菜单里的「桌面版网站」一样，网站就会给电脑版的网页。system：写什么系统。安卓的 Chrome 选了那一项，写的就是默认的这个 */
+internal fun desktopAgent(ctx: Context, system: String = "X11; Linux x86_64"): String {
+    val chrome = Regex("Chrome/(\\d+)").find(WebSettings.getDefaultUserAgent(ctx))?.groupValues?.get(1) ?: "120"
+    return "Mozilla/5.0 ($system) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chrome.0.0.0 Safari/537.36"
+}
 
 /**
  * 用一个看不见的网页组件打开网页，拿它的源码。和电脑版的 webpage.py 同一个用处：抖音网页版要先跑一段脚本才给数据，
@@ -33,6 +43,83 @@ import java.util.concurrent.TimeUnit
  */
 class PageFetcher(private val ctx: Context) {
     private val main = Handler(Looper.getMainLooper())
+    private val posts = mutableMapOf<String, WebView>()   // 只在主线程读写，Python 在末页或闲置后关闭
+
+    /** 后台打开抖音的作者主页、作品（看评论）。要像「桌面版网站」那样打开：手机版网页只会叫人打开抖音，不给看。不点登录或验证弹窗。
+     *  [login]：软件里存着的登录，见 [lend]。网页组件太旧、看不到网页加载了什么的，返回 false */
+    fun openPosts(key: String, url: String, observer: String, login: String): Boolean {
+        val done = CountDownLatch(1)
+        var opened = false
+        main.post {
+            runCatching {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return@runCatching
+                val client = object : Client() {
+                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean =
+                        r.url.scheme != "https" || r.url.host !in setOf("www.douyin.com", "www.iesdouyin.com", "m.douyin.com")
+
+                    // 网页里的视频不下，省流量：请求视频时总是带着 Range
+                    override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? =
+                        if (!r.isForMainFrame && r.requestHeaders.keys.any { it.equals("Range", true) }) nothing()
+                        else super.shouldInterceptRequest(v, r)
+                }
+                val v = web(client)
+                posts[key] = v
+                v.settings.userAgentString = desktopAgent(ctx)
+                val d = ctx.resources.displayMetrics.density
+                v.layout(0, 0, (1280 * d).toInt(), (800 * d).toInt())        // 和电脑上的窗口一样宽，网页才会把作品、评论排出来
+                lend(url, login)
+                WebViewCompat.addDocumentStartJavaScript(v, observer, setOf("https://www.douyin.com"))
+                v.loadUrl(url)
+                opened = true
+            }
+            done.countDown()
+        }
+        if (done.await(5, TimeUnit.SECONDS) && opened) return true
+        closePosts(key)
+        return false
+    }
+
+    fun readPosts(key: String, script: String): String {
+        val done = CountDownLatch(1)
+        var answer = ""
+        main.post {
+            val v = posts[key]
+            if (v == null) done.countDown() else runCatching {
+                v.evaluateJavascript(script) {
+                    answer = runCatching { JSONTokener(it).nextValue() as? String }.getOrNull().orEmpty()
+                    done.countDown()
+                }
+            }.onFailure { done.countDown() }
+        }
+        return if (done.await(3, TimeUnit.SECONDS)) answer else ""
+    }
+
+    fun closePosts(key: String) {
+        main.post { posts.remove(key)?.let { v -> runCatching { v.stopLoading(); v.destroy() } } }
+    }
+
+    /** 导入的登录只有软件里存着，网页组件还不知道，放进去。一行一条，第一条是表示登录的：
+     *  网页组件里已经是同一个登录（在 App 里登录的、上次放过的），就不动，那边的更新 */
+    private fun lend(url: String, login: String) {
+        val rows = login.split('\n').filter { it.isNotEmpty() }
+        val jar = CookieManager.getInstance()
+        if (rows.isEmpty() || rows[0].substringBefore(';') in jar.getCookie(url).orEmpty().split("; ")) return
+        rows.forEach { jar.setCookie(url, it) }
+    }
+
+    /** 评论里的图另存成 JPG：苹果手机拍的（HEIC）网页认不出来，太大的缩小一点。[width]：比这宽的缩到这么宽，0 = 不缩。解不开返回 false */
+    fun toJpeg(src: String, dest: String, width: Int): Boolean = synchronized(painting) {        // 一次一张：几张大图一起解开很占内存
+        runCatching {
+            val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(src))) { d, info, _ ->
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                if (width in 1 until info.size.width) d.setTargetSize(width, maxOf(1, info.size.height * width / info.size.width))
+            }
+            File(dest).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, if (width > 0) 85 else 95, it) }.also { bmp.recycle() }
+        }.getOrElse {
+            Log.i("VideoDL", "评论里的一张图没有转成 JPG（${it.javaClass.simpleName}）")
+            false
+        }
+    }
 
     /** 打开 url（电脑版网页），等源码里 marks（一行一段）都有了就返回源码；timeoutMs 内没有返回空的。一次只开一个。 */
     @JvmOverloads       // Python 那边只传前两个
@@ -202,8 +289,7 @@ class PageFetcher(private val ctx: Context) {
 
     private fun open(url: String): WebView = web(Client()).apply {
         // 和浏览器里的「桌面版网站」一样：手机版网页会跳到分享页，那里没有要的数据
-        val chrome = Regex("Chrome/(\\d+)").find(WebSettings.getDefaultUserAgent(ctx))?.groupValues?.get(1) ?: "120"
-        settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chrome.0.0.0 Safari/537.36"
+        settings.userAgentString = desktopAgent(ctx, "Windows NT 10.0; Win64; x64")
         loadUrl(url)
     }
 
@@ -223,6 +309,7 @@ class PageFetcher(private val ctx: Context) {
         private val MEDIA_FIELDS = setOf("quality", "resolution", "height", "width", "bitrate", "br", "definition", "qn", "res", "codec",
             "id", "v", "vid", "video_id", "videoid", "file_id", "media_id", "episode", "asset")
         private val PREVIEW = Regex("(?:^|[/._-])(?:ads?|advert|promo|preroll|pre-roll|trailer|preview|teaser|sample|thumb)(?:[/._-]|$)", RegexOption.IGNORE_CASE)
+        private val painting = Any()
         private val hunting = java.util.concurrent.locks.ReentrantLock()         // 一次只找一个网页；和上面的 fetch 不共用，抖音不用等它
         private val SKIP = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".mp4", ".mp3", ".m4a", ".woff", ".woff2", ".ttf")
         private val VIDEOS = setOf("m3u8", "mpd", "mp4", "m4v", "webm", "flv", "mov", "mkv")

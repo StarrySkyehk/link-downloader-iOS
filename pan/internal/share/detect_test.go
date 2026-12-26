@@ -6,6 +6,36 @@ import (
 	"testing"
 )
 
+func TestCloudShareInputs(t *testing.T) {
+	for _, tc := range []struct{ text, provider, id, code string }{
+		{"https://drive.uc.cn/s/0abcd12345eff?entry=webother&public=1", "uc", "0abcd12345eff", ""},
+		{"drive.uc.cn/s/abc0123456789密码：zY8m", "uc", "abc0123456789", "zY8m"},
+		{"提取码：qPz9 https://drive.uc.cn/s/abc0123456789", "uc", "abc0123456789", "qPz9"},
+		{"https://pan.xunlei.com/s/VP_A-bC123?pwd=abcd", "xunlei", "VP_A-bC123", "abcd"},
+		{"pan.xunlei.com/s/VP_A-bC123 提取码 b45Z", "xunlei", "VP_A-bC123", "b45Z"},
+	} {
+		got := Detect(tc.text)
+		if len(got.Shares) != 1 || len(got.Direct)+len(got.Unknown) != 0 {
+			t.Errorf("%s: %+v", tc.text, got)
+			continue
+		}
+		l := got.Shares[0]
+		if l.ID != tc.id || l.Provider != tc.provider || l.Pwd != tc.code || l.ProviderName == tc.provider {
+			t.Errorf("%s: %+v", tc.text, l)
+		}
+	}
+	mixed := Detect("https://drive.uc.cn/s/abc0123456789?public=1\nhttps://drive.uc.cn/s/abc0123456789?entry=webother\nhttps://pan.xunlei.com/s/VP_A-bC123?pwd=Xd12")
+	if len(mixed.Shares) != 2 || mixed.Shares[0].Pwd != "" || mixed.Shares[1].Pwd != "Xd12" {
+		t.Errorf("不同入口与提取码混淆：%+v", mixed)
+	}
+	for _, bad := range []string{"https://pan.xunlei.com/", "https://drive.uc.cn.evil.test/s/abc0123456789",
+		"https://drive.uc.cn/s/", "https://pan.xunlei.com/s/help", "https://notdrive.uc.cn/s/abc0123456789"} {
+		if len(Detect(bad).Shares) != 0 {
+			t.Errorf("不应该识别为网盘分享 %q", bad)
+		}
+	}
+}
+
 func TestDetectShareTexts(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -24,6 +54,13 @@ func TestDetectShareTexts(t *testing.T) {
 		{"百度链接和提取码粘在一起", "https://pan.baidu.com/s/1AbCdEf提取码:abcd", Baidu, "1AbCdEf", "abcd", nil},
 		{"百度旧式链接", "https://pan.baidu.com/share/init?surl=AbCdEf", Baidu, "1AbCdEf", "", nil},
 		{"省略 https", "pan.baidu.com/s/1AbCdEf 密码 1234", Baidu, "1AbCdEf", "1234", nil},
+		{"百度编号不是 1 开头", "通过网盘分享的文件：示例\n链接: https://pan.baidu.com/s/5Example?pwd=a1b2 提取码: a1b2", Baidu, "5Example", "a1b2", nil},
+		{"百度编号不是 1 开头的 /p/s/ 链接", "https://pan.baidu.com/p/s/5Example?pwd=", Baidu, "5Example", "", nil},
+		{"百度编号不是 1 开头，粘着提取码", "https://pan.baidu.com/s/5Example提取码:abcd", Baidu, "5Example", "abcd", nil},
+		{"百度编号不是 1 开头，粘着别的中文", "yun.baidu.com/s/5Example复制打开，提取码：x9y8", Baidu, "5Example", "x9y8", nil},
+		{"百度编号不是 1 开头，# 后面是文件夹", "https://pan.baidu.com/s/5Example#list/path=%2F", Baidu, "5Example", "", nil},
+		{"百度编号是字母、下划线开头", "https://pan.baidu.com/s/_Ex-ample", Baidu, "_Ex-ample", "", nil},
+		{"百度旧式链接照旧补 1", "https://pan.baidu.com/share/init?surl=5Example", Baidu, "15Example", "", nil},
 		{"夸克文案（口令不是链接）", "我用夸克网盘给你分享了「示例文件合集」，点击链接或复制整段内容，打开「夸克APP」即可获取。\n/~00aa11bb22~:/\n链接：https://pan.quark.cn/s/0a1b2c3d4e5f",
 			Quark, "0a1b2c3d4e5f", "", nil},
 		{"夸克文案带提取码（口令不是提取码）", "我用夸克网盘给你分享了「示例歌曲 (现场版...示例歌手」，点击链接或复制整段内容，打开「夸克APP」即可获取。\n/~9zyx8wvUTs~:/\n链接：https://pan.quark.cn/s/0a1b2c3d4e5f\n提取码：7abc",
@@ -85,6 +122,9 @@ func TestDetectShareTexts(t *testing.T) {
 			if l.Provider != c.provider || l.ID != c.id || l.Pwd != c.pwd {
 				t.Fatalf("识别结果不对：%+v", l)
 			}
+			if l.Provider == Baidu && l.URL != "https://pan.baidu.com/s/"+c.id {
+				t.Fatalf("网址里的编号变了：%s", l.URL)
+			}
 			for k, v := range c.extra {
 				if l.Extra[k] != v {
 					t.Fatalf("Extra[%s]=%q，期望 %q", k, l.Extra[k], v)
@@ -124,6 +164,20 @@ func TestDetectDirectAndUnknown(t *testing.T) {
 	}
 	if len(r.Unknown) != 1 || r.Unknown[0] != "https://pan.baidu.com/disk/main" {
 		t.Fatalf("网盘非分享链接应归为无法识别：%q", r.Unknown)
+	}
+}
+
+// 百度网盘自己的网页，和 /s/ 后面不是编号的，都不算分享
+func TestDetectBaiduNotShare(t *testing.T) {
+	for _, u := range []string{
+		"https://pan.baidu.com/", "https://pan.baidu.com/disk/main", "https://pan.baidu.com/disk/help", "https://pan.baidu.com/share/home?uk=1000001",
+		"https://pan.baidu.com/s", "https://pan.baidu.com/s/", "https://pan.baidu.com/p/s/", "https://pan.baidu.com/s/?pwd=abcd", "https://pan.baidu.com/s/#list/path=%2F",
+		"https://pan.baidu.com/s/示例文件夹", "https://pan.baidu.com/s/help", "https://pan.baidu.com/s/index.html", "https://pan.baidu.com/s/9/ExampleDoc",
+	} {
+		r := Detect(u)
+		if len(r.Shares) != 0 || len(r.Direct) != 0 || len(r.Unknown) != 1 || r.Unknown[0] != u {
+			t.Errorf("%s 不是分享：%+v", u, r)
+		}
 	}
 }
 

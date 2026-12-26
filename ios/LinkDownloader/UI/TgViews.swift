@@ -14,6 +14,7 @@ struct TgShareCard: View {
         ("video", "视频"),
         ("audio", "音频"),
         ("photo", "图片"),
+        ("animation", "动图"),
         ("file", "文件"),
         ("post", "帖子"),
     ]
@@ -525,8 +526,26 @@ struct TgPickerSheet: View {
     @Environment(\.typo) private var typo
 
     var body: some View {
+        let isPrivateTab = picker.tab == "private"
+        let activeList = isPrivateTab ? picker.privateDialogs : picker.dialogs
+        let activeError = isPrivateTab ? picker.privateError : picker.error
+        let totalPicked = picker.checked.count + picker.checkedPrivate.count
+
         NavigationStack {
             VStack(spacing: 0) {
+                Picker("", selection: $picker.tab) {
+                    Text("频道 / 群组").tag("group")
+                    Text("私聊").tag("private")
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .onChange(of: picker.tab) { newTab in
+                    if newTab == "private" {
+                        vm.tg.loadPrivateDialogs(picker)
+                    }
+                }
+
                 HStack(spacing: 8) {
                     LIcon("search", tint: P.text3, size: 16)
                     TextField("搜索名称或 @用户名", text: $picker.search)
@@ -541,32 +560,32 @@ struct TgPickerSheet: View {
                 .padding(.vertical, 8)
 
                 Group {
-                    if !picker.error.isEmpty {
-                        Text(picker.error).foregroundColor(P.err).padding(20)
+                    if !activeError.isEmpty {
+                        Text(activeError).foregroundColor(P.err).padding(20)
                         Spacer()
-                    } else if picker.dialogs == nil {
+                    } else if activeList == nil {
                         VStack(spacing: 12) {
                             Spacer()
                             SparkView(size: 32, busy: true)
                             Text("正在读取…").font(typo.sans(14)).foregroundColor(P.text3)
                             Spacer()
                         }
-                    } else if picker.dialogs!.isEmpty {
-                        Text("这个账号还没有加入任何频道或群组").foregroundColor(P.text3).padding(20)
+                    } else if activeList!.isEmpty {
+                        Text(isPrivateTab ? "没有找到一对一私聊对话" : "这个账号还没有加入任何频道或群组").foregroundColor(P.text3).padding(20)
                         Spacer()
                     } else {
                         let q = picker.search.trimmingCharacters(in: .whitespacesAndNewlines)
                             .lowercased()
                             .replacingOccurrences(of: "@", with: "")
-                        let shown = picker.dialogs!.filter { d in
+                        let shown = activeList!.filter { d in
                             if q.isEmpty { return true }
                             let hay = "\((d["title"] as? String) ?? "") \((d["username"] as? String) ?? "")".lowercased()
                             return hay.contains(q)
                         }
                         List(shown.indices, id: \.self) { i in
                             let d = shown[i]
-                            let url = (d["url"] as? String) ?? ""
-                            let on = picker.checked.contains(url)
+                            let key = isPrivateTab ? ((d["token"] as? String) ?? "") : ((d["url"] as? String) ?? "")
+                            let on = isPrivateTab ? picker.checkedPrivate.contains(key) : picker.checked.contains(key)
                             HStack(spacing: 12) {
                                 Image(systemName: on ? "checkmark.circle.fill" : "circle")
                                     .foregroundColor(on ? P.primary : P.text4)
@@ -585,16 +604,16 @@ struct TgPickerSheet: View {
                                 }
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text((d["title"] as? String) ?? url)
+                                    Text((d["title"] as? String) ?? key)
                                         .font(typo.sans(14.5))
                                         .foregroundColor(P.text)
                                         .lineLimit(1)
                                     let user = (d["username"] as? String) ?? ""
-                                    let rawKind = (d["kind"] as? String) ?? ""
-                                    let isSaved = ((d["saved"] as? Bool) ?? false) || url == TG_SAVED_URL || rawKind == "saved"
+                                    let rawKind = (d["kind"] as? String) ?? (isPrivateTab ? "user" : "")
+                                    let isSaved = ((d["saved"] as? Bool) ?? false) || key == TG_SAVED_URL || rawKind == "saved"
                                     let kindKey = isSaved ? "saved" : rawKind
-                                    let priv = (user.isEmpty && !TG_PRIVATE_KINDS.contains(kindKey)) ? "私有" : ""
-                                    let kindStr = priv + (TG_PEER_KINDS[kindKey] ?? "频道")
+                                    let priv = (!isPrivateTab && user.isEmpty && !TG_PRIVATE_KINDS.contains(kindKey)) ? "私有" : ""
+                                    let kindStr = priv + (TG_PEER_KINDS[kindKey] ?? (isPrivateTab ? "私聊" : "频道"))
                                     let mem = (d["members"] as? NSNumber)?.intValue ?? 0
                                     let memStr = mem > 0 ? "\(tgFmtCount(mem)) 人" : ""
                                     let bits = [kindStr, memStr, user.isEmpty ? "" : "@\(user)"].filter { !$0.isEmpty }
@@ -606,8 +625,14 @@ struct TgPickerSheet: View {
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                if on { picker.checked.remove(url) }
-                                else { picker.checked.insert(url) }
+                                guard !key.isEmpty else { return }
+                                if isPrivateTab {
+                                    if on { picker.checkedPrivate.remove(key) }
+                                    else { picker.checkedPrivate.insert(key) }
+                                } else {
+                                    if on { picker.checked.remove(key) }
+                                    else { picker.checked.insert(key) }
+                                }
                             }
                             .listRowBackground(P.bg)
                         }
@@ -616,13 +641,13 @@ struct TgPickerSheet: View {
                 }
 
                 HStack {
-                    if let list = picker.dialogs {
+                    if let list = activeList {
                         Text("共 \(list.count) 个").font(typo.sans(13)).foregroundColor(P.text3)
                     }
                     Spacer()
                     PrimaryButton(
-                        picker.checked.count > 1 ? "打开 \(picker.checked.count) 个" : "打开",
-                        enabled: !picker.checked.isEmpty
+                        totalPicked > 1 ? "打开 \(totalPicked) 个" : "打开",
+                        enabled: totalPicked > 0
                     ) {
                         vm.tg.openPicked(picker)
                     }

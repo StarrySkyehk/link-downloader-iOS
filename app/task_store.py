@@ -99,6 +99,8 @@ def _snapshot(tasks):
                     info['formats'] = [{k: f[k] for k in keys if k in f} for f in slim[1].get('formats', [])]
                 refresh = True
         items.append({
+            # 点了取消、还没停下来：下次打开只清掉半成品，不再列出来
+            'canceled': t._stop == 'cancel' and t.status in (core.RUNNING, core.MERGING),
             'recovery': t.recovery,
             'failed': failed, 'refresh_source': refresh,
             'error': logsafe.redact(t.error)[:1000] if failed else '',
@@ -196,13 +198,16 @@ def _drain():
 
 def save(tasks):
     """立即保存（退出软件时用）。返回保存了几个任务。"""
-    # 退出刚发出暂停时，分段下载还会换一次进度文件。等它交回最终清单，所有任务共用一个时限。
-    deadline = time.monotonic() + 1
-    for t in tasks:
-        if t._stop == 'pause':
-            t._settled.wait(max(0, deadline - time.monotonic()))
-    job = _pending(tasks)
-    _persist(job)
+    # 退出刚发出暂停时，分段下载还会换一次进度文件。等它交回最终清单，所有任务共用一个时限。刚点了取消的，等它自己清完。
+    # 有连接没动静的要一秒多才停稳：先存一份（电脑关机时不一定等得到），停稳了再存一次。
+    # 只存前一份的话，进度文件和清单对不上，重新打开以后已经下好的几个 GB 全部从头下
+    began = time.monotonic()
+    for limit in (1, 5):
+        late = [t for t in tasks if t._stop in ('pause', 'cancel') and not t._settled.wait(max(0, began + limit - time.monotonic()))]
+        job = _pending(tasks)
+        _persist(job)
+        if not late:
+            break
     return len(job[1])
 
 
@@ -286,9 +291,10 @@ def load():
             option.streams = [tuple(stream) for stream in option.streams]
             video.options = [option]
             t = core.DownloadTask(video, option, it['out_dir'], save_cover=get(it, 'save_cover', False))
-            for k in ('save_subs', 'save_danmaku', 'overwrite', 'precise', 'cloud', 'cloud_account',
-                      'progress', 'downloaded', 'total'):
+            for k in ('save_subs', 'save_danmaku', 'overwrite', 'precise', 'cloud', 'cloud_account', 'progress'):
                 setattr(t, k, get(it, k, getattr(t, k)))
+            for k in ('downloaded', 'total'):       # 2.9.2 存的总大小会带小数
+                setattr(t, k, int(get(it, k, 0.0)))
             # 选区或选择的图片坏了，不能改成下载、上传全部。
             if it.get('section') is not None:
                 if not isinstance(it['section'], list):
@@ -304,6 +310,9 @@ def load():
                 t.pick = tuple(pick)
             t._expected_name = get(it, 'expected_name', '')
             t.files.restore(it.get('files'))
+            if get(it, 'canceled', False):
+                t.files.cleanup()
+                continue
             t._frag.load(it.get('skipped'))
             # 在单条任务的保护范围里试做快照，避免加载成功后阻断整批保存。
             t._slim_info = (info, slim_info(info, option))

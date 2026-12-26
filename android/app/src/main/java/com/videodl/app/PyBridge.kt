@@ -117,6 +117,9 @@ object PyBridge {
     fun historyAdd(key: String, choice: String, uri: String, size: Long, outputs: List<SavedOutput>, suffix: String = "") =
         module.callAttr("history_add", key, choice, uri, size, suffix, JSONArray(outputs.map { it.json() }).toString()).toLong()
 
+    /** 图文存成什么名字：标题一样的别的作品用过 [name] 了，就换成「标题 (2)」（见 bridge_history.gallery_name） */
+    fun galleryName(key: String, name: String): String = module.callAttr("gallery_name", key, name).toString()
+
     fun historyItem(id: Long) = module.callAttr("history_item", id).toString()
         .takeUnless { it.isEmpty() || it == "null" }?.let { JSONObject(it) }
 
@@ -130,13 +133,24 @@ object PyBridge {
     }
 
     /** section：-1 = 全部，其它 = 某个分区 */
-    fun historyList(search: String = "", section: Long = -1, limit: Int = 500): JSONArray =
+    fun historyList(search: String = "", section: Long = -1, limit: Int = HISTORY_PAGE_SIZE): JSONArray =
         JSONArray(module.callAttr("history_list", search, section, limit).toString())
     fun historyDelete(id: Long) { module.callAttr("history_delete", id) }
-    /** 详细信息：[[名称, 内容, 种类]]。media：从文件里读出来的；where：文件在哪（给人看的） */
-    fun historyDetails(id: Long, media: String, where: String): JSONArray =
-        JSONArray(module.callAttr("history_details", id, media, where).toString())
-    fun historyClear() { module.callAttr("history_clear") }
+    /** 详细信息：{rows: [[名称, 内容, 种类]], texts: 能单独复制的 [[叫什么, 内容]]}。media：从文件里读出来的；where：文件在哪（给人看的） */
+    fun historyDetails(id: Long, media: String, where: String): JSONObject =
+        JSONObject(module.callAttr("history_details", id, media, where).toString())
+    /** 解析好、还没下载的：同上。解析结果已经不在了，返回空的 */
+    fun parsedDetails(key: String, url: String): JSONObject = JSONObject(module.callAttr("parsed_details", key, url).toString())
+    /** 批量操作只读编号和原始链接，包含列表里没有显示出来的记录。 */
+    internal fun historyTargets(scope: HistoryScope): JSONArray =
+        JSONArray(module.callAttr("history_targets", scope.mode, scope.kind, scope.section, scope.query).toString())
+
+    internal fun historyDeleteSelected(plan: HistoryDeletion): Set<Long> {
+        val scope = plan.scope
+        val ids = JSONArray(plan.ids).toString()
+        val result = module.callAttr("history_delete_selected", scope.mode, scope.kind, scope.section, scope.query, ids)
+        return plan.removed(JSONArray(result.toString()))
+    }
 
     // ---------------------------------------------------------- 分区（和电脑版共用）
     fun sections(): JSONArray = JSONArray(module.callAttr("history_sections").toString())
@@ -148,13 +162,12 @@ object PyBridge {
                  count: Int, size: Long): Long =
         module.callAttr("parse_add", kind, pkey, title, platform, uploader, url, info, count, size).toLong()
     /** kind：空 = 全部，"video" / "pan"；section：-1 = 不限 */
-    fun parseList(search: String = "", kind: String = "", section: Long = -1, limit: Int = 500): JSONArray =
+    fun parseList(search: String = "", kind: String = "", section: Long = -1, limit: Int = HISTORY_PAGE_SIZE): JSONArray =
         JSONArray(module.callAttr("parse_list", search, kind, section, limit).toString())
     fun parseCounts(): JSONObject = JSONObject(module.callAttr("parse_counts").toString())
     fun parseRename(id: Long, title: String) { module.callAttr("parse_rename", id, title) }
     fun parseMove(id: Long, sectionId: Long) { module.callAttr("parse_move", id, sectionId) }
     fun parseDelete(id: Long) { module.callAttr("parse_delete", id) }
-    fun parseClear(kind: String = "") { module.callAttr("parse_clear", kind) }
     fun sectionUpdate(id: Long, name: String, icon: String) { module.callAttr("section_update", id, name, icon) }
     fun sectionDelete(id: Long) { module.callAttr("section_delete", id) }
     fun sectionHidden(id: Long, hidden: Boolean) { module.callAttr("section_hidden", id, hidden) }

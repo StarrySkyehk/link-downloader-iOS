@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -19,10 +20,14 @@ from app import core_update as cu
 class ContractTest(unittest.TestCase):
     """独立启动，在第一次打补丁前核对上游的接口和实际输出。"""
     def test_targets(self):
-        from app import extractors
+        from app import core, extractors
         for key in extractors.PATCHES:
             with self.subTest(key=key):
                 extractors.check_patch(key)
+        # 登记过的，打开解析器时一个不漏都换上。这三个例外：ffmpeg 的用到了才换，urlopen 是写在子类里的
+        with core.new_ydl({'quiet': True}):
+            pass
+        self.assertEqual(set(extractors.PATCHES) - extractors._attempted, {'ffmpeg', 'ffprog', 'urlopen'})
 
     def test_messages(self):
         from app import core
@@ -135,6 +140,69 @@ with core.new_ydl({'quiet': True}) as y:
             p = subprocess.run([sys.executable, '-c', code], cwd=ROOT, timeout=60,
                                env=dict(os.environ, APPDATA=appdata), capture_output=True)
             self.assertEqual(p.returncode, 0, p.stderr[-600:])
+
+    def test_borrowed_by_ai_assistant(self):
+        """AI 助手是另一个进程，用软件更新过的内核。用得上就用，用不上就用内置的，都不能动软件的文件。"""
+        import importlib.util
+        source = Path(importlib.util.find_spec('yt_dlp').origin).parent
+        code = """
+import sys
+from unittest.mock import patch
+from app import core_update as cu
+folder, bundled, expected = sys.argv[1:]
+with patch.object(cu, 'bundled_version', return_value=bundled):
+    assert cu.borrow(folder) is (expected == 'yes')
+from app import extractors
+import yt_dlp
+with yt_dlp.YoutubeDL({'quiet': True, 'cachedir': False}, auto_init=False) as y:
+    extractors.register(y)
+    assert y.get_info_extractor('BiliBili')
+used = yt_dlp.version.__version__ == '2099.01.01'
+assert used is (expected == 'yes'), yt_dlp.version.__version__
+assert used is (folder in yt_dlp.__file__)
+"""
+        with tempfile.TemporaryDirectory(dir=_BOX) as d:
+            good = Path(d, 'good')
+            shutil.copytree(source, good / 'core_update' / 'yt_dlp', ignore=shutil.ignore_patterns('__pycache__'))
+            with (good / 'core_update' / 'yt_dlp' / 'version.py').open('a', encoding='utf-8') as f:
+                f.write("\n__version__ = '2099.01.01'\n")
+            cu._write_manifest(str(good / 'core_update'))
+            # 软件下次启动才换上的新内核，助手不提前用，也不替软件换
+            (good / 'core_update.next').mkdir()
+            (good / 'core_update.next' / 'versions.json').write_bytes(b'{}')
+
+            def variant(name):
+                folder = Path(d, name)
+                shutil.copytree(good, folder)
+                return folder
+            reset = variant('reset')
+            (reset / 'core_update.reset').write_bytes(b'')
+            changed = variant('changed')
+            with (changed / 'core_update' / 'yt_dlp' / 'YoutubeDL.py').open('a', encoding='utf-8') as f:
+                f.write('\n# changed\n')
+            unrecorded = variant('unrecorded')
+            (unrecorded / 'core_update' / 'versions.json').write_bytes(b'{}')
+            broken = variant('broken')
+            (broken / 'core_update' / 'yt_dlp' / 'YoutubeDL.py').write_bytes(b'raise RuntimeError("broken")')
+            cu._write_manifest(str(broken / 'core_update'))
+            empty = Path(d, 'empty')
+            empty.mkdir()
+            cases = [(good, '2026.01.01', 'yes'), (good, '2099.01.01', 'no'), (reset, '2026.01.01', 'no'),
+                     (changed, '2026.01.01', 'no'), (unrecorded, '2026.01.01', 'no'), (broken, '2026.01.01', 'no'),
+                     (empty, '2026.01.01', 'no')]
+
+            def snapshot():
+                return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in Path(d).rglob('*') if p.is_file()}
+            before = snapshot()
+
+            def run(case):
+                return case, subprocess.run([sys.executable, '-B', '-c', code, *map(str, case)], cwd=ROOT, timeout=60,
+                                            env=dict(os.environ, YTDLP_NO_PLUGINS='1'), capture_output=True)
+            with ThreadPoolExecutor(4) as pool:
+                for (folder, bundled, expected), p in pool.map(run, cases):
+                    with self.subTest(folder=folder.name, bundled=bundled):
+                        self.assertEqual(p.returncode, 0, p.stderr[-600:])
+            self.assertEqual(snapshot(), before)
 
     def test_bad_manifest(self):
         with tempfile.TemporaryDirectory(dir=_BOX) as folder, mock.patch.object(cu, 'OVERRIDE_DIR', folder), \

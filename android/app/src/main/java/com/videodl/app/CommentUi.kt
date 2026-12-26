@@ -6,12 +6,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -61,13 +62,13 @@ data class CommentOpts(
         .toString()
 
     companion object {
-        fun fromJson(s: String?): CommentOpts = runCatching {
+        fun fromJson(s: String?, usual: CommentOpts = CommentOpts()): CommentOpts = runCatching {
             val j = JSONObject(s ?: "")
             val f = j.optJSONArray("formats")?.let { a -> List(a.length()) { a.getString(it) } } ?: listOf("html")
             CommentOpts(j.optString("sort", "hot"), j.optInt("max_main", 500), j.optString("sub_mode", "all"),
                 j.optInt("sub_limit", 20), j.optBoolean("images", true), j.optString("image_quality", "compressed"),
                 j.optBoolean("avatars", true), "html" in f, "xlsx" in f, "csv" in f)
-        }.getOrDefault(CommentOpts())
+        }.getOrDefault(usual)
     }
 }
 
@@ -97,8 +98,12 @@ class CommentResult(val title: String, val folder: String, val html: Uri?, val x
 
 /** 一次抓评论：进度、结果。窗口关了也在后台继续（抓完弹提示） */
 class CommentJob(val url: String, val title: String, val count: Int) {
-    val youtube = commentPlatform(url) == "youtube"
-    val pf = if (youtube) "YouTube" else "B站"
+    private val site = commentPlatform(url)
+    val youtube = site == "youtube"
+    val douyin = site == "douyin"
+    val pf = if (youtube) "YouTube" else if (douyin) "抖音" else "B站"
+    val optsKey = if (douyin) "comment_opts_douyin" else "comment_opts"
+    val starting = if (douyin) "正在打开抖音网页…" else "正在获取视频信息…"
     var running by mutableStateOf(false)
     var status by mutableStateOf("")
     var frac by mutableStateOf(0f)
@@ -106,7 +111,22 @@ class CommentJob(val url: String, val title: String, val count: Int) {
     var result by mutableStateOf<CommentResult?>(null)
     var shown by mutableStateOf(true)
     var stopping by mutableStateOf(false)
+    var needLogin by mutableStateOf(false)      // Python 说的：停下是因为没登录、登录过期了
+    var signedIn by mutableStateOf(false)       // 在这个窗口里登录好了，还没有再抓
     var cb: CommentCallback? = null
+
+    /** 要下图片，归「用移动数据时」管。YouTube 的评论里没有图片，窗口里也没有关图片的开关 */
+    fun hasPics(o: CommentOpts) = o.images && !youtube
+
+    /** 登录那一行：（说什么，按钮上的字），按钮空着就是不用再点；null：不用提。saved：存着抖音的登录。
+     *  登录过没过期只听 Python 的，不从提示的文字里猜。刚登录好的不给按钮：再点一次会把新的登录清掉 */
+    fun loginNote(saved: Boolean): Pair<String, String>? = when {
+        !douyin -> null
+        signedIn -> (if (needLogin) "登录好了，再抓一次。" else "登录好了，可以抓了。") to ""
+        !saved -> "还没有登录抖音：抖音只给没登录的人看最前面的一小部分评论。" to "登录抖音"
+        needLogin -> "抖音没有给全，可能是以前的登录过期了。" to "重新登录"
+        else -> null
+    }
 
     /** Python 端的进度（和电脑版一样的字段）→ 文字和进度条 */
     fun apply(d: JSONObject) {
@@ -125,7 +145,7 @@ class CommentJob(val url: String, val title: String, val count: Int) {
         if (stage in setOf("media", "export") && mediaTotal > 0) parts += "图片 $media / $mediaTotal"
         if (stage == "export") parts += "正在生成文件…"
         if (d.optInt("wait") > 0) parts += "$pf 说太频繁了，等 ${d.optInt("wait")} 秒再继续"
-        status = parts.joinToString(" · ").ifEmpty { "正在获取视频信息…" }
+        status = parts.joinToString(" · ").ifEmpty { starting }
         val mainGoal = (if (mainTarget > 0) mainTarget.toFloat() else mainTotal * 0.35f).coerceAtLeast(1f)
         frac = when (stage) {
             "all" -> 0.8f * (if (mainTarget > 0 && main > 0) main.toFloat() / mainTarget else count.toFloat() / countGoal.coerceAtLeast(1))
@@ -147,23 +167,28 @@ class CommentCallback(private val onProgress: (JSONObject) -> Unit) {
     fun is_cancelled(): Boolean = cancelled
 }
 
-private val BILI_RE = Regex("(bilibili\\.com/(video|bangumi/play|list/)|b23\\.tv/|bili2233\\.cn/|\\bBV[0-9A-Za-z]{10}\\b|\\bav\\d+\\b|\\bep\\d+\\b)",
+private val BILI_RE = Regex("(bilibili\\.com/(video|list/|\\S*(bangumi/play|\\bav\\d+\\b))|b23\\.tv/|bili2233\\.cn/|\\bBV[0-9A-Za-z]{10}\\b)",
     RegexOption.IGNORE_CASE)
 private val YT_RE = Regex("(?:youtube\\.com/(?:watch\\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\\.be/)([0-9A-Za-z_-]{11})")
 
-/** 和 Python 端 comments.platform_of 一致：youtube / bili / "" */
+private val DY_RE = Regex("https?://(?:v\\.douyin\\.com/[\\w-]+|(?:www\\.|m\\.)?(?:ies)?douyin\\.com/(?:" +
+    "(?:share/)?(?:video|note|slides)/(\\d+)(?=[/?#]|$)|[^?#\\s]*\\?(?:[^#\\s]*&)?(?:modal|aweme)_id=(\\d+)(?=[&#]|$)))", RegexOption.IGNORE_CASE)
+
+/** 和 Python 端 comments.platform_of 一致：youtube / douyin / bili / "" */
 fun commentPlatform(url: String): String = when {
     YT_RE.containsMatchIn(url) -> "youtube"
+    DY_RE.containsMatchIn(url) -> "douyin"
     BILI_RE.containsMatchIn(url) -> "bili"
     else -> ""
 }
 
-/** 能抓评论的链接：B站视频、番剧的某一集、b23.tv 短链；YouTube 视频 */
+/** 能抓评论的链接：B站视频、番剧的某一集、b23.tv 短链；YouTube 视频；抖音的视频、图文 */
 fun commentSupported(url: String): Boolean = commentPlatform(url).isNotEmpty()
 
 /** 同一个视频不同写法的链接 → 同一个键（和 Python 端 comments.video_key 一致），记住上次抓的结果用 */
 fun commentKey(url: String): String {
     YT_RE.find(url)?.let { return "yt:" + it.groupValues[1] }
+    DY_RE.find(url)?.let { m -> m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }?.let { return "dy:$it" } }
     Regex("\\b(BV[0-9A-Za-z]{10})").find(url)?.let { return "bili:" + it.groupValues[1] }
     Regex("\\bav(\\d+)", RegexOption.IGNORE_CASE).find(url)?.let { return "bili:av" + it.groupValues[1] }
     Regex("\\bep(\\d+)", RegexOption.IGNORE_CASE).find(url)?.let { return "bili:ep" + it.groupValues[1] }
@@ -184,36 +209,58 @@ fun saveCommentFiles(ctx: Context, r: JSONObject): CommentResult {
     val csv = save("csv", "text/csv")
     // 评论里的图片也单独存一份（网页里已经嵌了；Excel 的「图片」一列指向这里）
     val pics = r.optJSONArray("pics")
+    val lost = mutableListOf<Throwable>()
     for (i in 0 until (pics?.length() ?: 0)) {
         val f = File(dir, pics!!.getString(i))
-        if (f.isFile) runCatching { Storage.saveToDownloads(ctx, f, f.name, Storage.mimeOf(f.extension), "$sub/图片") }
+        if (f.isFile) runCatching { Storage.saveToDownloads(ctx, f, f.name, Storage.mimeOf(f.extension), "$sub/图片") }.onFailure { lost += it }
     }
     val nPics = r.optInt("n_pics")
-    var summary = "主评论 ${r.optInt("n_main")} 条、楼中楼 ${r.optInt("n_sub")} 条" + if (nPics > 0) "、图片 $nPics 张" else ""
+    val nSub = r.optInt("n_sub")
+    var summary = "主评论 ${r.optInt("n_main")} 条" + (if (nSub > 0) "、楼中楼 $nSub 条" else "") + if (nPics > 0) "、图片 $nPics 张" else ""
     r.optString("stopped").takeIf { it.isNotEmpty() }?.let { summary = "没有抓完（$it）：$summary" }
     val notes = r.optJSONArray("notes")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
-    return CommentResult(r.optString("title"), folder, html, xlsx, csv, summary, notes)
+    return CommentResult(r.optString("title"), folder, html, xlsx, csv, summary, notes + picsNote(lost))
 }
+
+/** 有几张图片没能存进「下载」的，说一声：评论、网页都存好了，图片是最后存的，空间不够多半就卡在这里 */
+internal fun picsNote(lost: List<Throwable>): List<String> = if (lost.isEmpty()) emptyList() else
+    listOf("有 ${lost.size} 张图片没能存进「图片」文件夹：" + lost.first().message.orEmpty().let { if ("ENOSPC" in it) "手机的存储空间不够" else it })
+
+/** 抓好了，存进「下载」时出错。存储满了的，和 bridge_comments._net_error 说一样的话 */
+internal fun saveError(e: Throwable?): String = storageFull(e) ?: "保存文件失败：${e?.message.orEmpty()}"
+
+/** 存储满了时，系统给的是一句英文。下视频和抓评论都说一样的话；不是存储满了就是 null */
+internal fun storageFull(e: Throwable?): String? = if ("ENOSPC" in e?.message.orEmpty()) "手机的存储空间不够，清理一些空间再试" else null
 
 // ================================================================ 「抓取评论」窗口
 
 @Composable
 fun CommentScreen(job: CommentJob, vm: MainViewModel) {
     val ctx = LocalContext.current
-    var o by remember { mutableStateOf(vm.commentOpts) }
-    val presets = listOf(100, 500, 1000, 0)
+    var o by remember { mutableStateOf(vm.commentOptsFor(job)) }
+    val presets = if (job.douyin) listOf(50, 200, 500, 0) else listOf(100, 500, 1000, 0)
     var customMain by remember { mutableStateOf(o.maxMain !in presets) }
     val locked = job.running             // 抓完了也能改设置，再点「重新抓取」
     var editKey by remember { mutableStateOf(false) }
+    var askData by remember { mutableStateOf(false) }
+    fun start() { if (job.hasPics(o) && NetGuard.blocked) askData = true else vm.startComments(job, o) }
+    val name = if (job.douyin) job.pf else " ${job.pf} "         // 汉字之间不空格
+    val login = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == android.app.Activity.RESULT_OK) {
+            vm.onSiteLoggedIn(it.data?.getStringExtra(SiteLoginActivity.RESULT_SAID) ?: "登录信息已保存")
+            job.signedIn = true
+            job.error = ""          // 上次没抓到的红字
+        }
+    }
     BackHandler { vm.closeComments() }
 
     Dialog(onDismissRequest = { vm.closeComments() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize().background(P.bg).systemBarsPadding().imePadding()) {
-            TopBar("抓取 ${job.pf} 评论", { vm.closeComments() })
+            TopBar("抓取${name}评论", { vm.closeComments() })
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
                 Text(job.title.ifEmpty { job.url }, fontSize = 16.sp, color = P.text, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 4.dp))
-                Text(if (job.count > 0) "${job.pf} 显示 ${job.count} 条评论（包括楼中楼）" else "评论数开始抓取后才知道",
+                Text(if (job.count > 0) "${name.trimStart()}显示 ${job.count} 条评论（包括楼中楼）" else "评论数开始抓取后才知道",
                     fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(4.dp, 4.dp, 4.dp, 12.dp))
 
                 Column {
@@ -227,37 +274,38 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
                             }
                         }
                         SettingsGroup("抓哪些") {
-                            SettingsRow(null, "排序", if (o.sort == "hot") "按热度，和 ${job.pf} 默认一样" else "按时间，最新的在前") {
+                            if (!job.douyin) SettingsRow(null, "排序", if (o.sort == "hot") "按热度，和 ${job.pf} 默认一样" else "按时间，最新的在前") {
                                 Pills(listOf("hot" to "热度", "time" to "最新"), o.sort, !locked) { o = o.copy(sort = it) }
                             }
                             SettingsRow(null, "主评论", when {
                                 o.maxMain == 0 -> "全部（评论多的视频要几分钟）"
                                 else -> "前 ${o.maxMain} 条"
-                            }) {
-                                Pills(listOf(100 to "100", 500 to "500", 1000 to "1000", 0 to "全部", -1 to "自定义"),
+                            } + if (job.douyin) "。按抖音网页的顺序，热门的在前。楼中楼抖音的网页不给看，只记下每条有几条回复" else "",
+                                divider = !job.douyin || customMain) {
+                                Pills(presets.map { it to if (it == 0) "全部" else "$it" } + (-1 to "自定义"),
                                     if (customMain) -1 else o.maxMain, !locked) {
                                     if (it == -1) customMain = true else { customMain = false; o = o.copy(maxMain = it) }
                                 }
                             }
-                            if (customMain) NumberRow("条数", o.maxMain.takeIf { it > 0 } ?: 300, !locked) { o = o.copy(maxMain = it) }
-                            SettingsRow(null, "楼中楼", when (o.subMode) {
+                            if (customMain) NumberRow("条数", o.maxMain.takeIf { it > 0 } ?: 300, !locked, divider = !job.douyin) { o = o.copy(maxMain = it) }
+                            if (!job.douyin) SettingsRow(null, "楼中楼", when (o.subMode) {
                                 "all" -> "每一层的回复都要"
                                 "limit" -> "每层最多 ${o.subLimit} 条（从最早的回复开始）"
                                 else -> "只要主评论"
                             }, divider = o.subMode != "limit") {
                                 Pills(listOf("all" to "全部", "limit" to "每层最多", "none" to "不要"), o.subMode, !locked) { o = o.copy(subMode = it) }
                             }
-                            if (o.subMode == "limit") NumberRow("每层最多", o.subLimit, !locked, divider = false) { o = o.copy(subLimit = it) }
+                            if (!job.douyin && o.subMode == "limit") NumberRow("每层最多", o.subLimit, !locked, divider = false) { o = o.copy(subLimit = it) }
                         }
                         if (job.youtube) SettingsGroup("头像") {
                             SettingsRow(null, "保存头像", "网页里显示每个人的头像，每个只有几 KB", divider = false) {
                                 Switch(o.avatars, { o = o.copy(avatars = it) }, enabled = !locked)
                             }
                         } else SettingsGroup("图片") {
-                            SettingsRow(null, "保存评论里的图片", "动图不保存（体积大）", divider = true) {
+                            SettingsRow(null, "保存评论里的图片", if (job.douyin) "动图也一起存" else "动图不保存（体积大）", divider = true) {
                                 Switch(o.images, { o = o.copy(images = it) }, enabled = !locked)
                             }
-                            if (o.images) SettingsRow(null, "图片画质", if (o.quality == "compressed") "压缩：长边最多 1600，小很多，看着差不多" else "原图：一张可能好几 MB") {
+                            if (o.images) SettingsRow(null, "图片画质", if (o.quality == "compressed") if (job.douyin) "压缩：太宽的缩到 1080，存下来小很多。下载时还是要先下原图，流量一样" else "压缩：长边最多 1600，小很多，看着差不多" else "原图：一张可能好几 MB") {
                                 Pills(listOf("compressed" to "压缩", "original" to "原图"), o.quality, !locked) { o = o.copy(quality = it) }
                             }
                             SettingsRow(null, "保存头像", "网页里显示每个人的头像，每个只有几 KB", divider = false) {
@@ -278,12 +326,12 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
                 }
                 Text("保存到「下载/链接解析下载器/评论」，每次一个文件夹。" + estimate(job, o, vm.ytApiKey.isNotEmpty()),
                     fontSize = 12.sp, color = P.text3, lineHeight = 18.sp, modifier = Modifier.padding(6.dp, 0.dp, 6.dp, 6.dp))
-                if (!job.youtube && vm.bili?.loggedIn != true) Text("还没有登录 B站：B站只给没登录的人看前几条评论。在设置页顶部扫码登录后能抓完整。",
-                    fontSize = 12.sp, color = P.err, lineHeight = 18.sp, modifier = Modifier.padding(6.dp, 0.dp, 6.dp, 6.dp))
                 Spacer(Modifier.height(12.dp))
             }
 
             if (editKey) YtKeyDialog(vm) { editKey = false }
+            if (askData) VdAlert("正在用移动数据", "评论里的图片也要下载，图多的要几十 MB，甚至上百 MB 流量。\n\n不想用流量，可以连上 Wi-Fi 再抓，或者先关掉「保存评论里的图片」。",
+                "用流量抓", dismiss = "先不抓", onConfirm = { askData = false; vm.startComments(job, o) }, onDismiss = { askData = false })
             // 底部：开始 / 进度 / 结果
             CardBox(Modifier.padding(12.dp)) {
                 val res = job.result
@@ -304,6 +352,7 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
                         res.notes.forEach { Text(it, fontSize = 12.sp, color = P.text3, modifier = Modifier.padding(top = 4.dp)) }
                         Text("在「下载/链接解析下载器/评论/${res.folder}」", fontSize = 12.sp, color = P.text3,
                             modifier = Modifier.padding(top = 4.dp, bottom = 10.dp))
+                        LoginNote(job, vm) { login.launch(SiteLoginActivity.intent(ctx, DOUYIN, again = it)) }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             res.html?.let { uri ->
                                 OutlineButton("分享", icon = LineIcons.External) { shareFile(ctx, uri, "text/html", vm) }
@@ -324,7 +373,7 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
                             }
                             Spacer(Modifier.weight(1f))
                             val ok = o.html || o.xlsx || o.csv
-                            TextButton(onClick = { if (ok) vm.startComments(job, o) else vm.toast("至少选一种导出格式") }) {
+                            TextButton(onClick = { if (ok) start() else vm.toast("至少选一种导出格式") }) {
                                 LIcon(LineIcons.Refresh, P.accent, 16.dp)
                                 Text(" 重新抓取", color = P.accent)
                             }
@@ -332,13 +381,26 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
                     }
                     else -> {
                         if (job.error.isNotEmpty()) Text(job.error, fontSize = 13.sp, color = P.err, modifier = Modifier.padding(bottom = 10.dp))
+                        LoginNote(job, vm) { login.launch(SiteLoginActivity.intent(ctx, DOUYIN, again = it)) }
                         val ok = o.html || o.xlsx || o.csv
                         PrimaryButton(when { !ok -> "至少选一种导出格式"; job.error.isNotEmpty() -> "重试"; else -> "开始抓取" },
-                            Modifier.fillMaxWidth(), icon = LineIcons.Download, enabled = ok) { vm.startComments(job, o) }
+                            Modifier.fillMaxWidth(), icon = LineIcons.Download, enabled = ok) { start() }
                     }
                 }
             }
         }
+    }
+}
+
+/** 没登录的，抖音、B站只给看前几条。挨着最下面的按钮说：放在那一长串设置的后面，翻到底才看得见 */
+@Composable
+private fun LoginNote(job: CommentJob, vm: MainViewModel, onLogin: (again: Boolean) -> Unit) {
+    val old = vm.cookieSites.any { it.site == DOUYIN.key }
+    val bili = !job.youtube && !job.douyin && vm.bili?.loggedIn != true
+    val (text, button) = job.loginNote(old) ?: if (bili) "还没有登录 B站：B站只给没登录的人看前几条评论。在设置页顶部扫码登录后能抓完整。" to "" else return
+    Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, fontSize = 12.sp, color = if (job.signedIn) P.ok else P.err, lineHeight = 18.sp, modifier = Modifier.weight(1f))
+        if (button.isNotEmpty()) TextButton(onClick = { onLogin(old) }) { Text(button, color = P.accent) }
     }
 }
 
@@ -365,10 +427,12 @@ private fun YtKeyDialog(vm: MainViewModel, onDone: () -> Unit) {
 
 private fun estimate(job: CommentJob, o: CommentOpts, hasKey: Boolean): String {
     val count = job.count
-    if (count <= 0) return if (job.youtube) "" else "每页之间会停半秒左右，免得被 B站限流。"
+    val slow = "抖音一次只抓一个作品，翻页时会像人看一样停一下。"
+    if (count <= 0) return if (job.youtube) "" else if (job.douyin) slow else "每页之间会停半秒左右，免得被 B站限流。"
     val mains = count * 0.35
     val want = if (o.maxMain > 0) minOf(mains, o.maxMain.toDouble()) else mains
     val share = if (mains > 0) want / mains else 0.0
+    if (job.douyin) return minutes(8 + want * 0.35) + "（只是估计）。" + slow
     var reqs = ceil(want / 20) + 1
     if (o.subMode != "none") {
         var subs = (count - mains) * share
@@ -380,10 +444,12 @@ private fun estimate(job: CommentJob, o: CommentOpts, hasKey: Boolean): String {
         val subs = if (o.subMode == "none") 0.0 else (count - mains) * share
         sec = if (hasKey) 3 + want / 100 + (if (o.subMode == "none") 0.0 else want * 0.04)
               else 10 + want / 20 * 1.2 + (if (o.subMode == "none") 0.0 else want * 0.3 + subs / 10 * 1.2)
-        return (if (sec < 60) "预计不到 1 分钟" else "预计大约 ${ceil(sec / 60).toInt()} 分钟") + "（只是估计）。"
+        return minutes(sec) + "（只是估计）。"
     }
-    return (if (sec < 60) "预计不到 1 分钟" else "预计大约 ${ceil(sec / 60).toInt()} 分钟") + "（只是估计），每页之间会停半秒左右，免得被 B站限流。"
+    return minutes(sec) + "（只是估计），每页之间会停半秒左右，免得被 B站限流。"
 }
+
+private fun minutes(sec: Double) = if (sec < 60) "预计不到 1 分钟" else "预计大约 ${ceil(sec / 60).toInt()} 分钟"
 
 /** 一排小胶囊（单选） */
 @OptIn(ExperimentalLayoutApi::class)
@@ -469,7 +535,7 @@ class CommentViewerActivity : ComponentActivity() {
                             settings.domStorageEnabled = true
                             settings.allowContentAccess = true
                             settings.allowFileAccess = false
-                            webViewClient = object : WebViewClient() {
+                            webViewClient = object : PageClient("图片太多，手机内存不够，网页打不开。可以点「分享」发到电脑上看") {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
                                     val s = request.url.scheme?.lowercase()
                                     if (s == "http" || s == "https") { openWeb(c, request.url.toString()); return true }

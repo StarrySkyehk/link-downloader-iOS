@@ -90,6 +90,9 @@ func TestQuarkDownloadHandshakeInterrupted(t *testing.T) {
 			}
 			shown := Friendly(err)
 			t.Logf("%s：%v", mode, shown)
+			if got := DownloadFailureCategory(shown); got != "夸克 TLS 握手中断" {
+				t.Fatalf("握手中断分类有误：%q", got)
+			}
 			var ne *NetError
 			if !errors.As(shown, &ne) || ne.Proxy || !errors.Is(shown, err) ||
 				!strings.Contains(shown.Error(), "夸克") || !strings.Contains(shown.Error(), "握手") ||
@@ -141,7 +144,7 @@ func TestQuarkHandshakeControls(t *testing.T) {
 			d := New(Options{Client: c}, nil, State{})
 			_, err := d.request(ctx, &Source{URL: raw}, 0, 8, 8, true, true)
 			shown := Friendly(err)
-			if shown == nil || strings.Contains(shown.Error(), "TUN") {
+			if shown == nil || strings.Contains(shown.Error(), "TUN") || DownloadFailureCategory(shown) == "夸克 TLS 握手中断" {
 				t.Fatalf("不应判断为夸克下载握手中断：%v", shown)
 			}
 			switch mode {

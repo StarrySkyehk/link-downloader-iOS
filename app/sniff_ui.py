@@ -328,7 +328,7 @@ class SniffMixin:
                 return None
             from . import secure_store
             # 保留每个 Cookie 的域名、路径和 Secure：读网页时按地址挑着带（iframe、重定向到别的网站不会带上）
-            return [c for c in secure_store.load_cookies(site_login.path_of(site.key)) if c.value] or None
+            return [c for c in secure_store.load_cookies(site_login.path_of(site.key)) if c.name and c.value != ''] or None      # 值是 None：没有名字的，名字里是内容
         except Exception:  # noqa: BLE001
             return None
 

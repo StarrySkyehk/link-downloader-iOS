@@ -35,6 +35,8 @@ type Options struct {
 
 const unknownEnd = math.MaxInt64
 
+var errSourceRedirect = Permanent(errors.New("网盘下载地址发生跳转，无法核实，请重新解析"))
+
 // Download 是一个文件的下载过程。
 //
 // 工作方式：把文件分成若干段，每条连接负责一段；某条连接下完自己那段后，
@@ -259,8 +261,12 @@ func (d *Download) Run(ctx context.Context) (runErr error) {
 		return Permanent(errors.New("不知道文件大小，没法下载"))
 	}
 	if size < 0 {
-		info, err := Probe(ctx, d.opts.Client, src.URL, src.Header)
+		info, err := Probe(ctx, src.HTTPClient(d.opts.Client), src.URL, src.Header)
 		if err != nil {
+			var he *HTTPError
+			if src.NoRedirect && errors.As(err, &he) && he.Code >= 300 && he.Code < 400 {
+				return errSourceRedirect
+			}
 			return err
 		}
 		size, ranges = info.Size, info.Ranges && ranges
@@ -975,7 +981,7 @@ func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", pos, min(end, limit)-1))
 		}
 	}
-	resp, err := doDownloadRequest(d.opts.Client, req)
+	resp, err := doDownloadRequest(src.HTTPClient(d.opts.Client), req)
 	if err != nil {
 		return nil, err
 	}
@@ -992,6 +998,9 @@ func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int
 		}
 	default:
 		resp.Body.Close()
+		if src.NoRedirect && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return nil, errSourceRedirect
+		}
 		return nil, &HTTPError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	return resp.Body, nil

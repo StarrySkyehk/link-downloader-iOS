@@ -31,6 +31,17 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
 
+internal fun cleanupWarning(data: JSONObject): String {
+    val name = PAN_PROVIDERS[data.optString("provider")] ?: "网盘"
+    val pending = data.optInt("pending")
+    val kept = data.optInt("retained")
+    val hints = buildList {
+        if (pending > 0) add("${pending} 项暂未清理，稍后自动重试")
+        if (kept > 0) add("有 $kept 项无法确认归属，已保留，请在网盘核对")
+    }
+    return if (hints.isEmpty()) "" else "${name}临时转存" + hints.joinToString("。") + "。"
+}
+
 internal fun engineWarning(data: JSONObject): String {
     val cleanup = data.optJSONObject("cleanup")
     val pending = cleanup?.optInt("pending") ?: 0
@@ -86,11 +97,13 @@ object PanEngine {
 
     var onTasks: ((List<String>) -> Unit)? = null
     var onCaptcha: (() -> Unit)? = null
+    var onCleanupWarning: ((String) -> Unit)? = null
     var onAddProgress: ((JSONObject) -> Unit)? = null
     /** 读取大文件夹的进度：第一次带着第一页（先显示出来），之后只有读到的条数 */
     var onListProgress: ((JSONObject) -> Unit)? = null
     /** Telegram 频道「全部扫描」的进度：{sessionId, kind, loaded, total} */
     var onTgScanProgress: ((JSONObject) -> Unit)? = null
+    var onTgAuthLost: (() -> Unit)? = null
     var onReady: (() -> Unit)? = null
     private var loginWarning = ""
 
@@ -122,9 +135,11 @@ object PanEngine {
         onMessage = null
         onTasks = null
         onCaptcha = null
+        onCleanupWarning = null
         onAddProgress = null
         onListProgress = null
         onTgScanProgress = null
+        onTgAuthLost = null
         onReady = null
         callbacks.values.forEach { it.reply.detach() }
     }
@@ -400,6 +415,23 @@ object PanEngine {
             "addProgress" -> (data as? JSONObject)?.let { onAddProgress?.invoke(it) }
             "listProgress" -> (data as? JSONObject)?.let { onListProgress?.invoke(it) }
             "tgScanProgress" -> (data as? JSONObject)?.let { onTgScanProgress?.invoke(it) }
+            "tgAuthLost" -> onTgAuthLost?.invoke()
+            "xunleiWeb" -> {
+                val request = data as? JSONObject ?: return
+                if (request.optString("op") == "cancel") {
+                    XunleiWeb.cancel(request.optString("id"))
+                    return
+                }
+                val app = appCtx ?: return
+                val run = generation
+                XunleiWeb.execute(app, request) { result ->
+                    if (generation == run && alive)
+                        PanEngine.call("xunleiWebReply", JSONObject().put("id", request.optString("id")).put("webResult", result))
+                }
+            }
+            "cleanupWarning" -> (data as? JSONObject)?.let { cleanupWarning(it) }?.takeIf { it.isNotBlank() }?.let {
+                onCleanupWarning?.invoke(it) ?: run { loginWarning = listOf(loginWarning, it).filter(String::isNotBlank).joinToString("  ") }
+            }
             "captcha" -> onCaptcha?.invoke()
             "fatal" -> fail(data?.toString() ?: "网盘解析组件出错")
         }
@@ -414,6 +446,7 @@ object PanEngine {
         val closed = writer
         writer = null
         closed?.close()
+        XunleiWeb.cancelAll()
         proc = null
         for ((id, request) in callbacks) {
             if (request.pipe === closed) take(id)?.let { deliver(it, null, "网盘解析组件已退出") }

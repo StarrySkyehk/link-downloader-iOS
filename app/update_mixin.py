@@ -198,7 +198,7 @@ class UpdateMixin:
             self._on_app_update(rel)
         if self.settings_panel is not None and self.settings_panel.isVisible():
             self.settings_panel.close_panel()
-        dlg = update_ui.UpdateDialog(self.centralWidget(), rel, (self.settings.proxy or '').strip())
+        dlg = update_ui.UpdateDialog(self.centralWidget(), rel, (self.settings.proxy or '').strip(), self._update_busy_count)
         res = dlg.exec()
         if res == 'skip':
             self.settings.skip_app_version = rel['version']
@@ -208,25 +208,35 @@ class UpdateMixin:
         elif res == 'install':
             self._install_update(dlg.installer, rel)
 
-    def _install_update(self, path, rel):
-        """安装包已经下载好、sha256 也核对过了：启动它，然后退出软件（安装程序要替换程序文件）。"""
-        from . import update_ui
-        active = [t for t in self.manager.tasks if t.status in (core.RUNNING, core.MERGING, core.QUEUED)]
+    def _talks(self):
+        """还在抓评论的窗口，多半转到后台了"""
+        return [d for d in self._comment_dialogs if d.running]
+
+    def _update_busy_count(self):
         pc = self._pan_counts()
-        n = len(active) + pc['running'] + pc['queued']
-        if n and not ui.confirm(self, f'还有 {n} 个任务没下完，现在安装新版本吗？',
-                                '安装时软件会退出，装好后自动重新打开。已下载的部分会保留：'
-                                '视频下次下载同一清晰度时自动续传，网盘文件重新打开后自动继续。' + self._live_note(active) + '\n'
-                                '选「稍后」的话，安装包留着，下次点「下载并安装」不用重新下载。',
-                                ok='现在安装', cancel='稍后'):
+        active = sum(t.status in (core.RUNNING, core.MERGING, core.QUEUED) for t in self.manager.tasks) + len(self._talks())
+        return active + pc['running'] + pc['queued'] + (self.cloud.pending() if self.cloud else 0) + self.ai.pending(everyone=True)
+
+    def _install_update(self, path, rel):
+        """退出前再确认任务、安装位置和文件内容。任何一步没通过都留在原版。"""
+        from . import install_update, task_store
+        if self._update_busy_count():
+            ui.alert(self, '还有任务正在进行', '请等任务完成后再点下载并安装。已核对的安装包会保留。')
             return
         try:
-            update_ui.run_installer(path)
+            task_store.save(self.manager.tasks)
+            self.settings.save()
+            if self.cloud and not self.cloud.checkpoint():
+                raise OSError('云盘队列保存失败')
         except Exception as e:  # noqa: BLE001
-            ui.alert(self, '安装程序没有启动', f'{e}\n\n可以到下载页手动下载安装包。')
+            ui.alert(self, '任务或设置没有保存好，已停止更新', str(e))
+            return
+        try:
+            install_update.launch(path, rel['digest'])
+        except Exception as e:  # noqa: BLE001
+            ui.alert(self, '没有开始更新', f'{e}\n\n原版仍可使用，不会改装到别处。')
             return
         self._append_log('info', f'开始安装新版本 {rel["version"]}，软件即将退出')
-        self._force_quit = True
         self._quit()
 
     def _tray_message(self, title, text, icon=QSystemTrayIcon.Information):

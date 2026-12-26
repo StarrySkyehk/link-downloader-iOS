@@ -9,7 +9,6 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.CookieManager
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -196,12 +195,12 @@ class BiliLoginActivity : ComponentActivity() {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    webViewClient = object : WebViewClient() {
+                    webViewClient = object : PageClient("登录的网页中途关了（手机内存不够），请再打开一次") {
                         override fun onPageFinished(view: WebView?, url: String?) { checkWebLogin { status = it } }
                     }
                     loadUrl(LOGIN_URL)
                 }
-            })
+            }, onRelease = { it.destroy() })
         }
         // 登录成功后页面不一定跳转（有的是接口直接返回），每秒检查一次 cookies
         LaunchedEffect(Unit) {

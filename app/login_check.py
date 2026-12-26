@@ -84,15 +84,19 @@ def match(host, domain):
     return host == domain or host.endswith('.' + domain)
 
 
+# 汽水音乐的分享网页在抖音的域名下面，可是它不用登录，也没有登录的地方
+QISHUI = ('qishui.douyin.com', 'music.douyin.com')
+
+
 def key_of(url):
-    """链接 → 网站的主域名（短链接、x.com / twitter.com 算成同一个；视频号算腾讯元宝）"""
+    """链接 → 网站的主域名（短链接、x.com / twitter.com 算成同一个；视频号算腾讯元宝）。不用登录的（汽水音乐）是空的"""
     if _CHANNELS_RE.match(url or ''):
         return 'tencent.com'
     try:
         host = (urllib.parse.urlsplit(url or '').hostname or '').lower()
     except ValueError:
         return ''
-    return host_key(host)
+    return '' if host in QISHUI else host_key(host)
 
 
 # 同一个主域名下的别名和短链只用于判断归属，不放宽发送 Cookie 的域名限制。

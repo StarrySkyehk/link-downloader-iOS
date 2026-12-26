@@ -6,7 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -139,17 +141,53 @@ internal fun TasksScreen(vm: MainViewModel, back: () -> Unit) {
                 EmptyState("还没有下载任务", "在首页粘贴视频、网盘、磁力或 Telegram 链接，点「下载」；下载在后台进行，通知栏显示进度")
             }
             items(vm.pan.batches.reversed(), key = { "b${it.id}" }) { PanBatchCard(it, vm) }
-            val pause = vm.tasks.any { it.pausable }
-            val resume = vm.tasks.any { it.canResume }
-            if (pause || resume) item(key = "videoActions") {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("视频任务", Modifier.weight(1f), color = P.text2, fontSize = 14.sp)
-                    if (pause) TextButton(onClick = { vm.pauseVideos() }) { Text("全部暂停", color = P.brand) }
-                    if (resume) TextButton(onClick = { vm.resumeVideos() }) { Text("全部继续", color = P.brand) }
-                }
-            }
+            if (vm.tasks.any { it.unfinished || it.status == TaskStatus.FAILED }) item(key = "videoActions") { VideoActions(vm) }
             items(vm.tasks.reversed(), key = { "t${it.id}" }) { TaskCard(it, vm) }
         }
+    }
+}
+
+/** 视频任务上面那一行：全部暂停、继续、取消。字体调得很大时按钮换到下一行 */
+@Composable
+private fun VideoActions(vm: MainViewModel) {
+    var ask by remember { mutableStateOf<CancelAsk?>(null) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("视频任务", color = P.text2, fontSize = 14.sp)
+        FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
+            if (vm.tasks.any { it.pausable }) TextButton(onClick = { vm.pauseVideos() }) { Text("全部暂停", color = P.brand) }
+            if (vm.tasks.any { it.canResume }) TextButton(onClick = { vm.resumeVideos() }) { Text("全部继续", color = P.brand) }
+            TextButton(onClick = { ask = CancelAsk(vm.tasks, vm.waitingCount) }) { Text("全部取消", color = P.text3) }
+        }
+    }
+    ask?.let { a ->
+        val go = { failed: Boolean -> ask = null; vm.cancelVideos(failed) }
+        AlertDialog(onDismissRequest = { ask = null }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
+            title = { Text(a.title, color = P.text, fontSize = 18.sp) },
+            text = { Text(a.text, color = P.text2, fontSize = 14.sp, lineHeight = 21.sp, modifier = Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                if (a.todo > 0 && a.failed > 0) TextButton(onClick = { go(true) }) { Text("连失败的 ${a.failed} 个一起清掉", color = P.err) }
+                TextButton(onClick = { go(a.todo == 0) }) {
+                    Text(if (a.todo == 0) "清掉" else if (a.failed > 0) "取消没下完的" else "全部取消", color = P.err)
+                }
+            },
+            dismissButton = { TextButton(onClick = { ask = null }) { Text("返回", color = P.text2) } })
+    }
+}
+
+/** 点「全部取消」时问的话，和电脑版 gui.py 的 _cancel_all 一样。[waiting]：还在解析、说好解析完自动下载的有几个 */
+internal class CancelAsk(tasks: List<DownloadTask>, waiting: Int) {
+    val todo = tasks.count { it.unfinished } + waiting
+    val failed = tasks.count { it.status == TaskStatus.FAILED }
+    val title = if (todo > 0) "取消没下完的 $todo 个任务？" else "清掉失败的 $failed 个任务？"
+    val text: String = run {
+        val gone = "下到一半的部分会删掉，以后要从头下。已经下好的文件不动。"
+        val what = listOf("下载中" to TaskStatus.RUNNING, "等待中" to TaskStatus.QUEUED, "已暂停" to TaskStatus.PAUSED)
+            .map { (name, status) -> name to tasks.count { it.status == status } }.filter { it.second > 0 }
+        listOfNotNull(
+            if (todo == 0) "会从列表移除，$gone" else null,
+            if (what.isNotEmpty()) what.joinToString("、") { "${it.first} ${it.second} 个" } + "，都会停下并从列表移除。$gone" else null,
+            if (waiting > 0) "还在解析的 $waiting 个照常解析，解析完不再自动下载。" else null,
+            if (todo > 0 && tasks.any { it.active && !it.unfinished }) "已经下完、正在合并处理的会做完。" else null).joinToString("\n")
     }
 }
 
@@ -195,7 +233,8 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     PlatformTag(task.platform)
                     val extras = listOfNotNull(if (task.burn) "弹幕版" else null,
-                        if (task.subCount > 0) "+${task.subCount} 个字幕" else null, if (task.coverSaved) "+封面" else null)
+                        if (task.subCount > 0) "+${task.subCount} 个字幕" else null, if (task.lyrics) "+歌词" else null,
+                        if (task.coverSaved) "+封面" else null)
                     Text("  ${task.tag}" + extras.joinToString("") { "  $it" }, color = P.text3, fontSize = 12.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis)
                 }

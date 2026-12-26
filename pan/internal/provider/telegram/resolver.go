@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,11 +38,64 @@ const (
 type taskSource struct {
 	Peer    Peer   `json:"peer"`
 	MsgID   int    `json:"msg"`
-	DocID   int64  `json:"doc"`
+	DocID   int64  `json:"doc"` // 原有文档 ID，照片任务为 photo.id
 	DocHash int64  `json:"dh"`
 	FileRef []byte `json:"ref"`
 	DC      int    `json:"dc"`
 	Size    int64  `json:"size"`
+	Photo   string `json:"photo,omitempty"` // 照片的尺寸标识。旧任务和文档保持为空
+	Owner   int64  `json:"owner,omitempty"` // 私聊任务绑定发起下载的账号
+}
+
+func (it *Item) source(peer Peer, owner int64) taskSource {
+	src := taskSource{Peer: peer, MsgID: it.MsgID, Size: it.Size}
+	if peer.Kind == kindDirect {
+		src.Owner = owner
+		src.Peer.Title, src.Peer.Username = "", ""
+	}
+	if p := it.photo; p != nil {
+		src.DocID, src.DocHash, src.FileRef, src.DC, src.Photo = p.ID, p.AccessHash, p.FileReference, p.DCID, it.photoSize
+	} else if d := it.doc; d != nil {
+		src.DocID, src.DocHash, src.FileRef, src.DC = d.ID, d.AccessHash, d.FileReference, d.DCID
+	}
+	return src
+}
+
+func (src taskSource) location() tg.InputFileLocationClass {
+	if src.Photo != "" {
+		return &tg.InputPhotoFileLocation{ID: src.DocID, AccessHash: src.DocHash, FileReference: src.FileRef, ThumbSize: src.Photo}
+	}
+	return &tg.InputDocumentFileLocation{ID: src.DocID, AccessHash: src.DocHash, FileReference: src.FileRef}
+}
+
+var errMediaChanged = errors.New("这条消息里的文件已经被删除或替换了")
+
+func accessDenied(err error) bool {
+	return errors.Is(err, errProtected) || errors.Is(err, errInaccessible) || errors.Is(err, ErrNotLoggedIn) ||
+		tgerr.Is(err, "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID", "USER_ID_INVALID", "USER_DEACTIVATED")
+}
+
+func (src taskSource) sameAttachment(next taskSource) bool {
+	return next.MsgID == src.MsgID && next.DocID == src.DocID && next.Photo == src.Photo && (src.Size == 0 || next.Size == src.Size)
+}
+
+// 刷新文件引用时要核对所属对话、具体消息和图片尺寸，防止与已保存的部分串在一起。
+func (src taskSource) refreshed(msgs []tg.MessageClass) (taskSource, error) {
+	for _, mc := range msgs {
+		if mc.GetID() != src.MsgID || !src.Peer.owns(mc) {
+			continue
+		}
+		if msg, ok := mc.(*tg.Message); ok && protected(msg) {
+			return taskSource{}, errProtected
+		}
+		if it := itemFromMessage(mc); it != nil {
+			next := it.source(src.Peer, src.Owner)
+			if src.sameAttachment(next) {
+				return next, nil
+			}
+		}
+	}
+	return taskSource{}, errMediaChanged
 }
 
 // TaskRequests 把选中的文件转成下载任务（ids 是扫描结果里的 ID）。找不到的 ID 放在 errs 里。
@@ -50,20 +104,24 @@ func (m *Manager) TaskRequests(sessionID string, ids []string, saveDir string) (
 	if err != nil {
 		return nil, nil, err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	for _, id := range ids {
 		n, _ := strconv.Atoi(id)
+		sess.mu.Lock()
 		it := sess.items[n]
-		if it == nil || it.doc == nil {
+		sess.mu.Unlock()
+		if it == nil || it.doc == nil && it.photo == nil {
 			errs = append(errs, fmt.Sprintf("第 %s 条消息不在扫描结果里", id))
 			continue
 		}
-		d := it.doc
-		src, _ := json.Marshal(taskSource{Peer: sess.peer, MsgID: it.MsgID, DocID: d.ID, DocHash: d.AccessHash,
-			FileRef: d.FileReference, DC: d.DCID, Size: d.Size})
+		src, err := m.store.encodeSource(it.source(sess.peer, sess.login.user))
+		if err != nil {
+			return nil, nil, err
+		}
 		reqs = append(reqs, queue.AddRequest{Provider: ProviderID, Source: src, Name: it.Name, NameFixed: true,
-			SaveDir: saveDir, Size: d.Size})
+			SaveDir: saveDir, Size: it.Size})
+	}
+	if !m.sessionActive(sess) {
+		return nil, nil, errChooseAgain
 	}
 	return reqs, errs, nil
 }
@@ -77,49 +135,56 @@ func NewResolver(m *Manager) *Resolver { return &Resolver{m: m} }
 // Resolve 实现 queue.Resolver：给出读取文件内容的方法（不是 HTTP 地址）。
 // refresh 为 true 表示文件信息（file_reference）过期了：重新读一次消息拿新的。
 func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh bool) (*engine.Source, error) {
-	var src taskSource
-	if err := json.Unmarshal(raw, &src); err != nil {
+	m := r.m
+	src, err := m.store.decodeSource(raw)
+	if err != nil {
 		return nil, engine.Permanent(errors.New("任务信息损坏，请删除后重新下载"))
 	}
-	m := r.m
-	_, api, err := m.api(ctx)
+	if err := m.store.checkOwner(src.Owner); err != nil {
+		return nil, err
+	}
+	login := m.store.currentLogin()
+	client, api, err := m.api(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNotLoggedIn) || errors.Is(err, ErrNoAPI) {
 			return nil, engine.Permanent(&friendlyError{msg: "Telegram 没有登录：登录后点「继续」", err: err})
 		}
 		return nil, err
 	}
-	out := &engine.Source{Size: src.Size, MaxConns: connsPerFile}
-	if refresh || len(src.FileRef) == 0 {
+	if refresh {
 		engine.ReportPhase(ctx, "正在重新获取文件信息…")
-		msgs, err := m.getMessages(ctx, api, src.Peer, []int{src.MsgID})
-		if err != nil {
-			if telegram.IsAuthLost(err) {
-				_ = m.store.clearLogin()
-				m.dropClientAsync()
-				return nil, engine.Permanent(problem.With(problem.LoginExpired, errors.New("Telegram 登录已失效：重新登录后点「继续」")))
-			}
-			if tgerr.Is(err, "CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_ID_INVALID", "PEER_ID_INVALID", "USER_ID_INVALID") {
-				return nil, engine.Permanent(friendly(err))
-			}
-			return nil, friendly(err)
-		}
-		var doc *tg.Document
-		for _, mc := range msgs {
-			if it := itemFromMessage(mc); it != nil && it.doc.ID == src.DocID {
-				doc = it.doc
-			}
-		}
-		if doc == nil {
-			return nil, engine.Permanent(errors.New("这条消息里的文件已经被删除或替换了"))
-		}
-		src.FileRef, src.DocHash, src.DC, src.Size = doc.FileReference, doc.AccessHash, doc.DCID, doc.Size
-		out.Size = doc.Size
-		out.Persist, _ = json.Marshal(src)
+	} else {
+		engine.ReportPhase(ctx, "正在核对 Telegram 附件和保存权限…")
 	}
-	loc := &tg.InputDocumentFileLocation{ID: src.DocID, AccessHash: src.DocHash, FileReference: src.FileRef}
+	// 旧引用仍有效不代表仍有权下载，也不保证这条消息没有被替换。开始和恢复都重新核对。
+	previous := src
+	src, err = m.recheck(ctx, api, login, previous)
+	if err != nil {
+		if telegram.IsAuthLost(err) {
+			m.authLost(client, login)
+			return nil, engine.Permanent(problem.With(problem.LoginExpired, errors.New("Telegram 登录已失效：重新登录后点「继续」")))
+		}
+		if errors.Is(err, errMediaChanged) || accessDenied(err) {
+			return nil, engine.Permanent(friendly(err))
+		}
+		return nil, friendly(err)
+	}
+	out := &engine.Source{Size: src.Size, MaxConns: connsPerFile}
+	if src.DocHash != previous.DocHash || src.DC != previous.DC || src.Size != previous.Size || !bytes.Equal(src.FileRef, previous.FileRef) {
+		out.Persist, err = m.store.encodeSource(src)
+		if err != nil {
+			return nil, engine.Permanent(err)
+		}
+	}
+	loc := src.location()
 	dc := src.DC
 	out.Open = func(ctx context.Context, offset, end int64) (io.ReadCloser, error) {
+		if err := m.store.checkOwner(src.Owner); err != nil {
+			return nil, err
+		}
+		if login != m.store.currentLogin() {
+			return nil, engine.Permanent(ErrNotLoggedIn)
+		}
 		// 每次都取当前的连接：中途换了代理、重新登录过，旧的连接已经关掉了，重试时不能还用它
 		cur, err := m.client(ctx)
 		if err != nil {
@@ -129,7 +194,10 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 		if err != nil {
 			return nil, friendly(err)
 		}
-		return &fileReader{ctx: ctx, m: m, api: tg.NewClient(inv), loc: loc, size: out.Size, dc: dc, lane: m.lane(dc),
+		if login != m.store.currentLogin() {
+			return nil, engine.Permanent(ErrNotLoggedIn)
+		}
+		return &fileReader{ctx: ctx, m: m, api: tg.NewClient(inv), client: cur, login: login, loc: loc, owner: src.Owner, size: out.Size, dc: dc, lane: m.lane(dc),
 			pos: offset - offset%partAlign, skip: int(offset % partAlign), end: end}, nil
 	}
 	return out, nil
@@ -137,18 +205,21 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
 
 // fileReader 从 Telegram 一块一块地读文件（从 pos 开始，读到 end 为止）。
 type fileReader struct {
-	ctx  context.Context
-	m    *Manager
-	dc   int
-	lane *lane
-	api  *tg.Client
-	loc  *tg.InputDocumentFileLocation
-	size int64
-	pos  int64 // 下一块从哪里开始读（4KB 对齐）
-	skip int   // 下一块开头要丢掉的字节数（起点没对齐时）
-	end  int64
-	buf  []byte
-	eof  bool
+	client *telegram.Client
+	login  loginStamp
+	ctx    context.Context
+	m      *Manager
+	dc     int
+	lane   *lane
+	api    *tg.Client
+	loc    tg.InputFileLocationClass
+	owner  int64
+	size   int64
+	pos    int64 // 下一块从哪里开始读（4KB 对齐）
+	skip   int   // 下一块开头要丢掉的字节数（起点没对齐时）
+	end    int64
+	buf    []byte
+	eof    bool
 }
 
 // partLimit 返回从 pos 开始这一块可以读多少：不超过 want（1MB 的 1/2ⁿ），而且不跨过下一个 1MB 边界。
@@ -171,6 +242,11 @@ type part struct {
 }
 
 func (r *fileReader) Read(p []byte) (int, error) {
+	if r.owner != 0 {
+		if err := r.m.store.checkOwner(r.owner); err != nil {
+			return 0, err
+		}
+	}
 	for len(r.buf) == 0 {
 		if r.eof || r.pos >= r.end || (r.size > 0 && r.pos >= r.size) {
 			return 0, io.EOF
@@ -184,8 +260,13 @@ func (r *fileReader) Read(p []byte) (int, error) {
 		if r.ctx.Err() != nil {
 			return 0, r.ctx.Err()
 		}
+		if r.owner != 0 {
+			if err := r.m.store.checkOwner(r.owner); err != nil {
+				return 0, err
+			}
+		}
 		timedOut := errors.Is(err, context.DeadlineExceeded)
-		if took > slowPart || err != nil {
+		if r.owner == 0 && (took > slowPart || err != nil) {
 			log.Printf("Telegram 下载：DC%d 第 %d MB 起的 %d KB 用了 %.1f 秒（%v）", r.dc, pos>>20, res.limit>>10, took.Seconds(),
 				errText(err))
 		}
@@ -254,8 +335,7 @@ func (r *fileReader) mapErr(err error) error {
 		}
 	}
 	if telegram.IsAuthLost(err) {
-		_ = r.m.store.clearLogin()
-		r.m.dropClientAsync()
+		r.m.authLost(r.client, r.login)
 		return engine.Permanent(problem.With(problem.LoginExpired, errors.New("Telegram 登录已失效：重新登录后点「继续」")))
 	}
 	return friendly(err) // 网络问题等：引擎会自动重试

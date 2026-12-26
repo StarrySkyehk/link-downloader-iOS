@@ -7,11 +7,12 @@ import urllib.request
 
 PROVIDER = 'telegram'
 NAME = 'Telegram'
-KINDS = ('video', 'audio', 'voice', 'round', 'file')
-KIND_NAMES = {'post': '这条消息', 'video': '视频', 'audio': '音频', 'voice': '语音', 'round': '视频消息', 'file': '文件'}
-KIND_ICONS = {'video': 'film', 'audio': 'music', 'voice': 'mic', 'round': 'film', 'file': 'file_text'}
-PEER_KINDS = {'channel': '频道', 'group': '群组', 'chat': '群组', 'bot': '机器人', 'saved': 'Saved Messages'}
-PRIVATE_KINDS = ('bot', 'saved')       # 和机器人的私聊、自己的收藏夹：里面的消息没有链接
+KINDS = ('video', 'photo', 'gif', 'audio', 'voice', 'round', 'file')
+KIND_NAMES = {'post': '这条消息', 'video': '视频', 'photo': '图片', 'gif': '动图', 'audio': '音频', 'voice': '语音',
+              'round': '视频消息', 'file': '文件'}
+KIND_ICONS = {'video': 'film', 'photo': 'image', 'gif': 'film', 'audio': 'music', 'voice': 'mic', 'round': 'film', 'file': 'file_text'}
+PEER_KINDS = {'channel': '频道', 'group': '群组', 'chat': '群组', 'bot': '机器人', 'saved': 'Saved Messages', 'private': '私聊'}
+PRIVATE_KINDS = ('bot', 'saved', 'private')  # 私聊、收藏夹里的消息没有链接
 SAVED_URL = 'tg://saved'               # 收藏夹（本软件自己定的写法，Telegram 没有收藏夹的链接）
 SCAN_BATCH = 100
 
@@ -36,6 +37,8 @@ def has_tg_link(text):
 
 def link_key(link):
     """同一个频道里同一条消息（或整个频道）只开一张卡片。"""
+    if link.get('token'):
+        return 'private:' + link['token']
     if link.get('saved') or link.get('url') == SAVED_URL:
         base = 'saved'
     elif link.get('username'):
@@ -98,7 +101,9 @@ def fmt_count(n):
 def item_meta(it):
     """一行里「标题」以外的信息：分辨率、「视频文件」。"""
     bits = []
-    if it.get('height') and it.get('kind') in ('video', 'round', 'file'):
+    if it.get('height') and it.get('width') and (it.get('kind') in ('photo', 'gif') or (it.get('mime') or '').startswith('image/')):
+        bits.append(f'{it["width"]}×{it["height"]}')
+    elif it.get('height') and it.get('kind') in ('video', 'round', 'file'):
         h = min(it['height'], it.get('width') or it['height'])
         bits.append(f'{h}p' if h >= 144 else f'{it.get("width")}×{it["height"]}')
     if it.get('kind') == 'file' and (it.get('mime') or '').startswith('video/'):

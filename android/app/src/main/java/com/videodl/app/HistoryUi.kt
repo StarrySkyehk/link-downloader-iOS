@@ -28,6 +28,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,25 +59,28 @@ internal fun SearchField(value: String, onChange: (String) -> Unit, hint: String
 
 @Composable
 internal fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Unit) {
-    var confirmClear by remember { mutableStateOf(false) }
     val section = vm.sections.firstOrNull { it.id == vm.historySection }
     val downloads = vm.historyMode == "downloads"
     val kind = if (downloads) "" else section?.kind ?: vm.historyKind
     val c = vm.counts
     val model = vm.historyModel
-    val selection = model.selection
-    val picking = selection != null && !downloads
-    val leave = { if (picking) model.selection = null else back() }
+    val picker = model.picker
+    val selection = picker.selected
+    val picking = selection != null
+    val canAct = !picker.busy && !model.deleting
+    val visibleCount = if (downloads) vm.history.size else vm.parses.size
+    val leave = { if (picking) picker.cancel() else back() }
     androidx.activity.compose.BackHandler(enabled = picking, onBack = leave)
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
-        TopBar(if (picking) "已选 ${selection!!.size} 条" else section?.name ?: if (downloads) "已下载的视频" else "历史记录", leave) {
+        TopBar(if (picking) "已选 ${selection.size} 条" else section?.name ?: if (downloads) "已下载的视频" else "历史记录", leave) {
             if (picking) {
-                TextButton(onClick = { model.selection = null }) { Text("取消") }
+                TextButton(onClick = picker::cancel) { Text("取消") }
             } else if (section != null) RoundIcon(LineIcons.Edit, { vm.sectionEditor = SectionEdit(section, null, section.kind) }, size = 44.dp, iconSize = 21.dp)
-            else if (if (downloads) vm.history.isNotEmpty() else vm.parses.isNotEmpty())
-                RoundIcon(LineIcons.Trash, { confirmClear = true }, size = 44.dp, iconSize = 21.dp)
+            else if (visibleCount > 0 && vm.historySearch.isEmpty())
+                RoundIcon(LineIcons.Trash, { model.requestDeletion(shortcut = true) }, size = 44.dp, iconSize = 21.dp, enabled = canAct,
+                    modifier = Modifier.semantics { contentDescription = "清空当前分类的记录" })
         }
-        SearchField(vm.historySearch, { vm.historySearch = it; vm.loadHistory(it) }, "搜索标题、作者或平台",
+        SearchField(vm.historySearch, { vm.historySearch = it; vm.loadHistory() }, "搜索标题、作者或平台",
             Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth())
         // 筛选：全部 / 视频 / 网盘 是解析记录，「已下载的视频」是下载记录；选了网盘或已下载后再列出对应的分区
         val group = if (downloads) "video" else if (kind == "pan") "pan" else ""
@@ -102,19 +110,33 @@ internal fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Un
                 item { FilterChipRow(LineIcons.FolderPlus, "新建分区", false) { vm.sectionEditor = SectionEdit(null, null, group) } }
             }
         }
-        if (!downloads && vm.parses.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+        if (visibleCount > 0 || picking) {
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
                 if (picking) {
-                    TextButton(enabled = !selection.isNullOrEmpty(), onClick = model::submitSelection) { Text("重新解析（${selection!!.size}）") }
+                    val n = selection.size
+                    TextButton(enabled = canAct, onClick = model::toggleAll) {
+                        Text(if (picker.allSelected) "取消全选" else "全选")
+                    }
+                    TextButton(enabled = canAct, onClick = model::submitSelection) {
+                        Text(if (n == 0) "全部解析" else "重新解析（$n）")
+                    }
+                    TextButton(enabled = canAct, onClick = { model.requestDeletion() },
+                        colors = ButtonDefaults.textButtonColors(contentColor = P.err)) {
+                        Text(if (n == 0) "全部删除" else "删除（$n）")
+                    }
                 } else {
-                    TextButton(onClick = { model.selection = emptySet() }) { Text("多选解析", color = P.accent) }
+                    TextButton(enabled = canAct, onClick = model::startSelection) { Text("多选") }
                 }
             }
         }
+        if (!canAct && picker.deletion == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = P.accent)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 20.dp)) {
             item {
                 Text(when {
-                    picking -> "勾选要重新解析的记录。切换分类、分区或搜索会清空选择。"
+                    picking && visibleCount >= HISTORY_PAGE_SIZE -> "列表只显示前 $HISTORY_PAGE_SIZE 条，全选和全部操作包括其余符合条件的记录。"
+                    picking -> "勾选要操作的记录。切换分类、分区或搜索会清空选择。"
+                    visibleCount >= HISTORY_PAGE_SIZE -> "当前最多显示 $HISTORY_PAGE_SIZE 条，多选时可以全选所有符合条件的记录。"
+                    vm.historySearch.isNotEmpty() -> "找到 $visibleCount 条记录"
                     section?.kind == "video" -> "这个分区有 ${section.count} 个下载好的视频" + if (section.builtin) "（${section.name} 的视频下载后自动放进来）" else ""
                     section != null -> "这个分区有 ${section.count} 个网盘分享，点一下重新解析" + if (section.builtin) "（解析过的${section.name}分享自动放进来）" else ""
                     downloads -> "共 ${vm.history.size} 个下载好的视频"
@@ -137,10 +159,19 @@ internal fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Un
             }
         }
     }
-    if (confirmClear) VdAlert(
-        title = if (downloads) "清空视频下载记录？" else "清空${mapOf("video" to "视频的", "pan" to "网盘分享的")[kind] ?: "全部"}解析记录？",
-        text = if (downloads) "只删除记录，不会删除已经下载的视频文件。" else "网盘分区里保存的分享链接也会一起清空。",
-        confirm = "清空", danger = true, onConfirm = { confirmClear = false; vm.clearHistory() }, onDismiss = { confirmClear = false })
+    picker.deletion?.let { plan ->
+        VdAlert(title = plan.title, text = plan.description(section?.name),
+            confirm = "删除记录", danger = true, onConfirm = { model.deleteSelection(plan) }, onDismiss = picker::dismissDelete)
+    }
+}
+
+/** 两种列表共用同一套多选交互。勾选时整行都是复选框，不打开文件或菜单。 */
+@OptIn(ExperimentalFoundationApi::class)
+private fun Modifier.historyClick(picker: HistoryPicker, id: Long, click: () -> Unit, menu: () -> Unit): Modifier {
+    val selected = picker.selected ?: return combinedClickable(onClick = click, onLongClick = menu)
+    return semantics { toggleableState = ToggleableState(id in selected) }
+        .combinedClickable(enabled = !picker.busy, role = Role.Checkbox,
+            onClick = { picker.toggle(id) }, onLongClick = { picker.toggle(id) })
 }
 
 /** 一条解析记录：点一下重新解析，长按出菜单（重命名、移至分区……） */
@@ -148,10 +179,8 @@ internal fun HistoryScreen(vm: MainViewModel, back: () -> Unit, goHome: () -> Un
 @Composable
 private fun ParseRow(r: ParseRecord, vm: MainViewModel, goHome: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    val selection = vm.historyModel.selection
-    Row(Modifier.fillMaxWidth().combinedClickable(
-        onClick = { if (selection != null) vm.historyModel.toggle(r.id) else { vm.reparse(r.url); goHome() } },
-        onLongClick = { if (selection == null) menu = true else vm.historyModel.toggle(r.id) })
+    val selection = vm.historyModel.picker.selected
+    Row(Modifier.fillMaxWidth().historyClick(vm.historyModel.picker, r.id, { vm.reparse(r.url); goHome() }, { menu = true })
         .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         if (selection != null) Checkbox(r.id in selection, onCheckedChange = null, modifier = Modifier.padding(end = 12.dp))
         Column(Modifier.weight(1f)) {
@@ -205,9 +234,12 @@ private fun FilterChipRow(icon: androidx.compose.ui.graphics.vector.ImageVector,
 private fun HistoryRow(h: HistoryRecord, vm: MainViewModel, goHome: () -> Unit) {
     val ctx = LocalContext.current
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().combinedClickable(onClick = { if (h.exists) openRecord(ctx, h, vm) else menu = true },
-        onLongClick = { menu = true }).padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+    val selection = vm.historyModel.picker.selected
+    Row(Modifier.fillMaxWidth().historyClick(vm.historyModel.picker, h.id,
+        { if (h.exists) openRecord(ctx, h, vm) else menu = true }, { menu = true })
+        .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        if (selection != null) Checkbox(h.id in selection, onCheckedChange = null, modifier = Modifier.padding(end = 12.dp))
         Column(Modifier.weight(1f)) {
             Text(h.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 20.sp,
                 color = if (h.exists) P.text else P.text3)
@@ -220,7 +252,7 @@ private fun HistoryRow(h: HistoryRecord, vm: MainViewModel, goHome: () -> Unit) 
                     fontSize = 12.sp, color = P.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Box {
+        if (selection == null) Box {
             RoundIcon(LineIcons.More, { menu = true }, size = 40.dp, iconSize = 20.dp)
             RecordMenu(h, vm, menu, { menu = false }, goHome)
         }

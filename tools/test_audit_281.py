@@ -212,8 +212,8 @@ class OwnershipTest(Case):
             t.files.finished(t.filepath)
             return t
 
-        self.put('ffmpeg.exe', b'')
-        self.swap(queue, ffmpeg_dir=lambda: str(self.d))
+        self.put(config.exe_name('ffmpeg'), b'')
+        self.swap(queue, ffmpeg_executable=lambda: str(self.d / config.exe_name('ffmpeg')))
         self.swap(danmaku, _has_cover=lambda *a: False, _encoder_args=lambda *a: [])
         self.swap(ffmpeg_runner, run_ffmpeg=encode)
         self.swap(gif, run_ffmpeg=encode)
@@ -486,8 +486,11 @@ class OwnershipTest(Case):
     def test_gallery_history_and_batch(self):
         from app.cloud_ui import CloudMixin
         from app.history import History
+        folder = self.d / 'demo'
+        doc = folder / 'private.txt'
 
         def fetch(ydl, urls, headers, path, on_bytes, stopped):
+            doc.write_bytes(b'personal')            # 正在下的时候，用户自己往里放了一个文件
             if path.endswith('_03.jpg'):
                 path = path[:-3] + 'webp'
             Path(path).write_bytes(b'demo')
@@ -512,15 +515,12 @@ class OwnershipTest(Case):
 
         win = Win()
         win.history = history
-        folder = self.d / 'demo'
-        folder.mkdir()
-        doc = self.put('demo/private.txt', b'personal')
         for pick, names in [((1, 9), ['demo_01.jpg', 'demo_09.jpg']),
                             ((3, 8), ['demo_03.webp', 'demo_03.mp4', 'demo_08.jpg'])]:
             t = core.DownloadTask(v, option, str(self.d))
             t.pick = pick
             m = manager()
-            m.get_settings = lambda: config.Settings(filename_template='title')
+            m.get_settings, m.places = lambda: config.Settings(filename_template='title'), history.places
             m._download(t)
             self.assertEqual(t.status, core.DONE, t.error)
             self.assertEqual(Path(t.filepath), folder)
@@ -1283,8 +1283,7 @@ class OwnershipTest(Case):
         other.files.restore(t.files.dump())
         self.assertEqual(other.files.temp(target), path)
         other.files.cleanup()
-        self.assertFalse(part.exists())
-        self.assertEqual([p.read_bytes() for p in part.parent.glob('*.old-*')], [b'old'])
+        self.assertFalse(part.parent.exists())      # 旧的半截也一起清掉，不留在用户的文件夹里
 
     def test_no_unrequested_cover(self):
         t = pc_task(self.d)

@@ -30,7 +30,7 @@ import urllib.parse
 import webbrowser
 
 from .config import DATA
-from . import secure_store, fsutil
+from . import fastdl, fsutil, secure_store
 from .secure_store import dpapi as _dpapi      # 2.5 及以前的令牌文件格式（Windows），读旧文件用
 
 DIR = os.path.join(DATA, 'gdrive')
@@ -375,9 +375,7 @@ class Drive:
     def session(self):
         import requests
         s = requests.Session()
-        proxy = (self.get_proxy() or '').strip()
-        if proxy:
-            s.proxies = {'http': proxy, 'https': proxy}
+        fastdl.use_proxy(s, self.get_proxy())
         return s
 
     def _call(self, method, url, session=None, **kw):

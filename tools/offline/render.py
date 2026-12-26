@@ -410,7 +410,7 @@ class DanmakuHintTest(unittest.TestCase):
         from app import gui
         burned = dict(extras=['zh-Hans', 'danmaku', 'burned'], filepath='a [弹幕版].mp4', burned_path='a [弹幕版].mp4')
         said = []
-        for k in ({}, dict(extras=['danmaku', 'burned'], burned_path='a [弹幕版].mp4'), burned, burned, burned):
+        for k in (dict(extras=['歌词']), dict(extras=['danmaku', 'burned'], burned_path='a [弹幕版].mp4'), burned, burned, burned):
             t = self.task(**k)
             gui.MainWindow._first_time_hint(self.win, t)
             said.append(t.hint)

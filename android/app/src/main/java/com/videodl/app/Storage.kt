@@ -11,8 +11,10 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
+import android.webkit.MimeTypeMap
 import java.io.File
 
 /**
@@ -29,6 +31,15 @@ object Storage {
     const val FOLDER = "链接解析下载器"
     const val DANMAKU_FOLDER = "弹幕数据"
     const val SUBS_FOLDER = "字幕"          // 主文件夹里只放视频（用户要求）
+
+    /** 存好的文件真正叫什么：重名的时候系统会加「 (1)」。问不到是 null */
+    fun nameOf(ctx: Context, uri: Uri): String? = runCatching {
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+    }.getOrNull()
+
+    /** 字幕文件的 (名字, 类型)：「标题.zh-CN.srt」。歌词和歌曲同名，播放器才认。有的网站只给 VTT，类型要跟着扩展名走（见 mimeOf） */
+    internal fun subtitleFile(base: String, lang: String, ext: String) =
+        (if (ext == "lrc") "$base.lrc" else "$base.$lang.$ext") to mimeOf(ext)
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
     fun location(ctx: Context): String = prefs(ctx).getString("save_location", "download") ?: "download"
@@ -66,10 +77,10 @@ object Storage {
     }
 
     /** 视频现在存在哪（给用户看）：「下载/链接解析下载器」「影片/链接解析下载器」「内部存储/Movies/.私密」 */
-    fun describe(ctx: Context): String = tree(ctx)?.let { treeLabel(it) } ?: when (location(ctx)) {
-        "movies" -> "影片/$FOLDER"
-        else -> "下载/$FOLDER"
-    }
+    fun describe(ctx: Context, video: Boolean = true): String = tree(ctx)?.let { treeLabel(it) } ?: folder(location(ctx), video)
+
+    /** 选了「影片」的，只有视频放那里，声音还在「下载」（见 saveMedia） */
+    internal fun folder(location: String, video: Boolean) = (if (location == "movies" && video) "影片" else "下载") + "/$FOLDER"
 
     /** 字幕、弹幕数据存在哪（给用户看，见 saveExtra） */
     fun describeExtra(ctx: Context, subfolder: String): String = (tree(ctx)?.let { treeLabel(it) } ?: "下载/$FOLDER") + "/$subfolder"
@@ -166,7 +177,24 @@ object Storage {
         }
     }
 
-    /** 在自选文件夹（下面的 subPath 子文件夹，没有就建）里新建文件并写入；同名时系统会自动加「 (1)」 */
+    /** 按 [name] 新建文件。重名的系统会自己加「 (1)」，但是只肯加到 31，第 33 个起报错，下好的存不进去：接着从 32 起编号。
+     *  [taken]：这个名字用过了。别的 App 的、卸载重装以前的看不见，碰上了再换下一个号 */
+    internal fun <T> numbered(name: String, taken: (String) -> Boolean, create: (String) -> T): T {
+        val ext = name.substringAfterLast('.', "").let { if (it.isEmpty()) it else ".$it" }
+        val more = generateSequence(32) { it + 1 }.map { "${name.removeSuffix(ext)} ($it)$ext" }.filterNot(taken).take(10)
+        var full: Exception? = null
+        for (one in sequenceOf(name) + more) {
+            try {
+                return create(one)
+            } catch (e: Exception) {
+                if (e.message?.contains("unique file") != true) throw e        // Failed to build（自选文件夹是 create）unique file
+                full = e
+            }
+        }
+        throw checkNotNull(full)
+    }
+
+    /** 在自选文件夹（下面的 subPath 子文件夹，没有就建）里新建文件并写入 */
     private fun writeToTree(ctx: Context, tree: Uri, subPath: String, displayName: String, mime: String,
                             write: (java.io.OutputStream) -> Unit): Written {
         val r = ctx.contentResolver
@@ -177,8 +205,10 @@ object Storage {
                     ?.let { DocumentsContract.getDocumentId(it) }
                 ?: error("没法在保存位置建文件夹「$part」")
         }
-        val uri = DocumentsContract.createDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, dirId), mime, displayName)
-            ?: error("没法在保存位置「${treeLabel(tree)}」新建文件")
+        val uri = numbered(displayName, { findChild(r, tree, dirId, it) != null }) {
+            DocumentsContract.createDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, dirId), mime, it)
+                ?: error("没法在保存位置「${treeLabel(tree)}」新建文件")
+        }
         try {
             return Written(uri, writeAndHash(checkNotNull(r.openOutputStream(uri, "w")), write))
         } catch (e: Exception) {
@@ -210,7 +240,7 @@ object Storage {
         // 单独目录保留原文件名。创建不成功就停，不能复用同名的旧文件。
         val dir = File(File(cache, "cloud_upload"), java.util.UUID.randomUUID().toString())
         check(dir.mkdirs())
-        val f = File(dir, safeName(name, 120))
+        val f = File(dir, safeName(name, 120, 255))
         check(f.createNewFile())
         try {
             f.outputStream().use { out ->
@@ -251,11 +281,26 @@ object Storage {
         return true
     }
 
-    fun safeName(name: String, limit: Int = 80): String =
-        name.replace('|', '｜').replace(':', '：').replace('?', '？')      // 和电脑版一致：换成全角
+    /** [bytes]：文件名一共只能有 255 个字节，一个汉字占 3 个。标题最多用 150，别的留给清晰度、「弹幕版」、片段的时间、语言，
+     *  重名时系统加的「 (1)」，还有写的时候系统临时加在前面的「.pending-10 位数字-」：放不下的话，到最后存文件那一步才报错，前面白下 */
+    fun safeName(name: String, limit: Int = 80, bytes: Int = 150): String {
+        fun cut(text: String, limit: Int, bytes: Int): String {
+            var s = text.take(limit)
+            while (s.toByteArray().size > bytes) s = s.dropLast(1)
+            if (s.lastOrNull()?.isHighSurrogate() == true) s = s.dropLast(1)          // 表情别切成半个
+            return s.trimEnd()
+        }
+        val s = name.replace('|', '｜').replace(':', '：').replace('?', '？')      // 和电脑版一致：换成全角
             .replace(Regex("[\\\\/*\"<>\\r\\n\\t]+"), " ").replace(Regex("\\s{2,}"), " ")
-            .trim().trim('.').take(limit).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }     // 表情别切成半个
-            .ifBlank { "video" }
+            .trim().trim('.')
+        val all = cut(s, limit, bytes)
+        // B站 分P 的标题是「主标题 p12 分P名」：号会被截掉的话，改成缩主标题。不然一套课全叫一个名字，系统最多还只许 32 个重名
+        val (title, part) = PART.matchEntire(s)?.destructured ?: return all.ifBlank { "video" }
+        if (title.length + 1 + part.substringBefore(' ').length <= all.length) return all
+        val tail = " " + cut(part, limit / 4, bytes / 4)
+        return cut(title, limit - tail.length, bytes - tail.toByteArray().size) + tail
+    }
+    private val PART = Regex("(.+) (p\\d{2,}(?: .*)?)")
 
     /** content:// 地址对应的真实文件路径（App 自己保存的文件可以按路径读，上传谷歌云盘用）；找不到返回 null */
     fun pathOf(ctx: Context, uri: Uri): String? = runCatching {
@@ -316,18 +361,31 @@ object Storage {
                      write: (java.io.OutputStream) -> Unit): Uri {
         val resolver = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val uri = resolver.insert(collection, values) ?: error("无法在「$relativePath」创建文件")
+        val taken = { name: String ->
+            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?", arrayOf("$relativePath/", name), null)
+                ?.use { it.moveToFirst() } == true
+        }
+        // 重名太多，安卓 10 在新建时报错。11 起写的时候用的是「.pending-」开头的临时名字，最后换成正式名字时才报：两处都要接着编号
+        var used = displayName
+        val uri = numbered(displayName, taken) { name ->
+            used = name
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            resolver.insert(collection, values) ?: error("无法在「$relativePath」创建文件")
+        }
         publishPending(
             write = { resolver.openOutputStream(uri)!!.use(write) },
             publish = {
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                numbered(used, taken) { name ->
+                    values.clear()
+                    if (name != used) values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
             },
             discard = { resolver.delete(uri, "${MediaStore.MediaColumns.IS_PENDING} = 1", null) })
         return uri
@@ -344,10 +402,14 @@ object Storage {
         }
     }
 
+    /**
+     * 扩展名 → 类型。要和系统认的一样，对不上的话系统会改文件名：重名时把「 (1)」加在扩展名后面（「歌名.lrc (1)」，播放器就不认了），
+     * 或者再补一个扩展名（「标题.ts.m2ts」「标题.vtt.srt」）。2026-12-22 在真机上逐个试过
+     */
     fun mimeOf(ext: String): String = when (ext.lowercase()) {
         "mp4", "m4v" -> "video/mp4"
         "webm" -> "video/webm"
-        "ts" -> "video/mp2t"
+        "ts" -> systemMime(ext) ?: "video/mp2t"
         "m4a" -> "audio/mp4"
         "mp3" -> "audio/mpeg"
         "jpg", "jpeg" -> "image/jpeg"
@@ -358,6 +420,9 @@ object Storage {
         "avif" -> "image/avif"
         "mov" -> "video/quicktime"
         "xml" -> "text/xml"
-        else -> "application/octet-stream"
+        "srt" -> "application/x-subrip"
+        else -> systemMime(ext) ?: "application/octet-stream"
     }
+
+    private fun systemMime(ext: String): String? = MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext.lowercase())
 }

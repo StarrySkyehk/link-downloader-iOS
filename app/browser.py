@@ -235,8 +235,8 @@ class Browser:
             args += ['--headless=new', '--disable-gpu', '--mute-audio']
         args += [*extra, url]
         # 这个进程在软件的 Job 里：软件退出（包括崩溃）时它跟着结束，不会留下开着调试端口的浏览器
-        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        from .stdio import quiet_popen
+        self.proc = quiet_popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             self.cdp = Cdp(self._wait_ws())
         except Exception as fallback:
@@ -301,8 +301,7 @@ class Browser:
             pass
         if self.proc.poll() is None:
             # 浏览器是多进程的：连它启动的子进程一起结束
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            _kill_pid(self.proc.pid, force=True)
         try:
             os.remove(self._port_file)
         except OSError:
@@ -315,6 +314,12 @@ class Browser:
 # 这样打开的浏览器会锁住自己的 Cookie 数据库，开着的时候读不了：等用户登录好、关掉窗口（或者点「完成」由软件替他关），
 # 再像平时刷新登录那样在后台无界面地启动一下、通过调试端口读出 Cookie（那时没有网页要打开，不影响登录）。
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+
+def _kill_pid(pid, force=False):
+    """结束浏览器进程。force=False：像点 × 一样正常关闭；True：强制结束，连它启动的子进程一起。"""
+    cmd = ['taskkill', '/F', '/T', '/PID', str(pid)] if force else ['taskkill', '/PID', str(pid)]
+    subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW)
 
 
 def profile_processes():
@@ -347,9 +352,9 @@ def open_plain(url, name=''):
     close_window()                      # 一个配置目录同一时间只能有一个浏览器：先关掉嗅探 / 刷新开着的
     if profile_processes():
         close_plain()
-    subprocess.Popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
-                      '--disable-background-mode', url],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from .stdio import quiet_popen
+    quiet_popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
+                 '--disable-background-mode', url])
 
 
 def plain_open():
@@ -362,13 +367,13 @@ def close_plain(timeout=10):
     procs = profile_processes()
     for pid, main in procs:
         if main:
-            subprocess.run(['taskkill', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+            _kill_pid(pid)
     t0 = time.monotonic()
     while procs and time.monotonic() - t0 < timeout:
         time.sleep(0.5)
         procs = profile_processes()
     for pid, _main in procs:
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+        _kill_pid(pid, force=True)
     if procs:
         time.sleep(1)
 

@@ -285,4 +285,69 @@ final class LinkDownloaderTests: XCTestCase {
         XCTAssertFalse(guide.steps.isEmpty)
         XCTAssertFalse(guide.faq.isEmpty)
     }
+
+    func testVersion297Features() async throws {
+        // UC & Xunlei provider registry metadata
+        XCTAssertEqual(PAN_PROVIDERS["uc"], "UC 网盘")
+        XCTAssertEqual(PAN_PROVIDERS["xunlei"], "迅雷云盘")
+        XCTAssertTrue(PAN_LOGIN_PROVIDERS.contains("uc"))
+        XCTAssertEqual(tgKindIcon("animation", "demo.gif"), "image")
+
+        // PanEngine event handling for cleanupWarning & tgAuthLost
+        var authLostCalled = false
+        let eng = PanEngine.shared
+        let prevLost = eng.onTgAuthLost
+        let prevWarn = eng.startupWarning
+        defer {
+            eng.onTgAuthLost = prevLost
+            eng.startupWarning = prevWarn
+        }
+        eng.onTgAuthLost = { authLostCalled = true }
+        eng.startupWarning = ""
+        eng.handleEventLine(#"{"event":"tgAuthLost"}"#)
+        XCTAssertTrue(authLostCalled)
+        eng.handleEventLine(#"{"event":"cleanupWarning","data":{"provider":"xunlei","pending":1,"retained":2}}"#)
+        XCTAssertTrue(eng.startupWarning.contains("迅雷云盘"))
+        XCTAssertTrue(eng.startupWarning.contains("2"))
+
+        // Refactored Python v2.9.7 bridge helpers
+        try await Task.detached(priority: .userInitiated) {
+            try PyBridge.shared.ensureInitialized()
+        }.value
+
+        let renamed = await Task.detached {
+            PyBridge.shared.galleryName(key: "nonexistent:1", name: "photo.jpg")
+        }.value
+        XCTAssertEqual(renamed, "photo.jpg")
+
+        let targets = await Task.detached {
+            PyBridge.shared.historyTargets(mode: "parses", kind: "video", section: -1, search: "__no_match_297__")
+        }.value
+        XCTAssertEqual(targets.count, 0)
+
+        let deleted = await Task.detached {
+            PyBridge.shared.historyDeleteSelected(mode: "parses", kind: "video", section: -1, search: "__no_match_297__", ids: [])
+        }.value
+        XCTAssertEqual(deleted, 0)
+
+        // PanEngine detects UC and Xunlei share links
+        eng.start()
+        let deadline = Date().addingTimeInterval(15)
+        while !eng.alive && eng.error.isEmpty && Date() < deadline {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(eng.alive, "PanEngine failed to start: \(eng.error)")
+
+        let ucDetected = await Task.detached {
+            PanEngine.shared.detect(text: "https://drive.uc.cn/s/abcdef123456")
+        }.value
+        XCTAssertTrue(ucDetected.contains { ($0["provider"] as? String) == "uc" }, "UC not detected: \(ucDetected)")
+
+        let xlDetected = await Task.detached {
+            PanEngine.shared.detect(text: "https://pan.xunlei.com/s/VNabcdef123456")
+        }.value
+        XCTAssertTrue(xlDetected.contains { ($0["provider"] as? String) == "xunlei" }, "Xunlei not detected: \(xlDetected)")
+
+        eng.stop()
+    }
 }

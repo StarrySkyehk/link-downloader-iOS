@@ -104,9 +104,10 @@ func proxyFor(proxy string) (func(*http.Request) (*url.URL, error), error) {
 
 // NetError 是连不上网站的错误：Error 给用户看，原来的错误在 Err 里。
 type NetError struct {
-	Proxy bool
-	Msg   string
-	Err   error
+	Proxy               bool
+	Msg                 string
+	Err                 error
+	quarkTLSInterrupted bool // 只能根据下载请求的 TLS 跟踪结果设置，不从提示文字推断
 }
 
 func (e *NetError) Error() string { return e.Msg }
@@ -140,7 +141,31 @@ func doDownloadRequest(client *http.Client, req *http.Request) (*http.Response, 
 	if errors.As(err, &op) && op.Op == "proxyconnect" {
 		return resp, err
 	}
-	return resp, &NetError{Msg: "连接夸克下载服务器时，TLS 握手中断。如果使用代理或 TUN，请检查夸克下载域名的分流规则后重试", Err: err}
+	return resp, &NetError{
+		Msg: "连接夸克下载服务器时，TLS 握手中断。如果使用代理或 TUN，请检查夸克下载域名的分流规则后重试",
+		Err: err, quarkTLSInterrupted: true,
+	}
+}
+
+// DownloadFailureCategory 只返回可写入日志的固定分类。提示、错误链原文和任务字段都可能含有私密信息。
+func DownloadFailureCategory(err error) string {
+	var disk *DiskWriteError
+	var ne *NetError
+	switch {
+	case errors.As(err, &disk):
+		if disk.Full {
+			return "磁盘空间不足"
+		}
+		return "本地写入失败"
+	case !errors.As(err, &ne):
+		return ""
+	case ne.quarkTLSInterrupted:
+		return "夸克 TLS 握手中断"
+	case errors.Is(ne.Err, io.EOF), errors.Is(ne.Err, io.ErrUnexpectedEOF):
+		return "网络连接中断"
+	default:
+		return "网络连接失败"
+	}
 }
 
 // DiskWriteError 把本地写入失败和网络错误、网盘配额用尽分开。

@@ -7,8 +7,10 @@ import sys
 import tempfile
 import types
 import unittest
-from testkit import PROGRAMS, needs, needs_program, BRIDGE
+from unittest import mock
+from testkit import PROGRAMS, needs, needs_program, net_drive, unplugged, BRIDGE
 from app import core, fastdl
+from app.config import exe_name
 from .support import core_settings
 from . import _TMP
 
@@ -648,7 +650,7 @@ class EmbedSubsTest(unittest.TestCase):
         self.logs = []
 
     def ff(self, *args):
-        subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
+        subprocess.run([os.path.join(self.FF, exe_name('ffmpeg')), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
 
     def make(self, name='片 [1080p].mp4', codec=('libx264', 'aac')):
         """和真下载的一样：先有视频，再把封面放进去（封面只有 MP4 有）"""
@@ -670,7 +672,7 @@ class EmbedSubsTest(unittest.TestCase):
         return path
 
     def streams(self, path):
-        out = subprocess.run([os.path.join(self.FF, 'ffprobe.exe'), '-v', 'error', '-show_streams', '-of', 'json', path],
+        out = subprocess.run([os.path.join(self.FF, exe_name('ffprobe')), '-v', 'error', '-show_streams', '-of', 'json', path],
                              capture_output=True, check=True).stdout
         return json.loads(out)['streams']
 
@@ -678,7 +680,7 @@ class EmbedSubsTest(unittest.TestCase):
         return [x for x in self.streams(path) if x['codec_type'] == 'subtitle']
 
     def md5(self, path):
-        return subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
+        return subprocess.run([os.path.join(self.FF, exe_name('ffmpeg')), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
                                '-f', 'streamhash', '-hash', 'md5', '-'], capture_output=True, check=True).stdout
 
     def embed(self, video, langs, autos=(), burned=''):
@@ -891,7 +893,7 @@ class OriginalAudioTest(unittest.TestCase):
         ff('-f', 'lavfi', '-i', 'color=size=160x120:rate=10:duration=2', '-c:v', 'libx264', 'silent.mp4')
         for codec, name in [('aac', 'good.mp4'), ('libmp3lame', 'other.mp4')]:
             ff('-i', 'silent.mp4', '-f', 'lavfi', '-i', 'sine=duration=2', '-c:v', 'copy', '-c:a', codec, name)
-        (folder / 'bad.mp4').write_bytes(b'damaged' * 128)
+        (folder / 'bad.mp4').write_bytes(b'damaged\0' * 128)
 
         def serve(h, n):
             body = (folder / sample).read_bytes()
@@ -904,7 +906,7 @@ class OriginalAudioTest(unittest.TestCase):
         self.addCleanup(srv.close)
         url = f'http://127.0.0.1:{srv.port}/file.mp4'
 
-        def run(cancel=False):
+        def run(cancel=False, paused=False):
             info = dict(id='s', title='样本', webpage_url=url, extractor='generic', extractor_key='Generic',
                         formats=[dict(format_id='v', url=url, ext='mp4', vcodec='avc1')])
             opt = next(o for o in core.build_options(info) if o.convert == 'm4a')
@@ -917,7 +919,7 @@ class OriginalAudioTest(unittest.TestCase):
             core.DownloadManager(core_settings, changed, lambda *_: None)._download(task)
             self.assertEqual(neighbor.read_bytes(), b'picture')
             self.assertEqual((other / 'source.mp4').read_bytes(), b'keep')
-            self.assertFalse([p for p in dest.iterdir() if p not in (other, neighbor) and p.suffix != '.m4a'])
+            self.assertEqual(paused, any(p not in (other, neighbor) and p.suffix != '.m4a' for p in dest.iterdir()))
             return task
         for sample in ('silent.mp4', 'bad.mp4', 'other.mp4'):
             task = run()
@@ -925,6 +927,25 @@ class OriginalAudioTest(unittest.TestCase):
             self.assertFalse(task.outputs)
         sample = 'good.mp4'
         self.assertEqual(run(True).status, core.CANCELED)
+        # 刚取完的那一刻退出软件：做好的留着，再来时盖掉重取。原来报一次「提取失败」
+        from app import ffmpeg_runner
+        real = ffmpeg_runner.run_ffmpeg
+
+        def quit_now(cmd, should_stop=None, **kw):
+            real(cmd, **kw)
+            quit_now.task._stop = 'pause'
+        extract = core.DownloadManager._extract_audio
+
+        def remember(manager, task, source):
+            quit_now.task = task
+            return extract(manager, task, source)
+        with mock.patch.object(core.DownloadManager, '_extract_audio', remember), mock.patch.object(ffmpeg_runner, 'run_ffmpeg', quit_now):
+            task = run(paused=True)
+        self.assertEqual((task.status, task._stop), (core.PAUSED, 'pause'))
+        task._stop = None
+        core.DownloadManager(core_settings, lambda t: None, lambda *_: None)._download(task)
+        self.assertEqual((task.status, [p.suffix for p in dest.iterdir() if p not in (other, neighbor)]), (core.DONE, ['.m4a']), task.error)
+        os.remove(task.filepath)
         with mock.patch.object(core.DownloadManager, '_publish_audio', side_effect=OSError('写入失败')):
             self.assertEqual(run().status, core.FAILED)
         self.assertFalse(list(dest.glob('*.m4a')))
@@ -946,7 +967,7 @@ class OriginalAudioTest(unittest.TestCase):
             self.assertEqual([p for p, _ in output_paths(task.outputs, str(neighbor))], [str(out)])
             self.assertNotIn(out, saved)
             saved.append(out)
-            raw = subprocess.check_output([os.path.join(os.path.dirname(PROGRAMS['ffmpeg']), 'ffprobe.exe'),
+            raw = subprocess.check_output([os.path.join(os.path.dirname(PROGRAMS['ffmpeg']), exe_name('ffprobe')),
                                            '-v', 'error', '-show_streams', '-of', 'json', out])
             streams = json.loads(raw)['streams']
             self.assertEqual([s['codec_name'] for s in streams], ['aac'])
@@ -1023,6 +1044,35 @@ class SameNameTest(unittest.TestCase):
             history.add(task)
             self.assertEqual(history.lookup(task.video.info)[0]['filepath'], task.filepath)
             self.assertEqual(output_paths(task.outputs, ''), [(task.filepath, task.outputs[0]['stamp'])])
+
+    def test_conversion_breaks_halfway(self):
+        """转 MP3 转到一半出错（被别的软件结束、盘满了）：重试只再转一次，不用重下，文件夹里只剩成品。以前下过、点了「重新下载」的也一样"""
+        from yt_dlp.postprocessor import ffmpeg
+        popen, broken = ffmpeg.Popen, []
+
+        class Killed(popen):
+            def communicate(self, *args, **kw):         # 写了几秒，还没写完就没了
+                if not broken and str(self.args[-1]).endswith('.mp3'):
+                    broken.append(self.args[-1])
+                    self.kill()
+                    self.wait()
+                    with open(self.args[-1].removeprefix('file:'), 'wb') as f:
+                        f.write(b'half')
+                return super().communicate(*args, **kw)
+        for again in (False, True):
+            with self.subTest(again=again):
+                task = self.task(1)
+                task.option.kind, task.option.convert, task.overwrite = 'audio', 'mp3', again
+                broken.clear()
+                with mock.patch.object(ffmpeg, 'Popen', Killed):
+                    self.manager._download(task)
+                self.assertEqual((task.status, len(broken)), (core.FAILED, 1), task.error)
+                sent = self.srv.count
+                self.manager._download(task)
+                self.assertEqual((task.status, self.srv.count - sent), (core.DONE, 0), task.error)
+                self.assertEqual(os.listdir(self.dest), [os.path.basename(task.filepath)])
+                self.assertGreater(os.path.getsize(task.filepath), 1000)
+                os.remove(task.filepath)
 
     def test_sequential(self):
         for template in ('title_id', 'title_quality'):
@@ -1291,6 +1341,48 @@ class SameNameTest(unittest.TestCase):
                 self.verify([task])
                 self.assertIn('bytes=1024-' + str(len(self.data['/1.mp4']) - 1), self.ranges)
 
+    def test_network_drive_connected_later(self):
+        """保存位置是网络盘 Z:，没连上时点了下载、打开过软件：连上以后点重试能下完，下了一半的接着下，取消能清干净。
+        连上前后 Windows 说的真实位置不一样，原来每次都从头下完一整份，再报「下载文件位置已变化」"""
+        from pathlib import Path
+        from unittest.mock import patch
+        import yt_dlp
+        self.settings.connections = 1
+
+        def half(_ydl, name, *args, **kwargs):
+            Path(name + '.part').write_bytes(self.data['/1.mp4'][:1024])
+            raise OSError('模拟半途失败')
+
+        def run(task):
+            (self.manager.add if task.status == core.QUEUED else self.manager.resume)(task)
+            task._settled.wait(20)
+            return task.status
+        for i, what in enumerate(('没连上时点了下载', '下到一半', '取消')):
+            with self.subTest(what):
+                self.dest = self.root / f'Z{i}'
+                net_drive(self.dest, self.root / f'nas{i}')
+                self.ranges.clear()
+                task = self.task(1)
+                if what == '没连上时点了下载':
+                    with unplugged(self.dest):
+                        task = self.task(1)
+                        self.assertEqual(run(task), core.FAILED)
+                else:
+                    with patch.object(yt_dlp.YoutubeDL, 'dl', half):
+                        self.assertEqual(run(task), core.FAILED)
+                    with unplugged(self.dest):
+                        task, = self.restart(task)
+                    self.manager.restore(task)
+                if what == '取消':
+                    self.manager.cancel(task)
+                    self.assertEqual(os.listdir(self.dest), [])
+                    continue
+                self.assertEqual(run(task), core.DONE, task.error)
+                self.verify([task])
+                self.assertEqual(os.listdir(self.dest), [os.path.basename(task.filepath)])      # 只有这一份
+                size = len(self.data['/1.mp4'])
+                self.assertEqual('bytes=1024-' + str(size - 1) in self.ranges, what == '下到一半', self.ranges)
+
     @needs('PySide6')
     def test_failed_retry_queue(self):
         from pathlib import Path
@@ -1334,6 +1426,268 @@ class SameNameTest(unittest.TestCase):
         self.assertEqual(len(history.lookup(task.video.info)), 1)
         self.assertEqual(user.read_bytes(), b'old')
         self.assertEqual(Path(task.filepath).read_bytes(), self.data['/2.mp4'])
+
+    def test_bad_cover_keeps_video(self):
+        """封面坏了（换成了网页、只下到一半、内容和扩展名对不上）：视频照样合并，有画面有声音，不留临时文件夹。
+        原来是画面和声音都下完了才报「Preprocessing: Conversion failed!」，留下两个半成品，点开一个有画面没声音"""
+        import shutil
+        from pathlib import Path
+        from .support import _Server
+        subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-y', '-i', '1.mp4', '-map', '0:v', '-c', 'copy', 'v.mp4', '-map', '0:a', '-c', 'copy', 'a.m4a',
+                        *(x for n in ('c.png', 'c.jpg', 'c.gif', 'c.avif') for x in ('-frames:v', '1', n))], cwd=self.root, check=True)
+        self.data.update({'/' + n: (self.root / n).read_bytes() for n in ('v.mp4', 'a.m4a')})
+        png, jpg, gif, avif = ((self.root / n).read_bytes() for n in ('c.png', 'c.jpg', 'c.gif', 'c.avif'))
+        page = b'<!DOCTYPE html><html><body>login</body></html>'
+
+        def serve(h, n):
+            body = {'ok.png': png, 'jpeg.png': jpg, 'page.png': page, 'page.jpg': page, 'half.png': png[:200], 'cut.png': png,
+                    'avif.png': avif, 'avif.jpg': avif, 'x.avif': avif, 'gif.jpg': gif}[h.path[1:]]
+            h.send_response(200)
+            h.send_header('Content-Length', str(len(body)))
+            h.end_headers()
+            h.wfile.write(body[:60] if h.path == '/cut.png' else body)
+        covers = _Server(serve)
+        self.addCleanup(covers.close)
+        logs = []
+        self.manager.log = lambda level, msg, *a: logs.append(f'{level} {msg}')
+        ffprobe = str(Path(PROGRAMS['ffmpeg']).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
+        both, only_save, only_embed = (True, True), (True, False), (False, True)        # 保存封面、写进视频
+        for name, good, (save, embed) in (('ok.png', True, both), ('ok.png', True, only_save), ('jpeg.png', True, both), ('jpeg.png', True, only_embed),
+                                          ('avif.png', True, both), ('avif.jpg', True, both), ('x.avif', True, only_embed), ('gif.jpg', True, only_save),
+                                          ('page.png', False, both), ('page.png', False, only_embed), ('page.jpg', False, both), ('page.jpg', False, only_save),
+                                          ('half.png', False, both), ('cut.png', False, both), ('', False, both), ('ok.png', False, (False, False))):
+            with self.subTest(cover=name, save=save, embed=embed):
+                for p in self.dest.iterdir():
+                    shutil.rmtree(p) if p.is_dir() else p.unlink()
+                logs.clear()
+                task = self.task(1)
+                url = task.video.url.rsplit('/', 1)[0]
+                task.video.info.update(formats=[dict(format_id='v', url=url + '/v.mp4', ext='mp4', vcodec='avc1', acodec='none'),
+                                                dict(format_id='a', url=url + '/a.m4a', ext='m4a', vcodec='none', acodec='mp4a')])
+                if name:
+                    task.video.info['thumbnail'] = f'http://127.0.0.1:{covers.port}/{name}'
+                task.option.format, task.save_cover, self.settings.embed_cover = 'v+a', save, embed
+                self.manager._download(task)
+                self.assertEqual(task.status, core.DONE, (task.error, task.error_raw))
+                kinds = subprocess.check_output([ffprobe, '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', task.filepath], text=True).split()
+                self.assertEqual(kinds, ['video', 'audio'] + ['video'] * (good and embed))
+                self.assertEqual(sorted(p.suffix or p.name for p in self.dest.iterdir()), ['.jpg', '.mp4'] if good and save else ['.mp4'])
+                self.assertEqual('封面' in task.note, bool(name) and save and not good, task.note)
+                for p in self.dest.glob('*.jpg'):               # 名字是 .jpg，里面就得是真的 JPG，不然有的看图软件打不开
+                    self.assertEqual(core.gallery.sniff_ext(p.read_bytes()[:16]), 'jpg')
+                if good or not (save or embed):                 # 没要封面的、封面好好的，日志里不提
+                    self.assertFalse([x for x in logs if '封面' in x])
+                if name in ('page.png', 'half.png'):        # 日志里要有真正的原因，光有「Conversion failed!」查不了
+                    self.assertRegex('\n'.join(logs), 'warning .*封面.*(Invalid PNG signature|Invalid data found|chunk too big)')
+
+    def test_cancel_while_embedding_the_cover(self):
+        """正在把封面写进文件、MP3 刚转好时点了取消：算取消，什么都不留下。原来视频照样显示「已完成」，MP3 会留在隐藏的临时文件夹里"""
+        from unittest import mock
+        from yt_dlp.postprocessor import EmbedThumbnailPP, FFmpegExtractAudioPP
+        subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-y', '-i', '1.mp4', '-frames:v', '1', 'c.jpg'], cwd=self.root, check=True)
+        self.data['/c.jpg'] = (self.root / 'c.jpg').read_bytes()
+        for convert, step in (('', EmbedThumbnailPP), ('mp3', EmbedThumbnailPP), ('mp3', FFmpegExtractAudioPP)):
+            with self.subTest(convert or 'mp4', step=step.__name__):
+                task, reached, real = self.task(1), [], step.run
+                if step is EmbedThumbnailPP:
+                    task.video.info['thumbnail'] = task.video.url.rsplit('/', 1)[0] + '/c.jpg'
+                if convert:
+                    task.option.kind, task.option.convert = 'audio', convert
+
+                def run(pp, info):
+                    reached.append(info['filepath'])
+                    if step is EmbedThumbnailPP:
+                        task._stop = 'cancel'
+                    try:
+                        return real(pp, info)
+                    finally:
+                        task._stop = 'cancel'
+                with mock.patch.object(step, 'run', run):
+                    self.manager._download(task)
+                self.assertEqual((len(reached), task.status, task.error), (1, core.CANCELED, ''))
+                self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_error_while_embedding_the_cover(self):
+        """往 MP4 里写封面写到一半出错（网络盘断了一下，马上又好了）：后半截已经挪乱了，不能显示「已完成」。重试会重新下。
+        原来 yt-dlp 只记一行日志，拿这个乱了的让 ffmpeg 再抄一份带封面的，照样算下好了"""
+        import mutagen._util
+        for args in (['-c', 'copy', '-movflags', '+faststart', 'web.mp4'], ['-frames:v', '1', 'c.jpg']):
+            subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-y', '-i', '1.mp4', *args], cwd=self.root, check=True)
+        self.data.update({'/1.mp4': (self.root / 'web.mp4').read_bytes(), '/c.jpg': (self.root / 'c.jpg').read_bytes()})
+        task = self.task(1)
+        task.video.info['thumbnail'] = task.video.url.rsplit('/', 1)[0] + '/c.jpg'
+
+        def half(f, dest, src, count, *_args):
+            f.seek(src + count - count // 2)
+            tail = f.read(count // 2)
+            f.seek(dest + count - count // 2)
+            f.write(tail)
+            raise OSError(22, 'Invalid argument')
+
+        def content(path):
+            return subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-i', str(path), '-map', '0:v:0', '-map', '0:a:0', '-f', 'md5', '-'],
+                                  capture_output=True, stdin=subprocess.DEVNULL).stdout
+        with mock.patch.object(mutagen._util, 'move_bytes', half):
+            self.manager._download(task)
+        self.assertEqual(task.status, core.FAILED)
+        self.assertIn('写封面写到一半出错', task.error)
+        self.manager._download(task)
+        self.assertEqual((task.status, task.error), (core.DONE, ''))
+        self.assertEqual(os.listdir(self.dest), [os.path.basename(task.filepath)])
+        self.assertEqual(content(task.filepath), content(self.root / '1.mp4'))
+        # 还没动到文件就写不成的（盘满了、图的格式不认）：文件是好的，照旧换 ffmpeg 写，不算失败
+        self.data['/2.mp4'] = self.data['/1.mp4']
+        task = self.task(2, '另一个')
+        task.video.info['thumbnail'] = task.video.url.rsplit('/', 1)[0] + '/c.jpg'
+        with mock.patch('mutagen.mp4.MP4.save', side_effect=OSError(28, 'No space left on device')):
+            self.manager._download(task)
+        self.assertEqual((task.status, task.error), (core.DONE, ''))
+        self.assertEqual(content(task.filepath), content(self.root / '1.mp4'))
+
+    def test_exit_while_embedding_the_cover(self):
+        """往 MP4 里写封面，要把后面的数据整个往后挪，大文件在慢的盘上要好几分钟：挪到一半退出软件，重新打开不能当成下好的。
+        原来只再写一遍封面就显示「已完成」，存下来的放到后面全是花的"""
+        import mutagen._util
+        from app import task_store
+        for args in (['-c', 'copy', '-movflags', '+faststart', 'web.mp4'], ['-frames:v', '1', 'c.jpg']):
+            subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-y', '-i', '1.mp4', *args], cwd=self.root, check=True)
+        self.data.update({'/1.mp4': (self.root / 'web.mp4').read_bytes(), '/c.jpg': (self.root / 'c.jpg').read_bytes()})
+        task = self.task(1)
+        task.video.info['thumbnail'] = task.video.url.rsplit('/', 1)[0] + '/c.jpg'
+
+        class Gone(BaseException):
+            """任务刚存好，进程就没了"""
+
+        def half(f, dest, src, count, *_args):
+            f.seek(src + count - count // 2)
+            tail = f.read(count // 2)
+            f.seek(dest + count - count // 2)
+            f.write(tail)
+            f.flush()
+            task_store.save([task])
+            raise Gone
+
+        def content(path):
+            return subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-i', str(path), '-map', '0:v:0', '-map', '0:a:0', '-f', 'md5', '-'],
+                                  capture_output=True, stdin=subprocess.DEVNULL).stdout
+        with mock.patch.object(task_store, 'PATH', str(self.root / 'tasks.json')):
+            with mock.patch.object(mutagen._util, 'move_bytes', half), self.assertRaises(Gone):
+                self.manager._download(task)
+            task, = task_store.load()
+        self.manager._download(task)
+        self.assertEqual((task.status, task.error), (core.DONE, ''))
+        self.assertEqual(os.listdir(self.dest), [os.path.basename(task.filepath)])
+        self.assertEqual(content(task.filepath), content(self.root / '1.mp4'))
+
+    def test_paused_while_getting_the_cover(self):
+        """下到一半的视频点「继续」，要先重下一遍封面：正好这时候又点暂停、退出软件，再继续还是接着下。
+        原来留下半张封面，当成临时文件夹被人动过，已经下好的几个 GB 全不要了，还一直占着磁盘"""
+        from unittest import mock
+        import yt_dlp
+        from yt_dlp.postprocessor import FFmpegThumbnailsConvertorPP
+        subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-y', '-i', '1.mp4', '-frames:v', '1', 'c.png', '-frames:v', '1', 'c.jpg'], cwd=self.root, check=True)
+        self.data.update({'/' + n: (self.root / n).read_bytes() for n in ('c.png', 'c.jpg')})
+        self.settings.connections = 1
+
+        def half(_ydl, name, *args, **kwargs):
+            with open(name + '.part', 'wb') as f:
+                f.write(self.data['/1.mp4'][:1024])
+            raise OSError('模拟半途失败')
+
+        def broken(source, dest, *args):           # 正在下封面
+            dest.write(source.read(100))
+            task._stop = stop
+            source.read()
+            raise yt_dlp.utils.DownloadCancelled()
+
+        def convert(pp, name, ext):                 # 正在转成 JPG
+            with open(name.rsplit('.', 1)[0] + '.' + ext, 'wb') as f:
+                f.write(b'half')
+            task._stop = stop
+            raise yt_dlp.utils.DownloadCancelled()
+        for cover, owner, name, fake in (('c.jpg', sys.modules[yt_dlp.YoutubeDL.__module__].shutil, 'copyfileobj', broken),
+                                         ('c.png', FFmpegThumbnailsConvertorPP, 'convert_thumbnail', convert)):
+            for stop in ('pause', 'cancel'):
+                with self.subTest(cover, stop=stop):
+                    task = self.task(1, title=cover + stop)
+                    task.save_cover, task.video.info['thumbnail'] = True, task.video.url.rsplit('/', 1)[0] + '/' + cover
+                    with mock.patch.object(yt_dlp.YoutubeDL, 'dl', half):
+                        self.manager._download(task)
+                    self.assertEqual(task.status, core.FAILED)
+                    with mock.patch.object(owner, name, fake):
+                        self.manager._download(task)
+                    if stop == 'cancel':
+                        self.assertEqual((task.status, list(self.dest.glob('.vd-*'))), (core.CANCELED, []))
+                        continue
+                    self.assertEqual(task.status, core.PAUSED)
+                    task, = self.restart(task)
+                    self.ranges.clear()
+                    self.manager._download(task)
+                    self.assertEqual((task.status, task.note), (core.DONE, ''), task.error)
+                    self.assertIn('bytes=1024-' + str(len(self.data['/1.mp4']) - 1), self.ranges)
+                    self.assertEqual(list(self.dest.glob('.vd-*')), [])
+
+    def test_audio_says_nothing_about_covers(self):
+        """「仅音频」是从视频里取的音轨，本来就不下封面：开着「封面」也不能说「封面没有存下来」"""
+        task = self.task(1)
+        task.video.info['thumbnail'] = 'http://127.0.0.1:9/c.png'
+        task.option.kind, task.option.convert, task.save_cover = 'audio', 'm4a', True
+        logs = []
+        self.manager.log = lambda level, msg, *a: logs.append(msg)
+        self.manager._download(task)
+        self.assertEqual((task.status, task.note, [x for x in logs if '封面' in x]), (core.DONE, '', []), task.error)
+        self.assertEqual([p.suffix for p in self.dest.iterdir()], ['.m4a'])
+
+    def test_locked_cover_leaves_no_folder(self):
+        """杀毒软件正好占着坏掉的封面、当时删不掉：收尾时再删一次，不留下「.vd-」文件夹"""
+        from unittest import mock
+        page = b'<!DOCTYPE html><html></html>'
+        self.data['/bad.png'] = page
+        task = self.task(1)
+        task.video.info['thumbnail'] = task.video.url.rsplit('/', 1)[0] + '/bad.png'
+        task.save_cover = True
+        remove, locked = os.remove, []
+
+        def busy(path, *a, **k):
+            if str(path).endswith('.png') and not locked:
+                locked.append(path)
+                raise PermissionError(13, 'WinError 32', str(path))
+            return remove(path, *a, **k)
+        with mock.patch('os.remove', busy):
+            self.manager._download(task)
+        self.assertEqual((task.status, len(locked)), (core.DONE, 1), task.error)
+        self.assertEqual([p.suffix or p.name for p in self.dest.iterdir()], ['.mp4'])
+
+    def test_live_cover_never_deletes_neighbors(self):
+        """录直播时文件直接写在用户的文件夹里：旁边同名的图可能是用户自己的，打不开也不能删"""
+        from types import SimpleNamespace
+        from app.core.manager import _cover_optional
+        mine = self.dest / '直播.jpg'
+        mine.write_bytes(b'not a picture')
+        info = {'thumbnails': [{'url': 'http://x/a.jpg', 'filepath': str(mine)}], '__files_to_move': {}, 'filepath': str(self.dest / '直播.ts')}
+        ydl = SimpleNamespace(run_pp=lambda pp, info: info, _write_thumbnails=lambda *a: [], params={'writethumbnail': True})
+        lost = _cover_optional(ydl, SimpleNamespace(id=1, save_cover=True), lambda *a: None, False)
+        ydl.run_pp(SimpleNamespace(pp_key=lambda: 'ThumbnailsConvertor'), info)
+        self.assertEqual((len(lost), mine.read_bytes(), info['thumbnails'][0].get('filepath')), (1, b'not a picture', None))
+        # 解析内核能单独更新：以后里面改了名字，封面这层就不管了，视频照样能下
+        self.assertEqual(_cover_optional(SimpleNamespace(run_pp=1), None, None, True), [])
+
+    def test_cover_kept_when_only_embedding_fails(self):
+        """封面本身是好的、只是没写进视频里：要保存的封面照样留着"""
+        from unittest.mock import patch
+        from yt_dlp.postprocessor.embedthumbnail import EmbedThumbnailPP
+        subprocess.run([PROGRAMS['ffmpeg'], '-v', 'error', '-y', '-i', '1.mp4', '-frames:v', '1', 'c.png'], cwd=self.root, check=True)
+        self.data['/c.png'] = (self.root / 'c.png').read_bytes()
+        task = self.task(1)
+        task.video.info['thumbnail'] = task.video.url.rsplit('/', 1)[0] + '/c.png'
+        task.save_cover = True
+
+        def fail(pp, info):
+            raise OSError('写不进去')
+        with patch.object(EmbedThumbnailPP, 'run', fail):
+            self.manager._download(task)
+        self.assertEqual((task.status, task.note), (core.DONE, ''), task.error)
+        self.assertEqual(sorted(p.suffix or p.name for p in self.dest.iterdir()), ['.jpg', '.mp4'])
 
     def test_failed_neighbors(self):
         from pathlib import Path
@@ -1647,10 +2001,47 @@ class SameNameTest(unittest.TestCase):
         video = Path(task.filepath)
         self.assertEqual(task.status, core.DONE, task.error)
         self.assertEqual(video.read_bytes(), self.data['/1.mp4'])
-        want = {str(video.with_suffix(s)): {'.zh.srt': self.INLINE.encode(), '.en.srt': self.REMOTE}[s] for s in suffixes}
+        want = {str(video.with_suffix(s)): self.REMOTE if s in ('.en.srt', '.fr.srt') else self.INLINE.encode() for s in suffixes}
         self.assertEqual({p: Path(p).read_bytes() for p in task.attachments}, want)
         self.assertEqual(sorted(o['path'] for o in task.outputs), sorted([str(video), *want]))
         self.assertEqual(sorted(str(p) for p in self.dest.rglob('*')), sorted([str(video), *want]))
+
+    def test_lyrics_share_song_name(self):
+        """歌词和歌曲同名，不带中间的「歌词」：播放器打开歌曲才会自动找到它。文件夹里别人放的同名歌词不动，这一组一起加编号"""
+        from pathlib import Path
+        lyrics = {core.LYRICS: [{'ext': 'lrc', 'data': self.INLINE}]}
+        task = self.task(1)
+        task.video.info['subtitles'] = lyrics
+        self.manager._download(task)
+        self.assertEqual(task.extras, [core.LYRICS])
+        self._delivered(task, '.lrc')
+        song, theirs = Path(task.filepath), Path(task.filepath).with_suffix('.lrc')
+        song.unlink()
+        theirs.write_bytes(b'mine')
+        again = self.task(1)
+        again.video.info['subtitles'] = lyrics
+        self.manager._download(again)
+        self.assertEqual(Path(again.filepath).name, song.stem + ' (2)' + song.suffix)
+        self.assertEqual({p: Path(p).read_text('utf-8') for p in again.attachments}, {str(Path(again.filepath).with_suffix('.lrc')): self.INLINE})
+        self.assertEqual(theirs.read_bytes(), b'mine')
+
+    def test_lyrics_after_exit_pause(self):
+        """存好歌词、正在下另一种字幕时退出：重开后接着下完，歌词还是和歌曲同名"""
+        task, reached, release = self._inline_subtitle_task()
+        subs = task.video.info['subtitles']
+        task.video.info['subtitles'] = {core.LYRICS: [{'ext': 'lrc', 'data': self.INLINE}], 'fr': subs['en']}
+        self.manager.add(task)
+        try:
+            self.assertTrue(reached.wait(6), task.error)
+            self.manager.pause_for_exit()
+            self.assertTrue(task._settled.wait(4))
+            release.set()
+            task, = self.restart(task)
+            self.manager._download(task)
+        finally:
+            release.set()
+            task._settled.wait(8)
+        self._delivered(task, '.lrc', '.fr.srt')
 
     def test_cancel_removes_inline_subtitle(self):
         for paused_first in (False, True):

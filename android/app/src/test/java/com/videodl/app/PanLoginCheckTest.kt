@@ -5,6 +5,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PanLoginCheckTest {
+    @Test fun lockedShareCannotEnableDownloadAll() {
+        for (provider in listOf("xunlei", "uc")) {
+            val s = PanShare(1L, JSONObject().put("provider", provider), 0)
+            s.roots.add(PanNode(JSONObject().put("id", "f"), 0, null))
+            s.state = "list"
+            s.note = "请先登录"
+            assertFalse(s.readyForBatch)
+            s.note = ""
+            assertTrue(s.readyForBatch)
+            s.adding = true
+            assertFalse(s.readyForBatch)
+            s.adding = false
+            s.batchIds.add(1L)
+            assertFalse(s.readyForBatch)
+        }
+    }
+
     @Test fun stageLoginOnlyBlocksDrivesThatRequireLogin() {
         val warning = JSONObject().put("text", "登录已失效").put("login", true).put("warn", true)
         for (provider in listOf("baidu", "quark", "pikpak")) {

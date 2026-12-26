@@ -40,7 +40,7 @@ class EngineProtocolTest {
             assertTrue(seen.add(name))
             when (name) {
                 "fatal" -> e.getString("data")
-                "captcha" -> assertFalse(e.has("data"))
+                "captcha", "tgAuthLost" -> assertFalse(e.has("data"))
                 "tasks" -> {
                     val data = e.getJSONObject("data")
                     assertTrue(PanTask.from(data.getJSONArray("updated").getJSONObject(0)).needLogin)
@@ -48,10 +48,21 @@ class EngineProtocolTest {
                 }
                 "progress" -> e.getJSONObject("data").getJSONArray("items")
                 "ready" -> e.getJSONObject("data").getJSONObject("settings")
+                "cleanupWarning" -> {
+                    val message = cleanupWarning(e.getJSONObject("data"))
+                    assertTrue(message.contains("迅雷云盘") && message.contains("1 项") && message.contains("2 项"))
+                    assertTrue(message.contains("重试") && message.contains("保留"))
+                }
+                "xunleiWeb" -> {
+                    val data = e.getJSONObject("data")
+                    assertEquals("list", data.getString("op"))
+                    assertTrue(data.getString("id").isNotBlank())
+                    assertTrue(data.getString("shareId").isNotBlank())
+                }
                 "addProgress", "listProgress", "tgScanProgress" -> e.getJSONObject("data").getString("sessionId")
                 else -> fail(name)
             }
         }
-        assertEquals(8, seen.size)
+        assertEquals(11, seen.size)
     }
 }

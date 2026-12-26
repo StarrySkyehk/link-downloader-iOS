@@ -1,4 +1,6 @@
 import datetime
+import functools
+import gc
 import json
 import logging
 import os
@@ -23,8 +25,8 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 from . import (
-    collection, comments, explain, help_guide, APP_NAME, APP_VERSION, avatar, bilibili, browser, core,
-    core_update, greetings, icons, pan, proc_job, runtime_update, logsafe, task_events, task_store, theme, ui,
+    ai_assistant, collection, comments, explain, help_guide, APP_NAME, APP_VERSION, avatar, bilibili, browser, core,
+    core_update, greetings, icons, install_update, pan, proc_job, runtime_update, logsafe, task_events, task_files, task_store, taskbar, theme, ui,
 )
 from .bili_dialog import BiliLoginDialog
 from .config import DATA, ROOT, Settings, ffmpeg_dir
@@ -143,6 +145,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.res_label: ElidedLabel
         self.parse_status: QLabel
         self.retry_btn: QPushButton
+        self.download_all_btn: QPushButton
         self.parse_head: QWidget
         self.parse_stack: QStackedWidget
         self.hero_spark: Spark
@@ -186,6 +189,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.pan_cards: dict
         self.pan_batches: dict
         self._pan_receipts: dict[str, int]
+        self.pan_adding: list
         self.pan_views: dict
         self.pan_lines: dict
         self._pan_captchas: set
@@ -195,6 +199,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.tg_cards: dict
         self.tg_status: dict
         self._tg_proxy: str
+        self._tg_picker: ui.Modal | None
         self.cloud: object | None
         self.cloud_drive: object | None
         self.chip_cloud: Chip | None
@@ -229,6 +234,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.gallery_images = GalleryImages(lambda: self.settings.proxy, self)     # 图文帖的小图 / 大图
         self.rows = {}              # token -> ResultRow
         self._direct_request = 0    # 只接受最近一次复制直链的核验结果
+        self._comment_dialogs = []  # 开着的、转到后台还在抓的「抓取评论」窗口
         self._next_token = 1
         self.task_views = {}        # task.id -> TaskView（下载页）
         self.task_lines = {}        # task.id -> TaskView（解析结果卡片里）
@@ -241,11 +247,14 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.bili_account = None
         self._prev_status = {}           # task.id -> 上一次的状态（判断「刚完成」）
         self._batch_done = 0             # 本轮完成数，全部完成时提示
+        self._dropping = set()           # 点了「全部取消」、下载线程还没停下来的任务：停下来就从列表移除
         self.hist_picking = False
         self.hist_submitting = False
         self.hist_rows = []
+        self.hist_selected = set()
+        self.hist_targets = {}
         self.hist_scope = None
-        self.hist_pick = self.hist_send = None
+        self.hist_pick = self.hist_send = self.hist_all = self.hist_delete = self.hist_actions = None
         self._hist_limit = 150
         self._hist_gen = 0               # 历史页 / 侧边栏的数据在后台查：只用最后一次查询的结果
         self._side_gen = 0
@@ -254,6 +263,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._render_queue = []          # 等着画内容的解析卡片（一次加入很多链接时分批画）
         self._greet_checked = 0.0
         self._awake_at = 0.0            # 上次告诉系统「还在下载，先别睡眠」的时间
+        self.taskbar = taskbar.Taskbar(self)
+        self.ai = ai_assistant.Assistant()
+        self._failed_seen = set()       # 失败了、用户也看过了的任务：任务栏图标不再为它们变红
         self.page = 'parse'
         self.fresh = False               # 点了「解析新链接」：显示首页，之前的结果暂时收起
         self.settings_panel = None
@@ -266,6 +278,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.sections = {}
         try:
             self.history = History()
+            self.manager.places, self.manager.placed = self.history.places, self.history.placed
         except Exception as e:  # noqa: BLE001 - 历史库打不开时不影响下载
             self.history = None
             log.warning('打开下载历史失败: %s', e)
@@ -310,7 +323,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh_status)
+        self.timer.timeout.connect(self._collect_garbage)
         self.timer.start(600)
+        gc.disable()                    # 改成由 _collect_garbage 来做
         QGuiApplication.instance().applicationStateChanged.connect(self._on_app_state)
         self._really_quit = False
         self.hotkey = GlobalHotkey(QApplication.instance(), self)
@@ -399,6 +414,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
     def _bg(self, work, done=None, what=''):
         """work() 放到后台线程里跑（查数据库、看文件还在不在、写历史——这些碰到慢盘会卡住界面），
         跑完把结果交回界面线程：done(结果)。后台只有一条线程，先来的先做。"""
+        if getattr(self, '_shutting_down', False):      # 退出时后台线程已经收了，侧边栏的定时刷新还会来一次
+            return
+
         def run():
             try:
                 res = work()
@@ -512,6 +530,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.tasks_status = ElidedLabel('', 'meta')
         head = self._page_header('下载', [
             button('全部暂停', self._pause_all, icon='pause'), button('全部继续', self._resume_all, icon='play'),
+            button('全部取消', self._cancel_all, icon='x', tip='没下完的都停下，从列表移除'),
             button('清除已结束', self._clear_finished, icon='trash')], self.tasks_status)
         v.addWidget(centered(head, COLUMN, (32, 0, 32, 0)))
         col = clear_widget()
@@ -603,6 +622,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             QTimer.singleShot(30, lambda: threading.Thread(target=core.preload, daemon=True).start())
 
     def nativeEvent(self, event_type, message):
+        if getattr(self, 'taskbar', None) and self.taskbar.native_event(event_type, message):
+            QTimer.singleShot(0, self._refresh_status)
         r = self.frameless.native_event(event_type, message) if getattr(self, 'frameless', None) else None
         if r is not None:
             return True, r
@@ -696,6 +717,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             if token in self.rows and task.id not in self.task_lines:
                 self._add_task_line(task, self.rows[token])
         task_events.advance(self._prev_status, task, self._on_status_changed)
+        if task.id in self._dropping and task.status not in (core.QUEUED, core.PAUSED, core.RUNNING, core.MERGING):
+            self._dropping.discard(task.id)
+            if task.status == core.CANCELED:        # 来不及停、还是下完了的，或者失败了的，留在列表里
+                self._remove_task(task)
+                return
         # 看不见的不刷新（下载页的卡片只在「下载」页可见，卡片里的进度条只在解析结果页可见）：切回来时补一次
         shown = self.isVisible() and not self.isMinimized()
         for views, page in ((self.task_views, 'tasks'), (self.task_lines, 'parse')):
@@ -786,6 +812,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 row.dm_tag.setToolTip(tip)
 
     def _discard_failed(self, task):
+        if task_files.away(task.files.root):
+            self.notify('保存位置打不开，现在清理不了。盘插好、连上以后再清理；只想移除记录，选「从列表移除」', 'error')
+            return
         if ui.confirm(self, '清理这个失败任务？', '将删除本任务保留的文件，包括已下完但未处理好的原文件。只想移除记录，请取消后选「从列表移除」。',
                       ok='清理并移除', danger=True) and task.status == core.FAILED and task._settled.is_set():
             self.manager.cancel(task)
@@ -801,10 +830,14 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                     v.deleteLater()
             self.task_row.pop(task.id, None)
             self.tasks_empty.setVisible(not (self.task_views or self.pan_views))
+            return True
+        return False
 
     def _open_file(self, task):
         # 有弹幕版时优先打开弹幕版（弹幕流畅，任何播放器都能看）
-        path = task.burned_path if task.burned_path and os.path.exists(task.burned_path) else task.filepath
+        self.open_file(task.burned_path if task.burned_path and os.path.exists(task.burned_path) else task.filepath)
+
+    def open_file(self, path):
         if path and os.path.exists(path):
             os.startfile(path)
         else:
@@ -819,9 +852,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 self.manager.pause(t)
                 n += 1
         pc = self._pan_counts()
-        if pc['running'] + pc['queued']:
+        # 失败了、过几秒会自己重试的也要停：不然刚暂停它又下起来了
+        n_pan = pc['running'] + pc['queued'] + sum(t.get('status') == pan.FAILED and bool(t.get('retryAt')) for t in self.pan.tasks.values())
+        if n_pan:
             self.pan.call('pauseAll')
-            n += pc['running'] + pc['queued']
+            n += n_pan
         more = f'正在录的 {live} 个直播没有停（要停就点它的「结束录制」）' if live else ''
         self.notify('，'.join(x for x in (f'已暂停 {n} 个任务' if n else '', more) if x) or '没有进行中的任务')
 
@@ -837,6 +872,88 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             n += pc['paused']
         self.notify(f'已继续 {n} 个任务' if n else '没有暂停的任务')
 
+    def _unfinished(self):
+        """「全部取消」管哪些：(没下完的, 失败的, 解析完要自动下载的, 正在添加的网盘文件)，前两样里是视频任务和网盘批次。
+        正在录的直播停了就接不上，录到一半的一取消就删掉了，已经下完、正在合并处理的做完就好：都不动"""
+        todo = [t for t in self.manager.tasks if t.status == core.QUEUED or t.status == core.PAUSED and not t.live
+                or t.status == core.RUNNING and not t.live and not t.recovery]
+        failed = [t for t in self.manager.tasks if t.status == core.FAILED and not t.live]
+        for b in self.pan_batches.values():
+            st = b.stats(self.pan)
+            # 失败了、过几秒会自己重试的也算没下完：不管它的话，取消以后它又下起来了
+            if st['active'] or st['paused'] or any(t.get('retryAt') for t in b.tasks(self.pan)):
+                todo.append(b)
+            elif st['failed']:
+                failed.append(b)
+        return (todo, failed, [r for r in self.rows.values() if r.auto_download and r.state == 'parsing'],
+                [a for a in self.pan_adding if self.pan.waiting(a.req) and not a.drop])
+
+    def _count_unfinished(self, items):
+        """这些任务里 (下载中, 等待中, 已暂停, 失败) 各有几个。网盘按文件数，和标题下面那一行一样"""
+        got = [s for x in items for s in ([core.QUEUED if t.get('retryAt') else t.get('status') for t in x.tasks(self.pan)]
+                                          if hasattr(x, 'task_ids') else [x.status])]
+        return [got.count(s) for s in (core.RUNNING, core.QUEUED, core.PAUSED, core.FAILED)]
+
+    def _cancel_all(self):
+        todo, failed, waiting, adding = self._unfinished()
+        counts, n_bad = self._count_unfinished(todo), self._count_unfinished(failed)[3]
+        n = sum(counts[:3]) + len(waiting) + len(adding)
+        if not n and not n_bad:
+            self.notify('没有要取消的任务')
+            return
+        gone = '下到一半的部分会删掉，以后要从头下。已经下好的文件不动。'
+        if n:
+            what = [f'{name} {k} 个' for name, k in zip(('下载中', '等待中', '已暂停'), counts) if k]
+            text = f'{"、".join(what)}，都会停下并从列表移除。{gone}' if what else ''
+            if any(x.option.kind == 'gallery' and x.files.dump()['files'] for x in todo if not hasattr(x, 'task_ids')):
+                text += '\n图文下到一半的，这次存下的几张也会删掉。'
+            if adding:
+                text += f'\n正在添加的 {len(adding)} 批网盘文件不再添加。'
+            if waiting:
+                text += f'\n还在解析的 {len(waiting)} 个照常解析，解析完不再自动下载。'
+            if any(t.live and t.status == core.RUNNING for t in self.manager.tasks):
+                text += '\n正在录的直播不会停，要停就点它的「结束录制」。'
+            if any(t.status == core.MERGING for t in self.manager.tasks):
+                text += '\n已经下完、正在合并处理的会做完。'
+            answer = ui.ask(self, f'取消没下完的 {n} 个任务？', text.strip(), (
+                ('返回', None, ''), (f'连失败的 {n_bad} 个一起清掉', 'both', 'danger'), ('取消没下完的', 'todo', 'primary')) if n_bad else (
+                ('返回', None, ''), ('全部取消', 'todo', 'danger')), width=560)
+        else:
+            answer = ui.ask(self, f'清掉失败的 {n_bad} 个任务？', f'会从列表移除，{gone}', (('返回', None, ''), ('清掉', 'both', 'danger')))
+        if not answer:
+            return
+        todo, failed, waiting, adding = self._unfinished()  # 问的时候还在下：按现在的样子重新挑，刚下完的不算
+        for row in self.rows.values():                      # 没解析成功的也算：以后点「重试」只解析，不下载
+            row.auto_download = False
+        picked = todo + failed * (answer == 'both')
+        n = sum(self._count_unfinished(picked)) + len(waiting) + len(adding)
+        self._batch_done = whole = stuck = 0    # 剩下的不是下完的，别说「全部下载完成」
+        away = functools.cache(task_files.away)     # 断了的网络盘，问一次要等好久：一个位置只问一次
+        # 先取消排队的：先停正在下的话，空出来的位置马上又开始下一个
+        for t in sorted((x for x in picked if not hasattr(x, 'task_ids')), key=lambda t: t.status == core.RUNNING):
+            # 图文里下好的几张、已经下完只是没处理好的视频，都是下好的文件：只移除记录
+            if (t.recovery or t.status == core.FAILED and t.option.kind == 'gallery') and self._remove_task(t):
+                whole += bool(t.recovery)
+                continue
+            if t.recovery:              # 正好轮到它接着处理：让它做完，不然下好的文件也一起删了
+                n -= 1
+                continue
+            if any(t.files.dump().values()) and away(t.files.root):     # 现在删不掉，移除了以后就没地方清了
+                self.manager.pause(t)
+                stuck += 1
+                continue
+            self._dropping.add(t.id)
+            self.manager.cancel(t)
+        for b in picked:
+            if hasattr(b, 'task_ids'):
+                self.pan_clear_batch(b)
+        for a in adding:                # 引擎还在读文件夹：让它停下；来不及停、已经加进来的，回话时马上移除
+            a.drop = True
+            self.pan.interrupt(a.req)
+        self.notify(f'已取消 {n - stuck} 个任务' + (
+            f'。其中 {whole} 个已经下完、只是没处理好，原文件还在下载文件夹里「.vd-」开头的文件夹' if whole else '') + (
+            f'。还有 {stuck} 个先留着：保存位置打不开，下到一半的部分现在删不掉。盘插好、连上以后再取消；盘不要了，就点任务右边的叉，再点一次移除' if stuck else ''))
+
     def _clear_finished(self):
         for t in list(self.manager.tasks):
             if t.status in (core.DONE, core.EXISTS, core.CANCELED):
@@ -851,7 +968,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         s = self.settings
         if not s.burn_hint_shown and 'burned' in task.extras and task.filepath == task.burned_path:
             task.hint, shown = 'burned', 'burn_hint_shown'
-        elif not s.sub_hint_shown and not task.subs_embedded and any(x not in ('danmaku', 'burned') for x in task.extras):
+        elif not s.sub_hint_shown and not task.subs_embedded and any(x not in ('danmaku', 'burned', core.LYRICS) for x in task.extras):
             task.hint, shown = 'subs', 'sub_hint_shown'
         else:
             return
@@ -911,6 +1028,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             lambda reason: self._show_from_tray() if reason == QSystemTrayIcon.Trigger else None)
         self.tray.messageClicked.connect(self._show_from_tray)
         self.tray.show()
+
+    def _ai_tick(self, asked):
+        """asked：AI 工具请软件接手下载"""
+        try:
+            self.ai.tick(asked)
+        except (OSError, ai_assistant.Problem) as e:        # 对方等一会儿没人接，会自己下
+            self._append_log('warning', f'没能替 AI 工具下载：{type(e).__name__}')
 
     def _show_from_tray(self):
         self.showNormal()
@@ -974,8 +1098,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             if task.burned_path and os.path.exists(task.burned_path) and task.filepath and task.filepath != task.burned_path:
                 m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: os.startfile(task.filepath))
         m.addAction(ic('folder'), '打开所在文件夹',
-                    lambda: reveal_in_explorer(task.filepath or task._expected_name or task.out_dir))
-        if task.status == core.FAILED and task.files.dump()['files']:
+                    lambda: self.reveal(task.filepath or task._expected_name or task.out_dir))
+        if task.status == core.FAILED and task.files.has_temp():
             m.addAction(ic('trash'), '清理临时文件并移除', lambda: self._discard_failed(task))
         if task.status in (core.FAILED, core.CANCELED, core.PAUSED):
             m.addAction(ic('refresh'), '重新录' if task.live else '重试 / 继续', lambda: self.manager.resume(task))
@@ -1006,9 +1130,20 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         return True
 
     def _open_dir(self):
-        d = self.settings.download_dir
-        os.makedirs(d, exist_ok=True)
-        os.startfile(d)
+        self.open_dir(self.settings.download_dir)
+
+    def open_dir(self, folder):
+        """打开保存位置，还没有的先建好"""
+        try:
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+        except OSError:
+            self.notify(core.PLACE_AWAY, 'error')
+
+    def reveal(self, path, inside=False):
+        """在资源管理器里显示。inside：是文件夹就直接打开它，不是在上一层里选中它"""
+        if not reveal_in_explorer(path, inside):
+            self.notify(core.PLACE_AWAY, 'error')
 
     def _open_settings(self, page=None):
         if self.settings_panel is None:
@@ -1119,9 +1254,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         if state == Qt.ApplicationActive:
             self._refresh_greeting()
             self._bili_recheck_soon()
-        if state != Qt.ApplicationActive or not self.settings.auto_parse_clipboard:
+        clip = QGuiApplication.clipboard()
+        # 自己复制出去的不算：简介里常有链接，一切回来就说「剪贴板里有新链接」
+        if state != Qt.ApplicationActive or not self.settings.auto_parse_clipboard or clip.ownsClipboard():
             return
-        text = QGuiApplication.clipboard().text()
+        text = clip.text()
         if not text or text == self._last_clip:
             return
         self._last_clip = text
@@ -1160,6 +1297,16 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.log_view.appendPlainText(prefix + msg)
         getattr(log, 'error' if level == 'error' else 'warning' if level == 'warning' else 'info')(msg)
 
+    @staticmethod
+    def _collect_garbage():
+        """垃圾回收只在界面线程、手上没别的事的时候做，多久做一次和 Python 自己的规矩一样。
+        让 Python 自己挑时候的话，解析、下载的线程里也会回收，碰到用完的窗口、控件就要主线程马上拆掉。
+        主线程正好在看这个窗口的话，整个软件就崩了"""
+        for n in 2, 1, 0:
+            if gc.get_count()[n] > gc.get_threshold()[n]:
+                gc.collect(n)
+                break
+
     def _refresh_status(self):
         if core.startup_log:            # 界面接上日志之前产生的消息（如内核自检）
             msgs, core.startup_log[:] = list(core.startup_log), []
@@ -1169,7 +1316,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             names, core.imported_plain[:] = list(core.imported_plain), []
             self._append_log('info', '这些 cookies 文件已加密保存，明文文件已删除：' + '、'.join(names))
             self._cookies_imported(names)
-        # 窗口缩到托盘 / 最小化时没人看：每 3 秒统计一次就够了（只更新托盘提示），回来时恢复
+        # 窗口缩到托盘 / 最小化时没人看：每 3 秒统计一次就够了（只更新托盘提示、任务栏图标），回来时恢复
         hidden = not self.isVisible() or self.isMinimized()
         want = 3000 if hidden else 600
         if self.timer.interval() != want:
@@ -1205,6 +1352,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             if tip != getattr(self, '_tray_tip', None):
                 self._tray_tip = tip
                 self.tray.setToolTip(tip)
+        self._refresh_taskbar()
         if hidden:
             return
         parts = [f'下载中 {n_run}']
@@ -1223,6 +1371,44 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             self._greet_checked = now
             self._refresh_greeting()
         self.parse_status.setText(summary)
+
+    def _refresh_taskbar(self):
+        """任务栏图标上的进度：有在下的就显示总进度；没有了，刚出过错变红，只剩暂停的变黄，都没有就清掉"""
+        if not self.isVisible():        # 收在托盘里时没有图标，放出来的是个新图标
+            self.taskbar.forget()
+            return
+        tasks = []                      # (编号, 状态, 下了多少字节, 一共多少字节)，不知道多大的一共是 0
+        for t in self.manager.tasks:
+            # 直播、还没下到东西的片段：大小不算数，和卡片上的进度条一样
+            size = 0 if t.live or t.section and not t.downloaded else t.total or bool(t.progress)
+            # 按卡片上的百分比折算，不用已下字节：HLS、图文的总大小是边下边估的，直接除会来回跳
+            tasks.append((t.id, t.status, t.progress * size, size))
+        for t in self.pan.tasks.values():
+            size = max(t.get('size') or 0, 0)
+            tasks.append((t['id'], t.get('status'), min(t.get('downloaded') or 0, size), size))
+
+        def percent(status):
+            """这个状态的任务合起来下了百分之几；都不知道多大是 None"""
+            done, size = (sum(t[i] for t in tasks if t[1] == status) for i in (2, 3))
+            return round(100 * done / size) if size else None
+
+        states = {t[1] for t in tasks}
+        failed = {t[0] for t in tasks if t[1] == core.FAILED}
+        # 窗口在前台就算看过了。看过的又重试、又失败，要重新提示
+        self._failed_seen = failed if self.isActiveWindow() else self._failed_seen & failed
+        if core.RUNNING in states:
+            done = percent(core.RUNNING)
+            self.taskbar.show(taskbar.UNKNOWN if done is None else taskbar.NORMAL, done)
+        elif core.MERGING in states:
+            self.taskbar.show(taskbar.UNKNOWN)
+        elif core.QUEUED in states:
+            pass                        # 上一个下完、下一个还没开始：保持原样，不然会闪一下
+        elif failed - self._failed_seen:
+            self.taskbar.show(taskbar.ERROR)
+        elif core.PAUSED in states:
+            self.taskbar.show(taskbar.PAUSED, percent(core.PAUSED) or 0)
+        else:
+            self.taskbar.show(taskbar.CLEAR)
 
     def closeEvent(self, event):
         if getattr(self, '_shutting_down', False):
@@ -1245,12 +1431,19 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._really_quit = False
         active = [t for t in self.manager.tasks if t.status in (core.RUNNING, core.MERGING, core.QUEUED)]
         pc = self._pan_counts()
-        n_pan = pc['running'] + pc['queued']
-        if (active or n_pan) and not self._force_quit:
+        n_own, n_ai, talks = len(active) + pc['running'] + pc['queued'], self.ai.pending(), self._talks()
+        if (n_own or n_ai or talks) and not self._force_quit:
             what = '重启' if self._restart_pending else '退出'
-            if not ui.confirm(self, f'还有 {len(active) + n_pan} 个任务没下完，确定{what}吗？',
-                              '已下载的部分会保留：视频下次下载同一清晰度时自动续传，网盘文件下次打开软件自动继续。' + self._live_note(active),
-                              ok=what, danger=True):
+            notes = (['已下载的部分会保留：视频下次下载同一清晰度时自动续传，网盘文件下次打开软件自动继续。' + self._live_note(active)] * bool(n_own)
+                     + ['AI 工具让下的会中断，要回到那边让它重试，从头下。'] * bool(n_ai)
+                     + ['正在抓的评论会停下，已经抓到的先存好。'] * bool(talks))
+            head = f'还有 {n_own + n_ai} 个任务没下完' if n_own + n_ai else '评论还没抓完'
+            front = [d for d in self._comment_dialogs if d.isVisible()]     # 总在主窗口前面，会把这一问盖住：先收起来
+            for d in front:
+                d.hide()
+            if not ui.confirm(self, f'{head}，确定{what}吗？', '\n'.join(notes), ok=what, danger=True):
+                for d in front:
+                    d.show()
                 event.ignore()
                 return
         event.accept()
@@ -1282,7 +1475,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 log.exception('退出时收尾失败：%s', fn)
 
         # 让引擎尽早开始写任务。下面的后台操作都不读写界面控件。
-        jobs = [self.pan.stop]
+        jobs = [self.pan.stop, self.ai.stop]
+        for d in self._talks():         # 停下，等它把抓到的存好
+            d.cancel.set()
+            jobs.append(d.job.join)
         if self.cloud:
             jobs.append(self.cloud.flush)
         for name in ('app.browser', 'app.webpage'):
@@ -1363,6 +1559,15 @@ def setup_app(argv):
 APP_ID = 'VideoDownloader.App'
 
 
+def _drop_old():
+    try:
+        count = install_update.drop_old()
+        if count:
+            log.info('更新前的旧版程序文件已删掉，共 %d 份', count)
+    except Exception:  # noqa: BLE001 - 删不掉只是多占地方
+        log.warning('旧版程序文件没有删成', exc_info=True)
+
+
 def run(instance=None):
     _setup_logging()
     if sys.platform == 'win32':
@@ -1400,10 +1605,15 @@ def run(instance=None):
     app.aboutToQuit.connect(win._shutdown)
     win.show()
     if instance is not None:
+        def poll():
+            if instance.activation_requested():
+                win._show_from_tray()
+            win._ai_tick(instance.ai_requested())
         activation_timer = QTimer(win)
-        activation_timer.timeout.connect(
-            lambda: win._show_from_tray() if instance.activation_requested() else None)
+        activation_timer.timeout.connect(poll)
         activation_timer.start(150)
+        QTimer.singleShot(3000, lambda: win._bg(win.ai.refresh, what='看 AI 助手的状态'))
+    QTimer.singleShot(30_000, lambda: threading.Thread(target=_drop_old, daemon=True).start())
     sys.exit(app.exec())
 
 

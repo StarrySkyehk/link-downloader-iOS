@@ -154,6 +154,9 @@ def summary(col):
     """列表卡片 / 解析记录里的一行说明：「投稿视频 305 个 · 共 19 个列表」「51 个视频」"""
     entries = col.get('entries') or []
     srcs = col.get('sources') or []
+    if col.get('posts') and col.get('source', '').startswith('douyin:'):
+        total = col['posts']['total']
+        return f'作品已读 {len(entries)}' + (f' / {total}' if total else '') + ' 个'
     if col.get('posts') and col.get('source', '').startswith('up:'):
         total = col['posts']['total']
         return f'投稿已读 {len(entries)}' + (f' / {total}' if total else '') + ' 个'
@@ -164,6 +167,15 @@ def summary(col):
         return f'{name} {n} 个 · 共 {len(srcs)} 个列表'
     n = (srcs[0].get('count') if srcs else 0) or len(entries)
     return f'{n} 个视频' if n else ''
+
+
+def post_page(source, cursor, seen, proxy=None):
+    """选集只接收当前这一页，调用方确认没有停止后再追加。"""
+    if source['key'].startswith('douyin:'):
+        from . import douyin_posts
+        return douyin_posts.more(source['uid'], cursor, seen)
+    from . import bili_lists
+    return bili_lists.post_page(source, cursor, seen, proxy=proxy)
 
 
 def playlet_title(title, no, total):
@@ -197,6 +209,8 @@ def from_playlist(pl, kind=None):
             u = f'https://www.youtube.com/watch?v={u}'
         entries.append({'url': u, 'id': e.get('id') or u, 'title': e.get('title') or e.get('id') or u,
                         'duration': e.get('duration')})
+        if kind == '抖音主页':
+            entries[-1].update({k: e.get(k) for k in ('date', 'image', 'thumbnail')})
         if e.get('episode_number'):
             entries[-1]['no'] = e['episode_number']
         if len(entries) >= MAX_ENTRIES:
@@ -204,6 +218,11 @@ def from_playlist(pl, kind=None):
     if len(entries) < 1:
         return None
     col = {'kind': kind, 'title': (pl or {}).get('title') or '', 'current': -1, 'entries': entries}
+    if kind == '抖音主页' and pl.get('vd_posts'):
+        key = 'douyin:' + pl['id']
+        state = pl['vd_posts']
+        src = dict(key=key, uid=pl['id'], kind='作者作品', label='作品', count=state['total'])
+        col.update(platform='抖音', source=key, sources=[src], posts=state)
     if kind == '短剧':
         total = pl.get('playlist_count')
         if type(total) is not int or total < 1:

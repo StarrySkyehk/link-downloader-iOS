@@ -4,6 +4,7 @@
 package baidu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,8 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"path"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,8 +48,8 @@ type dirInfo struct{ serverPath, rel string }
 type session struct {
 	p        *Provider
 	c        *http.Client // 每个分享单独的 cookie
-	surlFull string       // 1 开头的完整短链 ID
-	surl     string       // 去掉开头 1 的短链 ID
+	surlFull string       // 完整的短链 ID
+	surl     string       // 接口用的短链 ID，见 shortID
 	pwd      string       // 提取码（下载时要重新校验）
 	shareID  string
 	uk       string
@@ -56,6 +59,15 @@ type session struct {
 	dirs     map[string]dirInfo // 文件夹 fs_id -> 路径
 }
 
+// shortID 去掉编号开头的 1 或 5：百度旧版分享页的代码写明那是链接的类型、不算编号，列目录时也去掉；
+// 新版页面里没有看到去掉 5，校验提取码时去不去也没看到。手头没有 5 开头的真分享，还没在真的百度上试过。
+func shortID(full string) string {
+	if strings.HasPrefix(full, "1") || strings.HasPrefix(full, "5") {
+		return full[1:]
+	}
+	return full
+}
+
 // Open 打开分享：有提取码时先校验，再列出根目录。
 func (p *Provider) Open(ctx context.Context, link share.Link, pwd string) (share.Session, error) {
 	jar, _ := cookiejar.New(nil)
@@ -63,7 +75,7 @@ func (p *Provider) Open(ctx context.Context, link share.Link, pwd string) (share
 		p:        p,
 		c:        &http.Client{Transport: p.client.Transport, Jar: jar, Timeout: p.client.Timeout},
 		surlFull: link.ID,
-		surl:     strings.TrimPrefix(link.ID, "1"),
+		surl:     shortID(link.ID),
 		dirs:     map[string]dirInfo{},
 	}
 	// 先打开一次分享页，拿到百度要求的基础 cookie
@@ -180,6 +192,12 @@ func (s *session) loadRoot(ctx context.Context, hadPwd bool) error {
 		if err := s.do(ctx, http.MethodGet, u, nil, baseURL+"/s/"+s.surlFull, &r); err != nil {
 			return err
 		}
+		fromPage := false
+		if page == 1 && r.Errno == 140 { // 有的公开分享，接口回 140，网页里却列得出来
+			if fromPage = s.pageRoot(ctx, &r); !fromPage && ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
 		if err := errnoError(r.Errno, hadPwd); err != nil {
 			return err
 		}
@@ -190,7 +208,7 @@ func (s *session) loadRoot(ctx context.Context, hadPwd bool) error {
 		for _, it := range r.List {
 			s.root = append(s.root, s.toEntry(it, ""))
 		}
-		if len(r.List) < pageSize {
+		if fromPage || len(r.List) < pageSize { // 网页里的就是全部
 			break
 		}
 	}
@@ -200,6 +218,56 @@ func (s *session) loadRoot(ctx context.Context, hadPwd bool) error {
 		s.title = s.root[0].Name
 	}
 	return nil
+}
+
+// pageDataRe 是分享网页里那份数据的开头：新版网页单独放一个 <script>，旧版写成 locals.mset({…})，字段一样（2026-12-21 实测）。
+var pageDataRe = regexp.MustCompile(`<script id="locals-data"[^>]*>|locals\.mset\(`)
+
+// pageRoot 从分享网页里取根目录，放进 r。网页明确说公开、可以列出，列表和分享信息也齐全才用，否则返回 false。
+func (s *session) pageRoot(ctx context.Context, r *listResp) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/s/"+s.surlFull, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", ua)
+	resp, err := s.c.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if at := resp.Request.URL; err != nil || resp.StatusCode != http.StatusOK || at.Host != req.URL.Host || at.Path != req.URL.Path {
+		if s.pwd == "" && at.Host == req.URL.Host && at.Path == "/share/init" { // 跳去输提取码的那一页：和接口说要提取码一样
+			r.Errno = -9
+		}
+		return false // 跳到别的网页（要验证之类）也不算
+	}
+	yes := func(v json.RawMessage) bool { // 这几种写法都算「是」，百度的网页自己也这么认
+		return slices.Contains([]string{`1`, `"1"`, `true`, `"true"`}, string(v))
+	}
+	for _, m := range pageDataRe.FindAllIndex(body, -1) {
+		var p struct {
+			Errno   flexInt         `json:"errno"`
+			Public  json.RawMessage `json:"public"`
+			CanList json.RawMessage `json:"access_list_flag"`
+			ShareID flexInt         `json:"shareid"`
+			ShareUK flexInt         `json:"share_uk"` // 分享的人；网页里的 uk 是看网页的人
+			List    []listItem      `json:"file_list"`
+		}
+		if json.NewDecoder(bytes.NewReader(body[m[1]:])).Decode(&p) != nil || p.Errno != 0 || !yes(p.Public) || !yes(p.CanList) ||
+			p.ShareID <= 0 || p.ShareUK <= 0 || len(p.List) == 0 {
+			continue
+		}
+		if slices.ContainsFunc(p.List, func(it listItem) bool {
+			return it.FsID <= 0 || it.Name == "" || it.IsDir == 1 && !strings.HasPrefix(it.Path, "/")
+		}) {
+			continue
+		}
+		num := func(n flexInt) json.Number { return json.Number(strconv.FormatInt(int64(n), 10)) }
+		*r = listResp{ShareID: num(p.ShareID), UK: num(p.ShareUK), List: p.List}
+		return true
+	}
+	return false
 }
 
 func (s *session) toEntry(it listItem, parentRel string) share.Entry {

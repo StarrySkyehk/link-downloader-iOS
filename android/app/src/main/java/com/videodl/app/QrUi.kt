@@ -370,7 +370,7 @@ private fun CameraPreview(onFound: (String) -> Unit, onError: (String) -> Unit) 
     }
 }
 
-private fun openAppSettings(ctx: Context) {
+internal fun openAppSettings(ctx: Context) {
     runCatching {
         ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.fromParts("package", ctx.packageName, null)))

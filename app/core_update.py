@@ -44,14 +44,18 @@ class NeedsNewApp(RuntimeError):
 class _OverrideFinder:
     """放在 sys.meta_path 最前面：yt_dlp、yt_dlp_ejs 及其子模块优先从 core_update 文件夹加载（内置版本被覆盖）。"""
 
+    def __init__(self, folder=None):
+        self.folder = folder            # 不给就用本软件自己的
+
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split('.')[0] not in _PACKAGES:
             return None
-        search = [OVERRIDE_DIR] if '.' not in fullname else path
+        root = self.folder or OVERRIDE_DIR
+        search = [root] if '.' not in fullname else path
         if not search:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, search)
-        if spec and spec.origin and os.path.abspath(spec.origin).startswith(os.path.abspath(OVERRIDE_DIR)):
+        if spec and spec.origin and os.path.abspath(spec.origin).startswith(os.path.abspath(root)):
             return spec
         return None
 
@@ -183,6 +187,53 @@ def _file_hashes(root):
 _verify_result = None
 
 
+def _manifest(folder):
+    """安装时记下的 {文件: 哈希}。很早的更新包没有记，返回 None。"""
+    with open(os.path.join(folder, 'versions.json'), encoding='utf-8') as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError('校验信息格式不对')
+    want = data.get('files')
+    if want is not None and not isinstance(want, dict):
+        raise ValueError('文件清单格式不对')
+    return want
+
+
+def _changed(folder, want):
+    """和安装时不一致的文件：改过的、少了的、多出来的"""
+    have = _file_hashes(folder)
+    return [k for k in want if have.get(k) != want[k]] + [k for k in have if k not in want]
+
+
+def _unload():
+    """候选包可能只导入了一半。连同已继承候选 InfoExtractor 的自定义类一起卸下。"""
+    for name in list(sys.modules):
+        if name.split('.')[0] in _PACKAGES or name == __package__ + '.extractors':
+            sys.modules.pop(name, None)
+    vars(sys.modules[__package__]).pop('extractors', None)
+
+
+def borrow(data_dir):
+    """AI 助手用：只读使用软件数据目录里在线更新过的内核。要在第一次导入 yt_dlp 之前调用。
+    正要恢复内置、不比内置的新、清单对不上、加载不了时都用内置的。不换上待生效的，也不动那个目录。"""
+    root = os.path.join(data_dir, 'core_update')
+    version, bundled = _dir_version(root), bundled_version()
+    if not version or os.path.exists(root + '.reset') or bundled and _norm(version) <= _norm(bundled):
+        return False
+    try:
+        want = _manifest(root)
+        if not want or _changed(root, want):
+            return False
+        sys.meta_path.insert(0, _OverrideFinder(root))
+        _smoke()
+        return True
+    except (Exception, SystemExit) as exc:
+        logging.getLogger(__name__).warning('没有用上在线更新的内核：%s', type(exc).__name__)
+        _remove_finder()
+        _unload()
+        return False
+
+
 def verify_override(log=None):
     """第一次导入 yt_dlp 之前调用（core.yt()）：核对在线更新的内核和安装时记下的文件哈希。
     对不上就删掉更新包、回到内置版本。返回 True = 可以放心用（或者根本没有更新包）。只查一次。"""
@@ -195,21 +246,12 @@ def verify_override(log=None):
     problem = ''
     attempted = False
     try:
-        with open(os.path.join(OVERRIDE_DIR, 'versions.json'), encoding='utf-8') as f:
-            manifest = json.load(f)
-            if not isinstance(manifest, dict):
-                raise ValueError('校验信息格式不对')
-            want = manifest.get('files')
-            if want is not None and not isinstance(want, dict):
-                raise ValueError('文件清单格式不对')
+        want = _manifest(OVERRIDE_DIR)
         if want is None:
             # 2.5 之前下载的更新包没有记哈希：补记一次（之后才能发现改动）
             _write_manifest(OVERRIDE_DIR)
-        else:
-            have = _file_hashes(OVERRIDE_DIR)
-            bad = [k for k in want if have.get(k) != want[k]] + [k for k in have if k not in want]
-            if bad:
-                problem = f'{len(bad)} 个文件和安装时不一致（如 {bad[0]}）'
+        elif bad := _changed(OVERRIDE_DIR, want):
+            problem = f'{len(bad)} 个文件和安装时不一致（如 {bad[0]}）'
     except (OSError, ValueError, RecursionError) as e:
         problem = f'读不出校验信息（{e}）'
     if not problem:
@@ -220,12 +262,8 @@ def verify_override(log=None):
             problem = f'内核加载或试运行失败（{exc}）'
     if problem:
         _remove_finder()
-        # 候选包可能只导入了一半。连同已继承候选 InfoExtractor 的自定义类一起卸下。
         if attempted:
-            for name in list(sys.modules):
-                if name.split('.')[0] in _PACKAGES or name == __package__ + '.extractors':
-                    sys.modules.pop(name, None)
-            vars(sys.modules[__package__]).pop('extractors', None)
+            _unload()
         try:
             _retire(OVERRIDE_DIR)
         except OSError:

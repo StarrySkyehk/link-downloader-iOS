@@ -1,6 +1,8 @@
 package com.videodl.app
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Date
 
 /** 只存到应用私有目录。错误原文、网址、线程名和 Go 参数都可能带有登录信息，只保留可确认的诊断字段。 */
@@ -64,7 +66,7 @@ internal object CrashLog {
             val tmp = File.createTempFile("crash-", ".tmp", dir)
             try {
                 tmp.writeText(log)
-                tmp.renameTo(target)
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)     // renameTo 在 Windows 上盖不掉已有的文件
             } finally {
                 tmp.delete()
             }

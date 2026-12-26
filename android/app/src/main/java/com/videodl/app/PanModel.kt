@@ -17,15 +17,17 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 val PAN_PROVIDERS = linkedMapOf("baidu" to "百度网盘", "quark" to "夸克网盘", "pan123" to "123云盘", "mega" to "Mega",
+    "uc" to "UC网盘", "xunlei" to "迅雷云盘",
     "pikpak" to "PikPak",            // 2.8.0：图片、音频、短视频不用登录，别的登录后先转存再下
     "torrent" to "BT 种子",          // 磁力链接 / 种子文件（2.7.0），也由网盘引擎下载
     "telegram" to "Telegram")       // Telegram 频道也由网盘引擎解析和下载（TgModel.kt）
-val PAN_LOGIN_PROVIDERS = listOf("baidu", "quark", "pan123", "pikpak")
+val PAN_LOGIN_PROVIDERS = listOf("baidu", "quark", "uc", "xunlei", "pan123", "pikpak")
 /** 在浏览器里授权登录的，别的都是扫码 */
 val PAN_BROWSER_LOGIN = setOf("pikpak")
 /** 下载前可能要先临时转存到自己网盘的（夸克；百度非会员的大文件；PikPak 不登录下不全的） */
-val PAN_STAGE_PROVIDERS = listOf("baidu", "quark", "pikpak")
+val PAN_STAGE_PROVIDERS = listOf("baidu", "quark", "pikpak", "xunlei")
 val PAN_LOGOS = mapOf("baidu" to "brand_baidupan", "quark" to "brand_quark", "pan123" to "brand_123pan", "mega" to "brand_mega",
+    "uc" to "drive_uc", "xunlei" to "drive_xunlei",
     "pikpak" to "brand_pikpak", "torrent" to "magnet", "telegram" to "brand_telegram")
 
 /** 网盘分享里的一个文件 / 文件夹（文件树的一行）。state：勾选状态，文件夹可能是「部分勾选」。 */
@@ -120,6 +122,9 @@ class PanShare(val seq: Long, val link: JSONObject, override val batch: Int) : R
     var repeatBatch by mutableStateOf("")
     var addNote by mutableStateOf("")
     val batchIds = mutableStateListOf<Long>()
+    val readyForBatch: Boolean
+        get() = state == "list" && note.isEmpty() && !stageBlocked && !adding && batchIds.isEmpty() &&
+            roots.any { it.state != ToggleableState.Off }
     var req = 0L
     /** 搜索文件名（文件太多时）：搜索词；没点开过的文件夹第一次搜的时候一次读完（listTree） */
     var query by mutableStateOf("")
@@ -228,12 +233,25 @@ class PanLogin(val provider: String) {
     var link by mutableStateOf("")
     var link2 by mutableStateOf("")
     var qrId by mutableStateOf("")
+    var qrGeneration = 0
+    var request: Long? = null
+    var verifying by mutableStateOf(false)
+    fun stopRequests() {
+        qrGeneration++
+        request?.let(PanEngine::cancel)
+        request = null
+        qrId = ""
+        png = null
+        image = null
+        verifying = false
+    }
     var image by mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
     var png: ByteArray? = null
     var hint by mutableStateOf("")
     var status by mutableStateOf("正在获取二维码…")
     var expired by mutableStateOf(false)
     val name get() = PAN_PROVIDERS[provider] ?: provider
+    val scanner get() = if (provider == "uc") "UC 浏览器" else "$name App"
     /** 「登录百度网盘」「登录 PikPak」（英文名前面空一格） */
     val title get() = if (web) "登录 $name" else "登录$name"
 }
@@ -253,18 +271,22 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
     private var signing by mutableStateOf<PanLogin?>(null)
     var login: PanLogin?
         get() = signing
-        set(v) { signing = v; if (v == null) CloudKeepAlive.signedIn() }
+        set(v) {
+            if (signing !== v) signing?.stopRequests()
+            signing = v
+            if (v == null) CloudKeepAlive.signedIn()
+        }
     var captcha by mutableStateOf<JSONObject?>(null)
     var captchaBusy by mutableStateOf(false)        // 正在换一张验证码
     private val seq = AtomicLong(1)
     private var started = false
 
     companion object {
-        private val PAN_URL = Regex("^(?:https?://(?:(?:pan|yun)\\.baidu\\.com/(?:s/|p/s/|share/|wap/)|pan\\.quark\\.cn/s/" +
+        private val PAN_URL = Regex("^(?:https?://(?:(?:pan|yun)\\.baidu\\.com/(?:s/|p/s/|share/|wap/)|pan\\.quark\\.cn/s/|(?:drive\\.uc\\.cn|pan\\.xunlei\\.com)/s/[A-Za-z0-9_-]{6,}" +
             "|(?:www\\.)?(?:123pan\\.com|123pan\\.cn|123684\\.com|123865\\.com|123912\\.com|123592\\.com)/s/" +
             "|\\d+\\.share\\.123pan\\.cn/|mega\\.(?:nz|co\\.nz|io)/|(?:www\\.)?mypikpak\\.(?:com|net)/s/)" +
             "|magnet:\\?|https?://[^?#\\s]+\\.torrent(?:[?#]|$))", RegexOption.IGNORE_CASE)      // 磁力 / 种子网址交给 BT
-        private val PAN_TEXT = Regex("(?:pan|yun)\\.baidu\\.com/|pan\\.quark\\.cn/s/|123pan\\.c(?:om|n)|123684\\.com|123865\\.com" +
+        private val PAN_TEXT = Regex("(?:pan|yun)\\.baidu\\.com/|pan\\.quark\\.cn/s/|(?:drive\\.uc\\.cn|pan\\.xunlei\\.com)/s/[A-Za-z0-9_-]{6,}|123pan\\.c(?:om|n)|123684\\.com|123865\\.com" +
             "|123912\\.com|123592\\.com|mega\\.(?:nz|co\\.nz|io)/|mypikpak\\.(?:com|net)/s/|magnet:\\?|\\.torrent\\b", RegexOption.IGNORE_CASE)
 
         /** 一个分享的编号（判断是不是已经在列表里） */
@@ -279,6 +301,7 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         PanEngine.onMessage = { vm.toast(it) }
         PanEngine.onTasks = { vm.tg.onTasks(it) }
         PanEngine.onCaptcha = { fetchCaptcha() }
+        PanEngine.onCleanupWarning = vm::toast
         PanEngine.onAddProgress = { p ->
             val sid = p.optString("sessionId")
             shares.firstOrNull { it.adding && it.session == sid }?.let {
@@ -290,6 +313,7 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         }
         PanEngine.onListProgress = { onListProgress(it) }
         PanEngine.onTgScanProgress = { vm.tg.onScanProgress(it) }
+        PanEngine.onTgAuthLost = { vm.tg.onAuthLost() }
         PanEngine.onReady = { onReady() }
         PanEngine.start(app)
     }
@@ -793,16 +817,19 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         if (!PanEngine.alive) { vm.toast(PanEngine.error.ifEmpty { "网盘解析组件还没启动好，请稍后再试" }); return }
         val l = PanLogin(provider)
         login = l
-        requestQr(l)
+        if (provider != "xunlei") requestQr(l)
     }
 
     fun requestQr(l: PanLogin) {
+        l.stopRequests()
+        val generation = l.qrGeneration
         l.status = if (l.web) "正在连接 ${l.name}…" else "正在获取二维码…"
         l.expired = false
-        l.image = null
         l.link = ""
         l.link2 = ""
-        PanEngine.call("startQR", JSONObject().put("provider", l.provider)) { r, e ->
+        l.request = PanEngine.call("startQR", JSONObject().put("provider", l.provider)) { r, e ->
+            if (login !== l || generation != l.qrGeneration) return@call
+            l.request = null
             val o = r as? JSONObject
             if (e.isNotEmpty() || o == null) { l.status = (if (l.web) "连不上：" else "获取二维码失败：") + e; l.expired = true; return@call }
             l.qrId = o.optString("id")
@@ -831,9 +858,11 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
 
     /** 查一次扫码结果（登录窗口每 2 秒调一次） */
     fun pollQr(l: PanLogin) {
-        if (l.qrId.isEmpty() || l.expired || login !== l) return
-        PanEngine.call("pollQR", JSONObject().put("provider", l.provider).put("qrId", l.qrId)) { r, e ->
-            if (login !== l) return@call
+        if (l.qrId.isEmpty() || l.expired || l.request != null || login !== l) return
+        val generation = l.qrGeneration
+        l.request = PanEngine.call("pollQR", JSONObject().put("provider", l.provider).put("qrId", l.qrId)) { r, e ->
+            if (login !== l || generation != l.qrGeneration) return@call
+            l.request = null
             val o = r as? JSONObject
             if (e.isNotEmpty() || o == null) { l.status = "查询失败：$e"; return@call }
             when (o.optString("state")) {
@@ -851,8 +880,20 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     fun loginToken(provider: String, token: String) {
-        PanEngine.call("loginToken", JSONObject().put("provider", provider).put("token", token.trim())) { r, e ->
-            if (e.isNotEmpty()) vm.toast("登录失败：$e") else loggedIn(provider, r as? JSONObject)
+        val pending = login?.takeIf { it.provider == provider && !it.verifying } ?: return
+        pending.stopRequests()
+        pending.verifying = true
+        pending.expired = false
+        pending.status = "正在验证登录…"
+        val generation = pending.qrGeneration
+        pending.request = PanEngine.call("loginToken", JSONObject().put("provider", provider).put("token", token.trim())) { r, e ->
+            if (login !== pending || generation != pending.qrGeneration) { refreshAccounts(); return@call }
+            pending.request = null
+            pending.verifying = false
+            if (e.isNotEmpty()) {
+                vm.toast("登录失败：$e")
+                if (provider != "xunlei") requestQr(pending)
+            } else loggedIn(provider, r as? JSONObject)
         }
     }
 
@@ -875,7 +916,10 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
 
     fun logout(provider: String) {
         NetGuard.loggedOut(provider)
-        PanEngine.call("logout", JSONObject().put("provider", provider)) { _, _ -> refreshAccounts() }
+        PanEngine.call("logout", JSONObject().put("provider", provider)) { _, error ->
+            if (error.isNotEmpty()) vm.toast("退出登录失败：$error")
+            refreshAccounts()
+        }
     }
 
     // ---------------------------------------------------------------- 验证码

@@ -272,6 +272,7 @@ class Settings:
     cloud_keep_local: bool = True   # 上传完保留本地文件（关掉则移到回收站）
     check_app_update: bool = True   # 启动时检查软件新版本（GitHub 发布页）
     skip_app_version: str = ''      # 用户选了「跳过这个版本」的版本号
+    ai_login: bool = False          # AI 助手解析时用软件里登录的网站（link_agent/desktop.py 直接读设置文件里的这一项）
     save_subs: bool = True        # 字幕（B站 CC / YouTube 等）
     sub_langs: str = 'zh_orig'
     embed_subs: bool = False      # 把字幕放进视频文件里（播放器的字幕菜单里开关），不另存 .srt
@@ -359,8 +360,25 @@ class Settings:
                 self._locked.discard(key)
 
 
+def exe_name(name):
+    """可执行文件名：Windows 带 .exe，其他系统不带。"""
+    return name + ('.exe' if os.name == 'nt' else '')
+
+
+def bundled_ffmpeg_dir():
+    """安装版用该版本自己的工具。根目录里的旧版可能在后台被清理，不能拿来代替。"""
+    base = os.path.normpath(getattr(sys, '_MEIPASS', ROOT))
+    if os.path.basename(base) == '_internal':  # 免安装版
+        base = ROOT
+    return os.path.join(base, 'ffmpeg')
+
+
 def ffmpeg_dir():
-    for d in (os.path.join(ROOT, 'ffmpeg'), os.path.join(getattr(sys, '_MEIPASS', ROOT), 'ffmpeg')):
-        if os.path.isfile(os.path.join(d, 'ffmpeg.exe')):
-            return d
-    return None
+    d = bundled_ffmpeg_dir()
+    return d if os.path.isfile(os.path.join(d, exe_name('ffmpeg'))) else None
+
+
+def ffmpeg_executable(name='ffmpeg'):
+    """打包版始终指定本版程序的绝对路径。只有源码运行时才允许用系统安装的工具。"""
+    folder = bundled_ffmpeg_dir() if getattr(sys, '_MEIPASS', None) else ffmpeg_dir()
+    return os.path.join(folder or '', exe_name(name))

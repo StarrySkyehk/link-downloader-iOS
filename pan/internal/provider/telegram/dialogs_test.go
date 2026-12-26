@@ -143,18 +143,40 @@ func TestResolveBotAndUser(t *testing.T) {
 	}
 }
 
-// 私聊和收藏夹里的消息要用 messages.getMessages 读：它们的消息号是整个账号共用的，不属于某个频道
+// 普通群、私聊和收藏夹共用消息号。即使只查一条，也要指定对话和范围。
 func TestPrivateMessagesRequest(t *testing.T) {
 	m := testManager(t)
+	var selected Peer
 	srv := &fakeTG{answer: func(in bin.Encoder) (bin.Encoder, error) {
-		return &tg.MessagesMessages{Messages: []tg.MessageClass{&tg.Message{ID: 5, PeerID: &tg.PeerUser{UserID: 777}}}}, nil
+		switch r := in.(type) {
+		case *tg.UsersGetFullUserRequest:
+			user := fakeFriend
+			if selected.Kind == kindBot {
+				user = fakeBot
+			}
+			return &tg.UsersUserFull{FullUser: tg.UserFull{ID: user.ID}, Users: []tg.UserClass{user}}, nil
+		case *tg.MessagesGetHistoryRequest:
+			if fmt.Sprint(r.Peer) != fmt.Sprint(inputPeer(selected)) || r.MaxID != 6 || r.MinID != 4 || r.OffsetID != 6 || r.Limit != 1 {
+				return nil, fmt.Errorf("对话或范围不符：%+v", r)
+			}
+			var id tg.PeerClass = &tg.PeerUser{UserID: selected.ID}
+			out := &tg.MessagesMessages{}
+			if selected.Kind == kindChat {
+				id = &tg.PeerChat{ChatID: selected.ID}
+				out.Chats = []tg.ChatClass{&tg.Chat{ID: selected.ID, Photo: &tg.ChatPhotoEmpty{}}}
+			}
+			out.Messages = []tg.MessageClass{&tg.Message{ID: 5, PeerID: id}, &tg.Message{ID: 5, PeerID: &tg.PeerUser{UserID: 99}}}
+			return out, nil
+		}
+		return nil, fmt.Errorf("不应调用 %T", in)
 	}}
-	for _, p := range []Peer{{Kind: kindBot, ID: 777, Hash: 33}, {Kind: kindSaved, ID: 1}} {
-		if msgs, err := m.getMessages(context.Background(), tg.NewClient(srv), p, []int{5}); err != nil || len(msgs) != 1 {
+	for _, p := range []Peer{{Kind: kindDirect, ID: 2, Hash: 22}, {Kind: kindBot, ID: 777, Hash: 33}, {Kind: kindSaved, ID: 1}, {Kind: kindChat, ID: 42}} {
+		selected = p
+		if msgs, err := m.getMessages(context.Background(), tg.NewClient(srv), p, []int{5}); err != nil || len(msgs) != 1 || !p.owns(msgs[0]) {
 			t.Fatalf("%s：%v, %v", p.Kind, msgs, err)
 		}
 	}
-	if srv.count("MessagesGetMessages") != 2 || len(srv.calls) != 2 {
+	if srv.count("MessagesGetMessages") != 0 || srv.count("MessagesGetHistory") != 4 || len(srv.calls) != 6 {
 		t.Fatalf("请求：%v", srv.calls)
 	}
 }

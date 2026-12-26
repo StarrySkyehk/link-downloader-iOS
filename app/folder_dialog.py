@@ -1,9 +1,10 @@
 """分区相关的小窗口：新建 / 编辑分区（名称 + 从图标库选图标）、重命名。"""
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout,
+    QButtonGroup, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout,
 )
 
+from .ui import Modal
 from .ui_kit import wrapped_label as _label
 from .icons import SECTION_ICONS
 from .ui import IconButton
@@ -25,7 +26,7 @@ def _buttons(dialog, ok_text):
     return h, ok
 
 
-class FolderDialog(QDialog):
+class FolderDialog(Modal):
     """新建 / 编辑分区。exec() 返回真时，结果在 self.name、self.icon。"""
 
     def __init__(self, parent=None, title='新建分区', name='', icon='folder', icon_editable=True,
@@ -100,7 +101,7 @@ class FolderDialog(QDialog):
             super().accept()
 
 
-class TextDialog(QDialog):
+class TextDialog(Modal):
     """输入一行文字（重命名用）。exec() 返回真时，结果在 self.value。"""
 
     def __init__(self, parent, title, text='', hint='', placeholder=''):

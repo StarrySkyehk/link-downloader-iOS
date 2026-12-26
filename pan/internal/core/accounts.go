@@ -36,6 +36,8 @@ var accountProviders = []struct{ id, note string }{
 	{share.Pan123, "支持 123云盘 App 或微信扫码登录。若需临时转存，副本会保留，请手动核对清理"},
 	{share.Baidu, "用百度网盘 App 扫码登录（首页右上角“相机”）。非会员下大文件时会临时转存到你的网盘。副本会保留，请手动核对清理"},
 	{share.Quark, "用夸克 App 扫码登录（首页右上角“扫一扫”）。优先直接下载，必要时临时转存到你的网盘，只自动清理能核对归属的临时副本"},
+	{share.UC, "用 UC 浏览器扫码，或在 UC 网盘官网登录。查看分享不用登录，下载需要登录"},
+	{share.Xunlei, "用独立窗口中的迅雷官网登录，登录方式以网页显示的为准"},
 	{share.Mega, "Mega 分享链接不需要登录即可下载"},
 	{share.PikPak, "在浏览器里授权登录（国内要开代理）。图片、音频和两分钟以内的视频不登录也能下，其他文件需要登录并临时转存。" +
 		"下载后只将能核对归属的临时副本放进 PikPak 的回收站"},
@@ -139,7 +141,7 @@ func (c *Core) PollQRLogin(ctx context.Context, provider, id string) (QRPoll, er
 		res.Message = err.Error()
 	}
 	if st == account.QRConfirmed && acc != nil {
-		v, err := c.saveLogin(*acc)
+		v, err := c.saveLogin(ctx, *acc)
 		if err != nil {
 			return QRPoll{}, err
 		}
@@ -155,20 +157,55 @@ func (c *Core) LoginWithToken(ctx context.Context, provider, token string) (Acco
 		return AccountView{}, err
 	}
 	acc, err := l.LoginToken(ctx, token)
-	if err != nil {
-		return AccountView{}, err
+	if err == nil {
+		var view AccountView
+		view, err = c.saveLogin(ctx, *acc)
+		if err == nil {
+			return view, nil
+		}
 	}
-	return c.saveLogin(*acc)
+	if provider == share.Xunlei {
+		c.discardXunlei(token)
+	}
+	return AccountView{}, err
 }
 
-func (c *Core) saveLogin(acc account.Account) (AccountView, error) {
+// 每次官网登录都创建新目录。取消、验证失败或更换账号后，只清理不再使用的本地目录。
+func (c *Core) discardXunlei(profile string) {
+	if profile == "" || !c.begin() {
+		return
+	}
+	go func() {
+		defer c.asks.Done()
+		if a, ok := c.accounts.Get(share.Xunlei); ok && a.Token == profile {
+			return
+		}
+		if err := c.Xunlei.Forget(c.base, profile); err != nil && c.base.Err() == nil {
+			log.Print("未能清理旧的迅雷网页登录目录")
+		}
+	}()
+}
+
+func (c *Core) saveLogin(ctx context.Context, acc account.Account) (AccountView, error) {
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return AccountView{}, err
+	}
+	var prior string
+	if acc.Provider == share.Xunlei {
+		if a, ok := c.accounts.Get(acc.Provider); ok {
+			prior = a.Token
+		}
+	}
 	delete(c.loginIDs, acc.Provider)
 	if err := c.accounts.Put(acc); err != nil {
 		return AccountView{}, fmt.Errorf("保存账号失败：%w", err)
 	}
 	c.setAsked(acc.Provider, time.Now())
+	if prior != "" && prior != acc.Token {
+		c.discardXunlei(prior)
+	}
 	return c.viewLocked(acc.Provider), nil
 }
 
@@ -302,9 +339,23 @@ func (c *Core) loginRefused(provider string) {
 }
 
 // Logout 退出登录（删除本机保存的凭证）。
-func (c *Core) Logout(provider string) error {
+func (c *Core) Logout(ctx context.Context, provider string) error {
+	var profile string
+	if provider == share.Xunlei {
+		if a, ok := c.accounts.Get(provider); ok {
+			profile = a.Token
+			if err := c.Xunlei.Forget(ctx, profile); err != nil {
+				return err
+			}
+		}
+	}
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
+	if provider == share.Xunlei {
+		if a, ok := c.accounts.Get(provider); ok && profile != a.Token {
+			return errors.New("迅雷云盘登录已更换，请重新确认")
+		}
+	}
 	delete(c.loginIDs, provider)
 	c.setAsked(provider, time.Time{})
 	return c.accounts.Delete(provider)

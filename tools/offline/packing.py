@@ -134,19 +134,43 @@ class BuildReleaseTest(unittest.TestCase):
         self.assertEqual(len(list((self.root / 'dist').iterdir())), 2)
 
     def test_compiler_failure_stops_before_zip_and_apk(self):
+        missing = None
+
         def simulate(args, **kwargs):
             if 'PyInstaller' in args:
                 folder = args[args.index('--distpath') + 1] / pack.FOLDER_NAME
                 (folder / '_internal').mkdir(parents=True)
-                (folder / '_internal/pan-engine.exe').write_bytes(b'engine')
-                (folder / pack.EXE_NAME).write_bytes(b'exe')
+                for path in (folder / '_internal/pan-engine.exe', folder / pack.EXE_NAME, folder / pack.MCP_NAME,
+                             folder.parent / 'installed-entry.exe', folder.parent / 'installed-mcp.exe'):
+                    if path.name != missing:
+                        path.write_bytes(b'exe')
             if args[0] == self.root / 'iscc.exe':
                 raise subprocess.CalledProcessError(1, args)
-        with patch.object(pack.subprocess, 'run', side_effect=simulate) as run, patch('builtins.print'), \
-                patch.object(pack, 'make_zip') as make_zip:
-            self.assertEqual(pack.main(), 1)
-            self.assertEqual(run.call_count, 3)
-            make_zip.assert_not_called()
+        # 少了哪个程序都不能走到编译安装包那一步（第 3 条命令）
+        for missing in (None, pack.EXE_NAME, pack.MCP_NAME, 'installed-entry.exe', 'installed-mcp.exe'):
+            with self.subTest(missing=missing), patch.object(pack.subprocess, 'run', side_effect=simulate) as run, \
+                    patch('builtins.print'), patch.object(pack, 'make_zip') as make_zip:
+                self.assertEqual(pack.main(), 1)
+                self.assertEqual(run.call_count, 2 if missing else 3)
+                make_zip.assert_not_called()
+                if not missing:
+                    self.assertRegex(' '.join(map(str, run.call_args.args[0])), r'/DInstalledExe=\S+entry\.exe /DInstalledMcp=\S+mcp\.exe')
+
+    def test_installed_files_redirection_and_digest(self):
+        folder = self.root / 'staged'
+        for group in ('_internal', 'ffmpeg'):
+            (folder / group).mkdir(parents=True)
+            (folder / group / (group + '.exe')).write_bytes(b'file')
+        entry, mcp = self.root / 'entry', self.root / 'mcp'
+        entry.write_bytes(b'test')
+        mcp.write_bytes(b'')
+        with self.assertRaises(ValueError):         # 空文件不算
+            pack.installation_manifest(folder, entry, mcp, self.root / 'files.sha256')
+        mcp.write_bytes(b'mcp')
+        path = pack.installation_manifest(folder, entry, mcp, self.root / 'files.sha256')
+        files = dict(line.split(' ', 1)[::-1] for line in path.read_text(encoding='utf-8-sig').splitlines())
+        self.assertEqual(set(files), {'entry.new', 'mcp.new', '_internal.exe', r'ffmpeg\ffmpeg.exe'})
+        self.assertEqual(files['entry.new'], '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08')
 
     def test_manual_zip_cannot_overwrite_old_files(self):
         import make_portable_zip as mpz
@@ -209,7 +233,7 @@ class BuildReleaseTest(unittest.TestCase):
         self.enterContext(patch.object(pack.notices, 'check_sources', return_value=lock))
         for name in (setup, portable, apk):
             with self.subTest(name=name), patch.object(pack.notices, 'check_engine') as engine:
-                def fake(stamp, complete=False, with_texts=True):
+                def fake(stamp, complete=False, with_texts=True, skip=None):
                     if name == setup:
                         setup.write_bytes(b'MZ' + pack.setup_stamp(stamp).encode('utf-16le')
                                           + (b'Inno Setup Setup Data' if complete else b''))
@@ -237,9 +261,10 @@ class BuildReleaseTest(unittest.TestCase):
                                              'lib/arm64-v8a/libpanengine.so']:
                                     z.writestr(item, b'data')
                             elif complete:
-                                for item in ['LinkDownloader.exe', '_internal/pan-engine.exe',
+                                for item in ['LinkDownloader.exe', 'LinkDownloaderMCP.exe', '_internal/pan-engine.exe',
                                              'ffmpeg/ffmpeg.exe', 'ffmpeg/ffprobe.exe']:
-                                    z.writestr('链接解析下载器/' + item, b'data')
+                                    if item != skip:
+                                        z.writestr('链接解析下载器/' + item, b'data')
                 current = 'a' * 40 + ' 2026-12-15T12:30:00Z aaaaaaaa-12345678'
                 self.assertLessEqual(len(pack.FOLDER_NAME + ' ' + pack.setup_stamp(current)), 60)
                 fake(current)
@@ -248,6 +273,10 @@ class BuildReleaseTest(unittest.TestCase):
                 if name != setup:
                     fake(current, complete=True, with_texts=False)
                     with self.assertRaisesRegex(ValueError, 'notices/common.txt'):
+                        pack.verify(name, current)
+                if name == portable:
+                    fake(current, complete=True, skip='LinkDownloaderMCP.exe')
+                    with self.assertRaisesRegex(ValueError, '不完整'):
                         pack.verify(name, current)
                 fake(current, complete=True)
                 pack.verify(name, current)

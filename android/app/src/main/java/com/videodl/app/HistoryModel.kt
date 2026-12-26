@@ -43,53 +43,127 @@ internal class HistoryModel(private val vm: MainViewModel) {
     var movingParse by mutableStateOf<ParseRecord?>(null)
     var sectionEditor by mutableStateOf<SectionEdit?>(null)
 
-    private data class Scope(val mode: String, val section: Long, val kind: String, val query: String)
-    private fun currentScope() = Scope(historyMode, historySection, historyKind, historySearch)
-    private var shown: Scope? = null
-    private val version = java.util.concurrent.atomic.AtomicLong()
-    var selection by mutableStateOf<Set<Long>?>(null)
+    private fun currentScope() = HistoryScope(historyMode, historySection, historyKind, historySearch)
+    private var shown: HistoryScope? = null
+    private var version = 0L
+    private var downloadVersion = 0L
+    val picker = HistoryPicker()
+    var deleting by mutableStateOf(false)
+        private set
 
-    fun toggle(id: Long) {
-        val ids = selection ?: return
-        selection = if (id in ids) ids - id else ids + id
+    private fun updatePicker() {
+        if (picker.selected == null) return
+        picker.updateVisible(if (historyMode == "downloads") history.mapTo(mutableSetOf()) { it.id }
+                            else parses.mapTo(mutableSetOf()) { it.id })
+    }
+
+    fun startSelection() {
+        if (deleting || shown != currentScope()) return
+        picker.start()
+        updatePicker()
+    }
+
+    /** 只在点批量操作时读完整列表。切换范围、取消后，之前的查询结果直接作废。 */
+    private fun withTargets(all: Boolean = false, action: (HistoryScope, Map<Long, String>) -> Unit) {
+        val scope = currentScope()
+        if (shown != scope || deleting) return
+        val request = picker.begin(scope, all) ?: return
+        vm.viewModelScope.launch {
+            val rows = withContext(Dispatchers.IO) {
+                bridgeResult { request.targets(PyBridge.historyTargets(scope)) }.getOrNull()
+            }
+            if (!picker.finish(request, currentScope()) || shown != scope) return@launch
+            when {
+                rows == null -> vm.toast("读取历史记录失败，请稍后重试")
+                rows.isEmpty() -> {
+                    picker.cancel()
+                    loadHistory()
+                    vm.toast("这些记录已不在当前列表中，请重新选择")
+                }
+                else -> action(scope, rows)
+            }
+        }
+    }
+
+    fun toggleAll() {
+        if (picker.selected == null || picker.busy) return
+        if (picker.allSelected) picker.unselectAll()
+        else withTargets(all = true) { _, rows -> picker.selectAll(rows.keys) }
     }
 
     fun submitSelection() {
-        val ids = selection ?: return
-        if (shown != currentScope() || historyMode != "parses") return
-        val urls = historyInputs(parses, ids)
-        if (urls.isEmpty()) return
-        selection = null
-        vm.submitHistory(urls)
+        if (picker.selected == null) return
+        withTargets { _, rows ->
+            val urls = rows.values.filter { it.isNotEmpty() }
+            if (urls.isEmpty()) vm.toast("这些记录没有可以重新解析的链接")
+            else {
+                picker.cancel()
+                vm.submitHistory(urls)
+            }
+        }
     }
 
-    fun loadHistory(search: String = historySearch, afterParse: Boolean = false) {
+    fun requestDeletion(shortcut: Boolean = false) {
+        if (shortcut != (picker.selected == null)) return
+        withTargets { scope, rows -> picker.askDelete(scope, rows.keys) }
+    }
+
+    fun deleteSelection(plan: HistoryDeletion) {
+        if (deleting || !picker.confirm(plan, currentScope()) || shown != plan.scope) return
+        deleting = true
+        vm.viewModelScope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                bridgeResult { PyBridge.historyDeleteSelected(plan) }.getOrNull()
+            }
+            deleting = false
+            if (removed == null) vm.toast("删除记录失败，请稍后重试")
+            else {
+                if (plan.scope.downloads) downloadsRemoved(removed)
+                vm.toast("已删除 ${removed.size} 条${plan.scope.label}，已下载的文件会保留")
+            }
+            afterChange()
+        }
+    }
+
+    fun loadHistory(afterParse: Boolean = false) {
+        // 启动与网盘解析从后台线程进来。先在主线程记下范围，再去读数据库。
+        vm.viewModelScope.launch { readHistory(afterParse) }
+    }
+
+    private fun readHistory(afterParse: Boolean) {
         val scope = currentScope()
-        val generation = version.incrementAndGet()
+        val generation = ++version
+        val readDownloads = scope.downloads && (!afterParse || scope != shown)
+        if (readDownloads) downloadVersion = generation
         if (scope != shown) {
-            selection = null
+            picker.cancel()
+            shown = null
             parses.clear()
+            history.clear()
         }
         vm.viewModelScope.launch(Dispatchers.IO) {
             if (!vm.awaitReady()) return@launch
-            val downloads = scope.mode == "downloads"
             // 解析只写解析记录。即使上次看的是下载页，也只需要首页最近的 40 条。
-            val list = if (downloads && !afterParse) runCatching { parseRecords(PyBridge.historyList(search, scope.section), ::uriExists) }.getOrNull() else null
-            val pl = if (!downloads) runCatching { parseParses(PyBridge.parseList(search, if (scope.section >= 0) "" else scope.kind,
-                scope.section)) }.getOrNull() else null
+            val list = if (readDownloads) runCatching { parseRecords(PyBridge.historyList(scope.query, scope.section), ::uriExists) }.getOrNull() else null
+            val pl = if (!scope.downloads) runCatching { parseParses(PyBridge.parseList(scope.query, scope.kind, scope.section)) }.getOrNull() else null
             val recentList = runCatching { parseRecords(PyBridge.historyList("", -1, 40), ::uriExists) }.getOrNull()
             val secs = runCatching { PyBridge.sections() }.getOrNull()?.let(::historySections)
             val c = runCatching { PyBridge.parseCounts() }.getOrNull()
             withContext(Dispatchers.Main) {
                 if (scope != currentScope()) return@withContext
-                list?.let { history.clear(); history.addAll(it) }
-                if (generation != version.get()) return@withContext
+                if (generation == downloadVersion && list != null) {
+                    history.clear()
+                    history.addAll(list)
+                    shown = scope
+                    updatePicker()
+                }
+                if (generation != version) return@withContext
                 pl?.let { rows ->
                     parses.clear()
                     parses.addAll(rows)
-                    selection = selection?.intersect(rows.map { it.id }.toSet())?.takeIf { rows.isNotEmpty() }
+                    shown = scope
+                    updatePicker()
                 }
-                shown = scope
                 recentList?.let { recent.clear(); recent.addAll(it) }
                 secs?.let { sections = it }
                 c?.let { counts = it }
@@ -132,7 +206,7 @@ internal class HistoryModel(private val vm: MainViewModel) {
         historyMode = if (kind == "video") "downloads" else "parses"
         historyKind = if (kind == "pan") "pan" else ""
         historySearch = ""
-        loadHistory("")
+        loadHistory()
     }
 
     /** 解析记录：全部 / 视频 / 网盘 */
@@ -146,23 +220,15 @@ internal class HistoryModel(private val vm: MainViewModel) {
         loadHistory()
     }
 
+    private fun downloadsRemoved(ids: Set<Long>) {
+        DownloadRepo.historyRemoved(ids)
+        vm.duplicate = removeDownloadHits(vm.items, ids, vm.duplicate)
+    }
+
     fun deleteHistory(rec: HistoryRecord) {
         vm.bridgeJob {
             PyBridge.historyDelete(rec.id)
-            withContext(Dispatchers.Main) { DownloadRepo.historyRemoved(rec.id); afterChange() }
-        }
-    }
-
-    /** 清空：下载记录，或者解析记录（全部 / 只清一类） */
-    fun clearHistory() {
-        val downloads = historyMode == "downloads"
-        val kind = historyKind
-        vm.bridgeJob {
-            if (downloads) PyBridge.historyClear() else PyBridge.parseClear(kind)
-            withContext(Dispatchers.Main) {
-                if (downloads) DownloadRepo.historyRemoved()
-                afterChange()
-            }
+            withContext(Dispatchers.Main) { downloadsRemoved(setOf(rec.id)); afterChange() }
         }
     }
 
@@ -254,6 +320,3 @@ internal class HistoryModel(private val vm: MainViewModel) {
         }.getOrDefault(false)
     }
 }
-
-internal fun historyInputs(rows: List<ParseRecord>, selected: Set<Long>) =
-    rows.filter { it.id in selected }.map { it.url.trim() }

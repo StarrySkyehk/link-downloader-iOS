@@ -1067,6 +1067,7 @@ func (m *Manager) startCleanupsLocked(trigger cleanupTrigger) {
 		}
 		var waiting, failed []Cleanup
 		retained := make(map[string]int)
+		warnings := make(map[string]CleanupCounts)
 		// 首次清理不受旧记录限额影响。未轮到的排到下轮最前，避免长期失败的任务堵住后面的。
 		retries := 20
 		for i, c := range pending {
@@ -1103,6 +1104,9 @@ func (m *Manager) startCleanupsLocked(trigger cleanupTrigger) {
 			cancel()
 			if errors.Is(err, staging.ErrRetained) {
 				retained[c.Provider]++
+				w := warnings[c.Provider]
+				w.Retained++
+				warnings[c.Provider] = w
 				continue
 			}
 			if err != nil && m.bgCtx.Err() != nil { // 软件要退出了，没做完：不算一次失败，下次启动再来
@@ -1111,6 +1115,11 @@ func (m *Manager) startCleanupsLocked(trigger cleanupTrigger) {
 			}
 			if err != nil {
 				m.noteExpired(c.Provider, err)
+				if c.Tries == 0 {
+					w := warnings[c.Provider]
+					w.Pending++
+					warnings[c.Provider] = w
+				}
 				if c.Tries < 50 {
 					c.Tries++
 				}
@@ -1134,6 +1143,11 @@ func (m *Manager) startCleanupsLocked(trigger cleanupTrigger) {
 			m.startCleanupsLocked(cleanupNew)
 		}
 		m.mu.Unlock()
+		if sink, ok := m.events.(interface{ CleanupWarning(CleanupWarning) }); ok {
+			for provider, counts := range warnings {
+				sink.CleanupWarning(CleanupWarning{Provider: provider, CleanupCounts: counts})
+			}
+		}
 	}()
 }
 
@@ -1325,8 +1339,9 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 		t.NetworkWaits = 0
 		t.Status = StatusFailed
 		shown := engine.Friendly(err)
-		if shown != err {
-			log.Printf("下载出错（%s）：%v", t.Provider, err) // 界面上显示的是看得懂的话，原文记在日志里
+		// 错误可能已在下载时翻译。重试会清掉界面提示，先留下分类，不记网址、文件名或账号。
+		if category := engine.DownloadFailureCategory(shown); category != "" {
+			log.Printf("下载出错：%s", category)
 		}
 		t.Error, t.NeedLogin, t.Code = shown.Error(), account.NeedsLogin(err), problem.Code(shown)
 		m.noteExpired(t.Provider, err)

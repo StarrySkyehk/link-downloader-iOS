@@ -9,6 +9,7 @@
 重命名：只改软件里显示的名字（custom_title），不动文件本身。
 pan_batches：网盘下载的批次（一批对应网盘引擎里的多个任务），给「下载」页用。
 """
+import collections
 import hashlib
 import json
 import os
@@ -18,9 +19,10 @@ import time
 
 from . import details
 from .config import DATA
+from .task_files import signature
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 10
+SCHEMA = 11
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
@@ -32,11 +34,12 @@ BUILTIN_SECTIONS = [('bilibili', 'B站', 'brand_bilibili', VIDEO), ('x', 'X', 'b
                     ('pan123', '123云盘', 'brand_123pan', PAN), ('mega', 'Mega', 'brand_mega', PAN),
                     ('telegram', 'Telegram', 'brand_telegram', PAN),       # 5：Telegram 频道（2.6.0）
                     ('torrent', 'BT 种子', 'magnet', PAN),                    # 6：磁力链接 / BT 种子（2.7.0）
-                    ('pikpak', 'PikPak', 'brand_pikpak', PAN)]               # 7：PikPak 分享（2.8.0）
+                    ('pikpak', 'PikPak', 'brand_pikpak', PAN),               # 7：PikPak 分享（2.8.0）
+                    ('uc', 'UC网盘', 'drive_uc', PAN), ('xunlei', '迅雷云盘', 'drive_xunlei', PAN)]
 PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTube': 'youtube', '抖音': 'douyin', '快手': 'kuaishou',
                  '视频号': 'channels',
                  '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega', 'Telegram': 'telegram',
-                 'BT 种子': 'torrent', 'PikPak': 'pikpak'}
+                 'UC网盘': 'uc', '迅雷云盘': 'xunlei', 'BT 种子': 'torrent', 'PikPak': 'pikpak'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
          'kind', 'count')
@@ -75,13 +78,15 @@ class History:
             vkey TEXT NOT NULL, title TEXT, platform TEXT, uploader TEXT, url TEXT,
             quality TEXT, filepath TEXT, size INTEGER, ts REAL)''')
         self.conn.execute('CREATE INDEX IF NOT EXISTS idx_vkey ON downloads(vkey)')
+        # 电脑版的图文存在哪：有几张没下成、从列表里移除的不在下载记录里，再下时也要认得是哪个文件夹。手机版只记名字（own_name）
+        self.conn.execute('CREATE TABLE IF NOT EXISTS places (path TEXT PRIMARY KEY, vkey TEXT, ts REAL)')
         self._migrate()
         self.conn.commit()
 
     def _migrate(self):
         ver = self.conn.execute('PRAGMA user_version').fetchone()[0]
         if ver >= SCHEMA:
-            # 回退到旧版后再升级，旧程序仍可能在版本 10 的库里写入 Generic 键。
+            # 回退到旧版后再升级，旧程序仍可能在当前版本的库里写入 Generic 键。
             if ver == SCHEMA:
                 self._upgrade_web_keys()
             return
@@ -206,6 +211,61 @@ class History:
         return [{'id': i, 'quality': q, 'filepath': p, 'ts': ts, 'exists': bool(p) and os.path.exists(p)}
                 for i, q, p, ts in rows]
 
+    def places(self, stem, only=False):
+        """名字是 stem 开头的图文各归哪个作品：[(存在哪, 作品, 靠不靠得住)]，靠得住的在前（几张图的是文件夹，只选了一张时是里面那张）。
+        only：只要叫这个名字的。2.9.2 把标题一样的几篇存在一个地方，后面几篇其实没下，一起下的还会互相盖掉（议题 74），不能只看谁新：
+        3 登记过的、2 图都是它自己下的，新的在前；1 旧版本没有记是哪些图，多半是最早那篇；0 里面有别的图"""
+        likes = (like_arg(stem)[1:-1], like_arg(stem + os.sep)[1:]) if only else (like_arg(stem)[1:],) * 2
+        try:
+            with self._lock:
+                rows = [(3, ts, path, key) for path, key, ts in
+                        self.conn.execute("SELECT path, vkey, ts FROM places WHERE path LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\'", likes)]
+                # 登记过、后来又没人动过的不用再看图：标题一样的可能有几百篇，网络盘上一张张看很慢
+                saved = self.conn.execute(
+                    "SELECT filepath, vkey, ts, count, meta FROM downloads d WHERE count > 0 AND (filepath LIKE ? ESCAPE '\\' OR filepath LIKE ? ESCAPE '\\') "
+                    'AND NOT EXISTS (SELECT 1 FROM places WHERE path=d.filepath AND (vkey=d.vkey OR ts > d.ts))', likes).fetchall()
+        except sqlite3.Error:
+            return []
+        saved = [(path, key, ts, count, details.loads(meta).get('outputs')) for path, key, ts, count, meta in saved]
+        # 一起下的，一篇刚存好、还没记下来就被另一篇盖掉：两篇记的是同一个文件，分不清是谁的
+        seen = collections.Counter(stamp for stamp, _key in {(tuple(f['stamp']), key) for _p, key, _t, _c, outputs in saved for f in outputs or ()})
+        for path, key, ts, count, outputs in saved:
+            own = {f['path']: f['kind'] for f in outputs or ()
+                   if seen[tuple(f['stamp'])] < 2 and signature(f['path']) in (f['stamp'], None)}      # None：后来删掉的
+            whole = outputs and len(own) == len(outputs) and list(own.values()).count('image') >= count
+            if own and not whole:           # 只选了几张的：文件夹里只有这几张，也都是它的
+                folder = os.path.dirname(next(iter(own)))
+                whole = os.path.isdir(folder) and all(os.path.join(folder, x) in own for x in os.listdir(folder))
+            rows.append((2 if whole else int(outputs is None), ts, path, key))
+        rows.sort(key=lambda r: (-min(r[0], 2), -r[1] if r[0] > 1 else r[1]))
+        return [(path, key, sure) for sure, _ts, path, key in rows]
+
+    def placed(self, vkey, path):
+        """这个作品的图文存在这里（一个位置只记最后归谁）。vkey 给空的：里面几篇混在一起，谁也不归"""
+        try:
+            with self._lock:
+                self.conn.execute('INSERT OR REPLACE INTO places VALUES (?,?,?)', (path, vkey, time.time()))
+                self.conn.commit()
+        except sqlite3.Error:
+            pass
+
+    def own_name(self, vkey, name, title):
+        """手机上的图文存成什么名字（几张图的是相册里的文件夹，只有一张的是文件名）：标题一样的别的作品用过了，就换成「标题 (2)」；
+        同一个作品再下一次、补下别的几张，还用它自己的那个。电脑版看得到文件夹里有什么，见 manager._gallery_place"""
+        with self._lock:
+            used = {path.lower(): key for path, key in self.conn.execute(
+                "SELECT path, vkey FROM places WHERE path LIKE ? ESCAPE '\\'", (like_arg(name)[1:],))}
+            # 以前的版本没有登记，标题一样的几篇都在第一个名字里：只有一篇的还是它的，不止一篇就谁也别再用
+            old = {key for key, in self.conn.execute('SELECT vkey FROM downloads WHERE count > 0 AND title=?', (title,))} - set(used.values())
+            if old and name.lower() not in used:
+                used[name.lower()] = old.pop() if len(old) == 1 else ''
+                self.conn.execute('INSERT INTO places VALUES (?,?,?)', (name, used[name.lower()], time.time()))
+            names = [name, *(f'{name} ({n})' for n in range(2, len(used) + 3))]
+            name = next((n for n in names if used.get(n.lower()) == vkey), None) or next(n for n in names if n.lower() not in used)
+            self.conn.execute('INSERT OR REPLACE INTO places VALUES (?,?,?)', (name, vkey, time.time()))
+            self.conn.commit()
+        return name
+
     def _platform_section(self, platform):
         key = PLATFORM_KEYS.get(platform or '')
         if not key:
@@ -214,37 +274,77 @@ class History:
         return row[0] if row else None
 
     def lookup(self, info):
-        """这个视频下载过的记录（最新在前）：[{quality, filepath, ts, exists}]"""
+        """这个视频下载过的记录（最新在前）：[{id, quality, filepath, ts, exists}]"""
+        key = video_key(info)
         with self._lock:
             rows = self.conn.execute(
-                'SELECT quality, filepath, ts FROM downloads WHERE vkey=? ORDER BY ts DESC',
-                (video_key(info),)).fetchall()
-        return [{'quality': q, 'filepath': p, 'ts': ts, 'exists': bool(p) and os.path.exists(p)} for q, p, ts in rows]
+                'SELECT id, quality, filepath, ts, count FROM downloads WHERE vkey=? ORDER BY ts DESC', (key,)).fetchall()
+
+        def ours(path, count):  # 2.9.2 里标题一样的图文，后一篇没下，记的却是前一篇的位置：不能说下载过，点开也是别人的图
+            if count > 1 and os.path.isfile(path):          # 只选了一张：记的是文件夹里的那张
+                path = os.path.dirname(path)
+            owners = self.places(path, only=True)
+            return all(owner == key for _path, owner, _sure in owners) or owners[0][1] == key and owners[0][2] > 0
+        return [{'id': rid, 'quality': q, 'filepath': p, 'ts': ts,
+                 'exists': bool(p) and os.path.exists(p) and (not count or ours(p, count))}
+                for rid, q, p, ts, count in rows]
+
+    @staticmethod
+    def _scope(mode, kind, section, search):
+        """列表、跨页全选、删除前复核共用筛选条件。表名只允许应用内的两种。"""
+        if mode not in ('downloads', 'parses') or kind not in (None, '', VIDEO, PAN):
+            raise ValueError('未知历史记录类别')
+        where, args = [], []
+        if kind:
+            where.append("COALESCE(kind, 'video')=?" if mode == 'downloads' else 'kind=?')
+            args.append(kind)
+        if search:
+            cols = ['title', 'custom_title', 'uploader', 'platform']
+            if mode == 'parses':
+                cols.append('url')
+            where.append('(' + ' OR '.join(f"{col} LIKE ? ESCAPE '\\'" for col in cols) + ')')
+            args += [like_arg(search)] * len(cols)
+        if section == 0:
+            where.append('section_id IS NULL')
+        elif section:
+            where.append('section_id=?')
+            args.append(int(section))
+        return (' WHERE ' + ' AND '.join(where) if where else ''), args
+
+    def targets(self, mode, kind, section, search):
+        """全选包含尚未翻到的记录，只取编号和链接。"""
+        clause, args = self._scope(mode, VIDEO if mode == 'downloads' else kind, section, search)
+        with self._lock:
+            return self.conn.execute(f"SELECT id, COALESCE(url,'') FROM {mode}" + clause +
+                                     ' ORDER BY ts DESC, id DESC', args).fetchall()
+
+    def delete_selected(self, mode, kind, section, search, row_ids):
+        """只删除确认时选中且仍在当前范围的记录，保留文件和其他清晰度的归属信息。"""
+        clause, args = self._scope(mode, VIDEO if mode == 'downloads' else kind, section, search)
+        ids = list(dict.fromkeys(int(i) for i in row_ids))
+        removed = []
+        with self._lock, self.conn:
+            for offset in range(0, len(ids), 500):
+                block = ids[offset:offset + 500]
+                match = clause + (' AND ' if clause else ' WHERE ') + 'id IN (' + ','.join('?' * len(block)) + ')'
+                cols = 'id, vkey' if mode == 'downloads' else 'id'
+                rows = self.conn.execute(f'SELECT {cols} FROM {mode}' + match, [*args, *block]).fetchall()
+                self.conn.execute(f'DELETE FROM {mode}' + match, [*args, *block])
+                removed.extend(r[0] for r in rows)
+                if mode == 'downloads' and rows:
+                    marks = ','.join('?' * len(rows))
+                    self.conn.execute(f'DELETE FROM places WHERE vkey IN ({marks}) AND NOT EXISTS '
+                                      '(SELECT 1 FROM downloads WHERE vkey=places.vkey)', [r[1] for r in rows])
+        return removed
 
     def recent(self, search='', limit=500, section=None, kind=None):
         """最近的下载记录。title 是显示用的名字（改过名就是新名字），orig_title 是原标题。
         section：None = 全部，0 = 没有分区的，其它 = 某个分区；kind：None = 两类都要，'video' / 'pan' = 只要一类。"""
         sql = ('SELECT id, COALESCE(NULLIF(custom_title, \'\'), title), platform, uploader, url, quality, filepath, size, ts, '
                "section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0) FROM downloads")
-        where, args = [], []
-        if kind:
-            where.append("COALESCE(kind, 'video')=?")
-            args.append(kind)
-        if search:
-            where.append("(title LIKE ? ESCAPE '\\' OR custom_title LIKE ? ESCAPE '\\' OR uploader LIKE ? ESCAPE '\\' "
-                         "OR platform LIKE ? ESCAPE '\\')")
-            args += [like_arg(search)] * 4
-        if section == 0:
-            where.append('section_id IS NULL')
-        elif section:
-            where.append('section_id=?')
-            args.append(int(section))
-        if where:
-            sql += ' WHERE ' + ' AND '.join(where)
-        sql += ' ORDER BY ts DESC LIMIT ?'
-        args.append(limit)
+        clause, args = self._scope('downloads', kind, section, search)
         with self._lock:
-            rows = self.conn.execute(sql, args).fetchall()
+            rows = self.conn.execute(sql + clause + ' ORDER BY ts DESC, id DESC LIMIT ?', [*args, limit]).fetchall()
         return [dict(zip(_COLS, r)) for r in rows]
 
     def record(self, row_id):
@@ -285,13 +385,12 @@ class History:
             self.conn.commit()
 
     def delete(self, row_id):
-        with self._lock:
-            self.conn.execute('DELETE FROM downloads WHERE id=?', (row_id,))
-            self.conn.commit()
+        self.delete_selected('downloads', VIDEO, None, '', [row_id])
 
     def clear(self):
         with self._lock:
             self.conn.execute('DELETE FROM downloads')
+            self.conn.execute('DELETE FROM places')
             self.conn.commit()
 
     # ------------------------------------------------------------ 分区
@@ -379,25 +478,9 @@ class History:
         """解析记录（最近的在前）。title 是显示用的名字，orig_title 是原标题。section：None = 不限，0 = 不在分区里的。"""
         sql = ("SELECT id, kind, pkey, COALESCE(NULLIF(custom_title, ''), title), title, platform, uploader, url, info, "
                'count, size, ts, section_id FROM parses')
-        where, args = [], []
-        if search:
-            where.append("(title LIKE ? ESCAPE '\\' OR custom_title LIKE ? ESCAPE '\\' OR uploader LIKE ? ESCAPE '\\' "
-                         "OR platform LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')")
-            args += [like_arg(search)] * 5
-        if kind:
-            where.append('kind=?')
-            args.append(kind)
-        if section == 0:
-            where.append('section_id IS NULL')
-        elif section:
-            where.append('section_id=?')
-            args.append(int(section))
-        if where:
-            sql += ' WHERE ' + ' AND '.join(where)
-        sql += ' ORDER BY ts DESC LIMIT ?'
-        args.append(limit)
+        clause, args = self._scope('parses', kind, section, search)
         with self._lock:
-            rows = self.conn.execute(sql, args).fetchall()
+            rows = self.conn.execute(sql + clause + ' ORDER BY ts DESC, id DESC LIMIT ?', [*args, limit]).fetchall()
         return [dict(zip(_PARSE_COLS, r)) for r in rows]
 
     def parse_count(self, kind=None, section=None):

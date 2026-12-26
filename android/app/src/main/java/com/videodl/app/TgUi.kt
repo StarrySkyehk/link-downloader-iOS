@@ -43,7 +43,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val TG_PEER_KINDS = mapOf("channel" to "频道", "group" to "群组", "chat" to "群组", "bot" to "机器人", "saved" to "Saved Messages")
+private val TG_PEER_KINDS = mapOf("channel" to "频道", "group" to "群组", "chat" to "群组", "bot" to "机器人", "saved" to "Saved Messages", "private" to "私聊")
 
 /** 对话的类型：「频道」「私有群组」「机器人」……没有用户名的频道、群组是私有的 */
 private fun peerLabel(kind: String, username: String): String {
@@ -70,10 +70,12 @@ private fun tgDur(sec: Int): String {
 }
 
 private fun kindIcon(kind: String, name: String) = when (kind) {
-    "video", "round" -> LineIcons.Film
+    "video", "round", "gif" -> LineIcons.Film
+    "photo" -> LineIcons.Image
     "audio" -> LineIcons.Music
     "voice" -> LineIcons.Mic
     else -> when (name.substringAfterLast('.', "").lowercase()) {
+        "jpeg", "jpg", "png", "webp", "gif", "avif", "heic" -> LineIcons.Image
         "mp4", "mkv", "avi", "mov", "webm", "ts", "flv", "m4v" -> LineIcons.Film
         "mp3", "flac", "m4a", "ogg", "wav", "opus", "aac" -> LineIcons.Music
         else -> LineIcons.FileText
@@ -175,6 +177,8 @@ private fun TgShareBody(s: TgShare, vm: MainViewModel) {
     RepeatBatchDialog(s.repeatBatch, s.title, { s.repeatBatch = "" }) { tg.download(s, it) }
     val counts = TG_KINDS.filter { (s.counts[it] ?: 0) > 0 }
     val r = s.res
+    if (s.isDirect) Text("私聊附件只存到本机的 Telegram/私聊，不自动上传到谷歌云盘。", fontSize = 12.sp,
+        lineHeight = 17.sp, color = P.text3, modifier = Modifier.padding(top = 8.dp))
     val about = r?.optString("about").orEmpty()
     if (about.isNotEmpty()) Text(about, fontSize = 12.sp, lineHeight = 17.sp, color = P.text3, maxLines = 2,
         overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
@@ -189,7 +193,7 @@ private fun TgShareBody(s: TgShare, vm: MainViewModel) {
     val tabs = (if (s.list("post").isNotEmpty()) listOf("post") else emptyList()) + counts
     if (tabs.isEmpty()) {
         if (r?.optString("note").isNullOrEmpty())
-            Text("这里没有视频、音频或文件", fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(top = 10.dp))
+            Text("这里没有可下载的附件", fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(top = 10.dp))
     } else {
         Row(Modifier.fillMaxWidth().padding(top = 10.dp).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -202,7 +206,7 @@ private fun TgShareBody(s: TgShare, vm: MainViewModel) {
     val list = s.list()
     val scan = s.scans[s.kind]
     val busy = s.scanning.isNotEmpty()
-    if (list.size > 30) {
+    if (list.size > 30 || s.filter.isNotEmpty()) {
         OutlinedTextField(s.filter, { s.filter = it }, singleLine = true, shape = RoundedCornerShape(12.dp),
             placeholder = { Text("筛选：标题、说明文字里的字", fontSize = 14.sp) },
             leadingIcon = { LIcon(LineIcons.Search, P.text3, 18.dp) },
@@ -297,7 +301,11 @@ private fun TgItemRow(s: TgShare, it: TgItem, vm: MainViewModel) {
             Column(Modifier.weight(1f)) {
                 Text(if (it.open && it.caption.isNotEmpty()) it.caption else it.title, fontSize = 14.sp, lineHeight = 19.sp,
                     color = if (dim) P.text3 else P.text, maxLines = if (it.open) 12 else 2, overflow = TextOverflow.Ellipsis)
-                val res = if (it.height > 0 && it.kind in setOf("video", "round", "file")) "${minOf(it.height, it.width.takeIf { w -> w > 0 } ?: it.height)}p" else ""
+                val res = when {
+                    it.height > 0 && it.width > 0 && (it.kind in setOf("photo", "gif") || it.mime.startsWith("image/")) -> "${it.width}×${it.height}"
+                    it.height > 0 && it.kind in setOf("video", "round", "file") -> "${minOf(it.height, it.width.takeIf { w -> w > 0 } ?: it.height)}p"
+                    else -> ""
+                }
                 val bits = listOf(tgDur(it.duration), res, fmtSize(it.size),
                     tgDate(it.date)).filter { b -> b.isNotEmpty() }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -423,7 +431,7 @@ fun TgLoginDialog(l: TgLogin, vm: MainViewModel) {
                     Text(l.status, fontSize = 13.sp, color = if (l.error) P.err else P.text2, lineHeight = 18.sp)
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("登录信息加密保存在本机 App 里（密钥由 Android Keystore 保管），只用来读取你打开的频道和下载文件，" +
+                Text("登录信息加密保存在本机 App 里（密钥由 Android Keystore 保管），只用来列出对话、读取你选择的对话和下载附件，" +
                     "不会发消息、不会改动账号。在 Telegram 的「设备」里可以随时退出这次登录。", fontSize = 12.sp, color = P.text4, lineHeight = 17.sp)
                 if (l.stage != "password") Row {
                     if (l.mode != "phone") TextButton(onClick = { tg.setMode(l, "phone") }) { Text("手机号登录", color = P.text2, fontSize = 13.sp) }
@@ -452,11 +460,16 @@ fun TgLoginDialog(l: TgLogin, vm: MainViewModel) {
 
 @Composable
 fun TgPickerDialog(p: TgPicker, vm: MainViewModel) {
-    Dialog(onDismissRequest = { vm.tg.picker = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = { vm.tg.dismissPicker() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = P.bg) {
             Column(Modifier.fillMaxSize().systemBarsPadding()) {
-                TopBar("我的 Telegram 对话", { vm.tg.picker = null })
-                Text("频道、群组、用过的机器人和收藏夹（Saved Messages）。和朋友的私聊不在这里：想下载里面的文件，先在 Telegram 里转发到收藏夹。",
+                TopBar("我的 Telegram 对话", { vm.tg.dismissPicker() })
+                Row(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TgChip("频道与群组", !p.direct) { vm.tg.showPicker(false) }
+                    TgChip("私聊", p.direct) { vm.tg.showPicker(true) }
+                }
+                Text(if (p.direct) "选择已有的一对一对话。私聊不记解析历史，附件只存本机。不支持秘密聊天或受保护的内容。"
+                    else "这里还包括用过的机器人和收藏夹（Saved Messages）。切换到「私聊」才会列出个人对话。",
                     fontSize = 13.sp, lineHeight = 19.sp, color = P.text3, modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp))
                 OutlinedTextField(p.search, { p.search = it }, singleLine = true, shape = RoundedCornerShape(12.dp),
                     placeholder = { Text("搜索名称或 @用户名") }, leadingIcon = { LIcon(LineIcons.Search, P.text3, 18.dp) },
@@ -471,20 +484,22 @@ fun TgPickerDialog(p: TgPicker, vm: MainViewModel) {
                             Spacer(Modifier.height(10.dp))
                             Text("正在读取…", color = P.text3, fontSize = 14.sp)
                         }
+                        list.isEmpty() -> Text(if (p.direct) "没有可打开的私聊" else "没有可打开的对话",
+                            color = P.text3, fontSize = 14.sp, modifier = Modifier.align(Alignment.Center))
                         else -> LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
                             val shown = if (q.isEmpty()) list else list.filter {
                                 q in (it.optString("title") + " " + it.optString("username")).lowercase()
                             }
-                            items(shown, key = { "${it.optString("kind")}${it.optLong("id")}" }) { d ->
-                                val url = d.optString("url")
-                                val on = url in p.checked
-                                val avatar = remember(url) { dataUriBitmap(d.optString("avatar")) }
-                                Row(Modifier.fillMaxWidth().clickable { if (on) p.checked.remove(url) else p.checked.add(url) }
+                            items(shown) { d ->
+                                val key = p.value(d)
+                                val on = key in p.checked
+                                val avatar = remember(key) { dataUriBitmap(d.optString("avatar")) }
+                                Row(Modifier.fillMaxWidth().clickable { if (on) p.checked.remove(key) else p.checked.add(key) }
                                     .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(on, { v -> if (v) p.checked.add(url) else p.checked.remove(url) }, colors = tgChecks())
+                                    Checkbox(on, { v -> if (v) p.checked.add(key) else p.checked.remove(key) }, colors = tgChecks())
                                     Box(Modifier.size(40.dp).clip(CircleShape).background(P.subtle), contentAlignment = Alignment.Center) {
                                         if (avatar != null) Image(avatar, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                                        else LIcon(if (url == TgModel.SAVED_URL) LineIcons.Bookmark else LineIcons.BrandTelegram, P.text3, 22.dp)
+                                        else LIcon(if (key == TgModel.SAVED_URL) LineIcons.Bookmark else LineIcons.BrandTelegram, P.text3, 22.dp)
                                     }
                                     Spacer(Modifier.width(12.dp))
                                     Column(Modifier.weight(1f)) {
@@ -526,7 +541,7 @@ fun TgAccountRows(vm: MainViewModel) {
         !PanEngine.alive -> PanEngine.error.ifEmpty { "解析组件正在启动…" }
         logged -> "已登录：" + listOf(user!!.optString("name"), user.optString("username").let { if (it.isNotEmpty()) "@$it" else "" },
             user.optString("phone"), if (user.optBoolean("premium")) "Premium 会员" else "").filter { it.isNotEmpty() }.joinToString(" · ")
-        else -> "下载频道、群组、机器人发的视频和文件要先登录（公开频道也要）"
+        else -> "下载频道、群组、机器人或私聊里的附件要先登录（公开频道也要）"
     }, subtitleColor = if (logged) P.ok else null, divider = logged,
         onClick = { if (logged) confirm = true else tg.startLogin() }) {
         Text(if (logged) "退出" else "登录", color = if (logged) P.text3 else P.accent, fontSize = 14.sp)

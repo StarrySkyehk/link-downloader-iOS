@@ -138,7 +138,7 @@ def check_native(archive, platform, expected):
     mobile = platform == 'android'
     root = '' if mobile else '链接解析下载器/'
     generated = ({'lib/arm64-v8a/libpanengine.so'} if mobile else
-                 {'LinkDownloader.exe', '_internal/pan-engine.exe'})
+                 {'LinkDownloader.exe', 'LinkDownloaderMCP.exe', '_internal/pan-engine.exe'})
     actual = {}
 
     def scan(files, parent=''):
@@ -187,7 +187,7 @@ def check_archive(path, data=None):
             native = f'assets/chaquopy/requirements-{abi}.imy'
             compare('安卓 Python 架构包', ['assets/chaquopy/requirements-common.imy', native], parts)
             with ZipFile(io.BytesIO(archive.read(native))) as packages:
-                # 当前八项依赖都在公共包内，加入原生包后需要人工核对并更新清单。
+                # 当前九项依赖都在公共包内，加入原生包后需要人工核对并更新清单。
                 compare('安卓 Python 分架构内容', [], packages.namelist())
             with ZipFile(io.BytesIO(archive.read('assets/chaquopy/requirements-common.imy'))) as packages:
                 shipped = [k.split('.dist-info/')[0].replace('-', '==') for k in packages.namelist()

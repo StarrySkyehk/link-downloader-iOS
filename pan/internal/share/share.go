@@ -12,6 +12,8 @@ import (
 const (
 	Baidu   = "baidu"
 	Quark   = "quark"
+	UC      = "uc"
+	Xunlei  = "xunlei"
 	Pan123  = "pan123"
 	Mega    = "mega"
 	PikPak  = "pikpak"
@@ -22,6 +24,8 @@ const (
 var providerNames = map[string]string{
 	Baidu:   "百度网盘",
 	Quark:   "夸克网盘",
+	UC:      "UC网盘",
+	Xunlei:  "迅雷云盘",
 	Pan123:  "123云盘",
 	Mega:    "Mega",
 	PikPak:  "PikPak",

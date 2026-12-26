@@ -20,6 +20,8 @@ type Source struct {
 	AllFiles []SourceFile
 	URL      string
 	Header   http.Header
+	// NoRedirect 只访问适配器核准的下载地址。探测和每次分段读取均禁止跳转、隔离共享 Cookie。
+	NoRedirect bool
 	// Open 不为 nil 时下载不走 HTTP：每条连接调用它，拿到从 offset 开始的数据（end 是这条连接负责的这一段的结尾，
 	// 读到 end 就够了；流可以比 end 多给，多出的部分不会写入）。Telegram 用：文件要通过它的接口一块一块地读。
 	// 用 Open 时 Size 必须已知。

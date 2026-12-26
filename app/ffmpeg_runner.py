@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import threading
 
+from .stdio import quiet_popen
+
 PROGRESS = ['-progress', 'pipe:1', '-nostats']
 
 
@@ -98,8 +100,7 @@ def run_ffmpeg(cmd, cwd=None, should_stop=None, *, render_path=None, duration=No
             raise RuntimeError(error or f'ffmpeg 退出码 {proc.returncode}')
         return
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
-                                creationflags=flags)
+        proc = quiet_popen(cmd, cwd=cwd, stderr=err, creationflags=flags)
         wait_with_poll(proc.wait, 0.2, lambda: _check_stop(proc, should_stop))
         if proc.returncode:
             err.seek(0)

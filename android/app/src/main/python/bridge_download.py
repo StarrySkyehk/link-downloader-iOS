@@ -131,15 +131,36 @@ def download(key, index, out_dir, callback, want_subs=True, pick=''):
             for f in files:
                 if f.lower().endswith('.mp4'):
                     extractors.fix_mp4_ctts(f)          # X 的文件有一处格式错误，安卓系统整个文件都不认
-        subs = bridge._download_subs(info, cand, out_dir, callback, sum(os.path.getsize(f) for f in files)) if want_subs and cand.kind == 'video' else []
+        untagged = _tag_song(files[0], info, cand)
+        # 只存声音的不下字幕；歌曲的歌词要（core.LYRICS）
+        want = want_subs and (cand.kind == 'video' or core.LYRICS in (info.get('subtitles') or {}))
+        subs = bridge._download_subs(info, cand, out_dir, callback, sum(os.path.getsize(f) for f in files)) if want else []
         ext = os.path.splitext(files[0].removesuffix('.part'))[1].lstrip('.') if len(files) == 1 else bridge._merged_ext(info, cand)
         return json.dumps({'files': files, 'subs': subs, 'title': info.get('title') or info.get('id'),
                            'tag': cand.tag, 'index': options.index(cand), 'choice': _choice(cand),
                            'fallback': opt.tag if cand is not opt else '',
-                           'note': '；'.join(filter(None, (frag.note(info.get('duration')), callback.extra_note))),
-                           'ext': ext or 'mp4', 'nodes': nodes, 'extractAudio': cand.convert == 'm4a',
+                           'note': '；'.join(filter(None, (frag.note(info.get('duration')), untagged, callback.extra_note))),
+                           'ext': ext or 'mp4', 'nodes': nodes, 'extractAudio': cand.convert == 'm4a', 'cover': bool(bridge._cover_url(info)),
                            **({'gif': cand.limit} if cand.convert == 'gif' else {})}, ensure_ascii=False)
     return json.dumps({'error': core.friendly_error(first_error, info.get('webpage_url'))[0]}, ensure_ascii=False)
+
+
+def _tag_song(path, info, opt):
+    """歌名、歌词写进歌曲文件（app/song_tags.py）。返回要告诉用户的话
+    写过以后文件变了，「下完了」的凭据跟着重记：不然存进手机时出了错，点「重试」会当成文件被人动过，不肯接着用"""
+    from app import song_tags
+    from bridge_resume import remember_completed
+    if not (tags := song_tags.of(info)):
+        return ''
+    try:
+        song_tags.write(path, tags)
+        if os.path.lexists(path + '.vdready'):
+            os.remove(path + '.vdready')
+            fid = opt.streams[0][0]
+            remember_completed(path, info, next(f for f in info['formats'] if f.get('format_id') == fid), fid)
+    except Exception:  # noqa: BLE001 - 怎么写不了都一样：歌已经下好了，不能因为这个算失败
+        return song_tags.FAILED
+    return ''
 
 
 def _fixed_quality(info):
@@ -173,7 +194,7 @@ def _try_later(e, half=True):
 
 
 def _answers(info, opt, callback, refused=True):
-    """网络是不是通的：问一下这个格式的地址，服务器有回应就算；公共 Wi-Fi 的登录网页、服务器出错（5xx）不算。
+    """网络是不是通的：问一下这个格式的地址，服务器有回应就算；公共 Wi-Fi 的登录网页、服务器出错（5xx，或者只回一句话）不算。
     refused：明确拒绝的（403 之类）算不算有回应"""
     from app import fastdl
     from yt_dlp.networking.exceptions import HTTPError
@@ -188,7 +209,7 @@ def _answers(info, opt, callback, refused=True):
             r = fastdl.connect(core.ydl_opener(ydl), url, _headers(info, f), callback.is_cancelled)
             # 疑似网页登录时还要读正文，这一步也可能一直没响应。
             with fastdl.InterruptibleResponse(r, callback.is_cancelled) as reader:
-                return not fastdl.got_page(reader)
+                return not fastdl.got_page(reader, _is_direct(f))       # 不是直链的，问到的是列表，本来就是文字
     except HTTPError as e:
         return refused and e.status < 500 and e.status != 429
     except Exception:  # noqa: BLE001 - 连不上；点了取消的，回到上面马上就停
@@ -256,6 +277,7 @@ def _refresh_info(key, opt, callback, strict=False):
             new['_vd_restored'] = old.get('_vd_restored', False)
         else:
             new, _ = bridge._phone_options(new)
+        core.same_song(old, new)
         new.update({k: old[k] for k in core._IDENTITY_KEYS if k in old})
     except fastdl.Cancelled:
         if strict:
@@ -309,7 +331,7 @@ def _download_gallery(info, opt, out_dir, callback, pick=None):
             got['bytes'] += k
         report()
 
-    with core.new_ydl(core.base_options(bridge._settings(), core._Logger())) as ydl:
+    with core.new_ydl(dict(core.base_options(bridge._settings(), core._Logger()), vd_cancel_http=callback.is_cancelled)) as ydl:
         def one(i):
             _idx, urls, headers, _ext, _live = jobs[i]
             _size, final = core.fetch_file(ydl, urls, headers, paths[i], on_bytes, callback.is_cancelled)
@@ -377,6 +399,23 @@ def _as_jpeg(path):
     if os.path.exists(dest):
         os.remove(dest)
     return path
+
+
+def _aes_cbc(data, key, iv):
+    """解密分片视频（HLS 的 AES-128），给 app/fragfix.py 用。yt-dlp 自带的是纯 Python：红米上一秒 60 KB，3 MB 要 50 秒。
+    用系统自带的；不对的密钥、不完整的分片报的错和电脑版（Cryptodome）一样"""
+    if len(data) % 16:
+        raise ValueError('Data must be padded to 16 byte boundary in CBC mode')
+    if len(key) not in (16, 24, 32):
+        raise ValueError(f'Incorrect AES key length ({len(key)} bytes)')
+    if len(iv) != 16:
+        raise ValueError('Incorrect IV length (it must be 16 bytes long)')
+    from java import jclass
+    cipher = jclass('javax.crypto.Cipher').getInstance('AES/CBC/NoPadding')
+    cipher.init(2, jclass('javax.crypto.spec.SecretKeySpec')(bytes(key), 'AES'),         # 2：解密
+                jclass('javax.crypto.spec.IvParameterSpec')(bytes(iv)))
+    step = 1 << 20              # 一次交 1 MB：整片一起交的话，几百 MB 的分片在 Java 那边又要占两份内存
+    return b''.join(bytes(cipher.update(bytes(data[i:i + step]))) for i in range(0, len(data), step))
 
 
 def _join_motion(jobs, files, numbers=None):
@@ -511,19 +550,28 @@ def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
                 done[fid] = 0
         if not any(done.values()):
             callback.on_progress(0, 0, 0, '正在连接')
-        logger = core._Logger()
+        logger, said = core._Logger(), ['', 0.0]
+
+        def say(text):
+            said[1] = time.monotonic()
+            callback.on_progress(sum(done.values()), sum(totals.values()), 0, text)
+
+        def waiting():
+            # 别的分片还在下的时候不显示（一闪而过）；一直没有数据，每秒说一次就够了
+            if said[0] and time.monotonic() - max(data_at[0] + 1, said[1]) > 1:
+                say(said[0])
 
         def on_retry(text, n, total):
             if callback.is_cancelled():         # 一直收不到数据时没有进度回调，暂停 / 取消靠这里停下来
                 raise core.yt().DownloadCancelled
-            if time.monotonic() - data_at[0] > 2:       # 别的分片还在下的时候不显示（一闪而过）
-                callback.on_progress(sum(done.values()), sum(totals.values()), 0,
-                                     f'{core.retry_reason(text)}，正在重试（{n}/{total}）')
+            said[:] = f'{core.retry_reason(text)}，正在重试（{n}/{total}）', 0.0
+            waiting()
         logger.on_retry = on_retry
         o = core.base_options(s, logger)
+        core.rest_until_stopped(o, callback.is_cancelled, waiting)
         o.update({'format': fid, 'outtmpl': {'default': os.path.join(out_dir, f'%(id)s.{fid}.%(ext)s')},
                   'progress_hooks': [hook], 'continuedl': True, 'concurrent_fragment_downloads': min(bridge._connections, 16), 'vd_frag': frag,
-                  'vd_cancel_http': callback.is_cancelled})
+                  'vd_cancel_http': callback.is_cancelled, 'vd_on_stall': lambda: say('网络没有反应，正在重新连接')})
         try:
             with core.new_ydl(o) as ydl:
                 r = ydl.process_ie_result(dict(info), download=True)
@@ -533,7 +581,7 @@ def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
         if not path or not os.path.exists(path):
             raise RuntimeError('下载结束但没有找到文件')
         with open(path, 'rb') as fh:
-            page = fastdl.is_page(fh.read(512))
+            page = fastdl.is_reply(fh.read(1024))
         if page:
             os.remove(path)         # yt-dlp 的单连接不看内容，登录网页也当成视频存下来
             raise fastdl.DownloadFailed(fastdl.PAGE_TEXT)
@@ -663,7 +711,7 @@ def _fast_download(info, f, fid, out_dir, callback, on_prog, known, say):
                               on_verify=lambda: say('正在核对已下载部分，可能额外使用流量'),
                               expected_size=f.get('filesize') if info.get('extractor_key') == 'DouyinShare' else None,
                               connections=bridge._connections, max_request=chunk, state_path=part + '.vdstate', adopt_partial=not (bound or restored),
-                              on_stall=lambda: say('网络没有反应，正在重新连接'),
+                              on_stall=lambda: say('网络没有反应，正在重新连接'), media=True,
                               total_hint=f.get('filesize') or f.get('filesize_approx') or 0)
         transfer.run()
     if bound:

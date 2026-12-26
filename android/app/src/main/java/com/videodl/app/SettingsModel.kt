@@ -5,9 +5,11 @@ import android.content.Context
 import android.net.Uri
 import android.os.PowerManager
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.edit
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -17,6 +19,8 @@ internal class SettingsModel(private val vm: MainViewModel) {
     var wantSubs by mutableStateOf(true)
     var wantCover by mutableStateOf(false)
     var wantAudioOnly by mutableStateOf(false)       // 仅音频：解析出来默认选声音
+    var defaultRes by mutableIntStateOf(savedResolution(vm.prefs.getInt("default_resolution", 0)))
+        private set
     var wantDanmaku by mutableStateOf(false)
     var danmakuFps by mutableStateOf(60)
     var danmakuArea by mutableStateOf(75)            // 弹幕显示范围：画面高度的百分之几
@@ -189,14 +193,28 @@ internal class SettingsModel(private val vm: MainViewModel) {
         vm.prefs.edit().putBoolean("want_cover", on).apply()
     }
 
-    /** 已经解析出来的卡片也跟着换：开 → 都选声音；关 → 选着声音的回到最高画质，手动挑过清晰度的不动 */
+    /** 也改当前视频卡片，不动音频、图文和动图。已加入下载的任务用的是加入时的选项。 */
+    fun chooseDefaultRes(value: Int) {
+        val res = savedResolution(value)
+        if (res == defaultRes) return
+        defaultRes = res
+        vm.prefs.edit { putInt("default_resolution", res) }
+        for (item in vm.items) {
+            if (item.state == "ok" && item.options.firstOrNull()?.kind == "video" &&
+                    item.options.getOrNull(item.selected)?.kind == "video") item.selected = pickByRes(item.options, res)
+        }
+    }
+
+    /** 打开时选声音，关闭时选着声音的回到默认画质，手动挑过的视频不动。 */
     fun toggleAudioOnly(on: Boolean) {
         wantAudioOnly = on
         vm.prefs.edit().putBoolean("audio_only", on).apply()
         for (item in vm.items) {
             if (item.state != "ok") continue
-            if (on) item.selected = pickAudio(item.options)
-            else if (item.options.getOrNull(item.selected)?.kind == "audio") item.selected = 0
+            if (on) {
+                val index = pickAudio(item.options)
+                if (item.options.getOrNull(index)?.kind == "audio") item.selected = index
+            } else if (item.options.getOrNull(item.selected)?.kind == "audio") item.selected = pickByRes(item.options, defaultRes)
         }
     }
 

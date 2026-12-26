@@ -7,13 +7,13 @@
 import base64
 import logging
 import os
-import subprocess
+from types import SimpleNamespace
 
 import shiboken6
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QApplication, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QPushButton, QSizePolicy, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -32,10 +32,10 @@ from .widgets import ElidedLabel
 log = logging.getLogger(__name__)
 
 LOGOS = {'baidu': 'brand_baidupan', 'quark': 'brand_quark', 'pan123': 'brand_123pan', 'mega': 'brand_mega',
-         'pikpak': 'brand_pikpak', 'torrent': 'magnet',
+         'pikpak': 'brand_pikpak', 'torrent': 'magnet', 'uc': 'drive_uc', 'xunlei': 'drive_xunlei',
          'telegram': 'brand_telegram'}
 
-STAGE_PROVIDERS = ('baidu', 'quark', 'pikpak')     # 下载前可能要先临时转存到自己网盘的
+STAGE_PROVIDERS = ('baidu', 'quark', 'pikpak', 'xunlei')     # 下载前可能要先临时转存到自己网盘的
 
 
 def _repeat_download(card, duplicate):
@@ -74,22 +74,6 @@ def file_icon(name, is_dir=False):
         return 'folder'
     ext = os.path.splitext(name)[1].lower().lstrip('.')
     return _EXT_ICONS.get(ext, 'file_text')
-
-
-def reveal(path):
-    """在资源管理器里显示文件（文件夹就直接打开）。"""
-    if not path:
-        return
-    if os.path.isfile(path):
-        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
-    elif os.path.isdir(path):
-        os.startfile(path)
-    else:
-        parent = os.path.dirname(path)
-        while parent and not os.path.isdir(parent) and os.path.dirname(parent) != parent:
-            parent = os.path.dirname(parent)
-        if parent and os.path.isdir(parent):
-            os.startfile(parent)
 
 
 def pixmap_from_data_uri(uri):
@@ -710,7 +694,8 @@ class PanCard(Card):
             act = QHBoxLayout()
             act.addStretch(1)
             if self.provider in LOGIN_PROVIDERS:
-                act.addWidget(_button(f'扫码登录{self.name}', lambda: self.win.pan_login(self.provider, self.recheck),
+                how = '登录' if self.provider in ('uc', 'xunlei') else '扫码登录'
+                act.addWidget(_button(how + self.name, lambda: self.win.pan_login(self.provider, self.recheck),
                                       'primary', icon='user'))
             col.addLayout(act)
         else:
@@ -903,6 +888,7 @@ class PanCard(Card):
         blocked = login and self.provider in ('baidu', 'quark')
         if self._stage_blocked != blocked:
             self._stage_blocked = blocked
+            self.win._update_res_label()
             self.dl_btn.setEnabled(not blocked and bool(self.tree.picked()) and not self.adding
                                    and not (self.result or {}).get('downloadNote'))
         if login and self.win.settings_panel is not None:
@@ -917,7 +903,7 @@ class PanCard(Card):
         self.folder_btn.setToolTip(ui.plain_tip(f'保存到：{d}\n（会按分享里的文件夹结构保存）'))
 
     def _folder_menu(self):
-        ui.folder_menu(self.win, self.folder_btn, self.save_dir, lambda: reveal(self.save_dir),
+        ui.folder_menu(self.win, self.folder_btn, self.save_dir, lambda: self.win.open_dir(self.save_dir),
                        self._choose_dir, self._set_dir)
 
     def _choose_dir(self):
@@ -959,6 +945,7 @@ class PanCard(Card):
                 return
             self.result['downloadNote'] = note or ''
             self.render()
+            self.win._update_res_label()
         self.engine.call('downloadNote', {'sessionId': self.session}, done)
 
     # ---- 下载
@@ -988,12 +975,15 @@ class PanCard(Card):
             title = f'{first} 等 {len(picked)} 项'
         save_dir = self.save_dir
         owner = self.win.cloud_account() if self.win.cloud_wanted() else ''
+        adding = self.win.pan_add_begin()
 
         def done(r, err):
             if shiboken6.isValid(self):
                 self.adding = False
                 self.add_label.setText('')
                 self._update_summary()
+            if self.win.pan_add_dropped(adding, r, self.provider, self.link, self.pwd, title, save_dir):
+                return
             if err:
                 if error_code(err) == 'session_expired' and shiboken6.isValid(self):
                     self.win.notify('解析结果过期了，已重新打开分享，请再点一次下载', 'error')
@@ -1021,7 +1011,7 @@ class PanCard(Card):
                 log.warning('网盘文件加入失败：%s', e)
 
         params = {'sessionId': self.session, 'entries': picked, 'saveDir': save_dir, 'repeatBatch': repeat}
-        self.req = self.engine.call('addShareTasks', params, done)
+        self.req = adding.req = self.engine.call('addShareTasks', params, done)
 
     def on_add_progress(self, data):
         if self._tree_req is not None and data.get('sessionId') == self.session and self.find_label is not None \
@@ -1064,7 +1054,7 @@ class PanBatchView(Card):
         self.b3 = IconButton('folder', '打开所在文件夹', size=30, icon_size=17)
         self.b1.clicked.connect(self._primary)
         self.b2.clicked.connect(self._secondary)
-        self.b3.clicked.connect(lambda: reveal(self.batch.location(win.pan)))
+        self.b3.clicked.connect(lambda: win.reveal(self.batch.location(win.pan), inside=True))
         self.bar = ProgressLine(height=5 if compact else 6)
         self.status = _label('', 'metaStrong')
         self.detail = ElidedLabel('', 'meta')
@@ -1386,7 +1376,7 @@ class _FileRow(QWidget):
         if t.get('status') == FAILED:
             self.win.pan.call('resume', {'id': t['id']})
         elif t.get('status') == COMPLETED and t.get('filePath'):
-            reveal(t['filePath'])
+            self.win.reveal(t['filePath'], inside=True)
 
     def bind(self, t):
         # 进度事件会原地改字典，要比对值的快照。
@@ -1426,7 +1416,93 @@ class _FileRow(QWidget):
 
 # ---------------------------------------------------------------- 扫码登录 / 验证码
 
-class QRLoginDialog(QDialog):
+class XunleiLoginDialog(ui.Modal):
+    """让用户在官方窗口登录。登录方式由网页提供，软件不接触用户填写的内容。"""
+    def __init__(self, parent, engine):
+        import queue
+        import threading
+        from . import xunlei
+        super().__init__(parent)
+        self.account = None
+        self.setWindowTitle('登录迅雷云盘')
+        self.setFixedWidth(420)
+        col = QVBoxLayout(self)
+        col.setContentsMargins(26, 22, 26, 18)
+        col.setSpacing(12)
+        col.addWidget(_label('登录迅雷云盘', 'sectionTitle'))
+        col.addWidget(_label('请在新打开的迅雷官网窗口选择登录方式。登录成功后，软件会自动关闭这个独立窗口。'
+                              '退出登录会清除此窗口的登录信息。', 'rowDesc', wrap=True))
+        status = _label('正在等你登录…', 'meta', wrap=True)
+        col.addWidget(status)
+        cancel = _button('取消', self.reject)
+        col.addWidget(cancel, 0, Qt.AlignRight)
+        self.stop = threading.Event()
+        finished = queue.SimpleQueue()
+        self._req = None
+        self.engine = engine
+
+        def discard_pending():
+            try:
+                pending = finished.get_nowait()
+            except queue.Empty:
+                return
+            if pending:
+                threading.Thread(target=xunlei.execute, args=({'op': 'forget', 'profile': pending},),
+                                 name='xunlei-discard', daemon=True).start()
+
+        self._discard_pending = discard_pending
+
+        def run():
+            try:
+                finished.put(xunlei.login(self.stop))
+            except Exception:
+                finished.put('')
+            if self.stop.is_set():
+                discard_pending()
+
+        def verified(result, error):
+            if not shiboken6.isValid(self) or self.stop.is_set():
+                return
+            self._req = None
+            if error:
+                status.setText(f'登录失败：{error}')
+                cancel.setText('关闭')
+                cancel.setEnabled(True)
+                return
+            self.account = result
+            self.accept()
+
+        def check():
+            try:
+                profile = finished.get_nowait()
+            except queue.Empty:
+                return
+            timer.stop()
+            if not profile:
+                status.setText('没有检测到登录。请确认能打开 Edge、Chrome 或 Brave 后重试。')
+                cancel.setText('关闭')
+                return
+            status.setText('正在验证登录…')
+            cancel.setEnabled(False)
+            self._req = engine.call('loginToken', {'provider': 'xunlei', 'token': profile}, verified)
+
+        timer = QTimer(self, interval=300)
+        self.timer = timer
+        timer.timeout.connect(check)
+        timer.start()
+        threading.Thread(target=run, name='xunlei-login', daemon=True).start()
+
+    def done(self, r):
+        self.stop.set()
+        self.timer.stop()
+        self._discard_pending()
+        if self._req is not None:
+            self.engine.cancel(self._req)
+            self._req = None
+        super().done(r)
+
+
+class QRLoginDialog(ui.Modal):
     """网盘登录：用手机扫二维码；PikPak 是在浏览器里授权（PikPak 肯给的时候也有二维码，扫了在手机上授权）。
     每 1.5 秒查一次结果。exec() 返回真表示登录成功（账号信息在 self.account）。"""
 
@@ -1441,6 +1517,7 @@ class QRLoginDialog(QDialog):
         self.name = PROVIDERS.get(provider, provider)
         self.web = provider in BROWSER_LOGIN
         self.qr_id = self.link = ''
+        self.generation = 0
         self.account = None
         self._req = None
         self.setWindowTitle(f'登录 {self.name}' if self.web else f'{self.name}扫码登录')
@@ -1480,7 +1557,9 @@ class QRLoginDialog(QDialog):
                     f'没有核实过：第三方软件都这样，不是出错。') + kept
         v.addWidget(_label(kept, 'hint', wrap=True))
         btns = QHBoxLayout()
-        if not self.web:
+        if provider == 'uc':
+            btns.addWidget(_button('在 UC 官网登录', self._uc_login, 'ghost', icon='external'))
+        elif not self.web:
             btns.addWidget(_button('粘贴凭证登录…', self._token, 'ghost'))
         btns.addStretch(1)
         self.refresh_btn = _button('重新开始' if self.web else '刷新二维码', self.start, icon='refresh')
@@ -1495,6 +1574,9 @@ class QRLoginDialog(QDialog):
 
     def start(self):
         self.timer.stop()
+        self.generation += 1
+        generation = self.generation
+        self.qr_id = ''
         self.refresh_btn.hide()
         self.img.clear()
         self.link = ''
@@ -1504,7 +1586,7 @@ class QRLoginDialog(QDialog):
         self.status.setText(f'正在连接 {self.name}…' if self.web else '正在获取二维码…')
 
         def done(res, err):
-            if not shiboken6.isValid(self):
+            if not shiboken6.isValid(self) or generation != self.generation:
                 return
             if err:
                 self.status.setText(f'连不上：{err}' if self.web else f'获取二维码失败：{err}')
@@ -1541,10 +1623,13 @@ class QRLoginDialog(QDialog):
     def _poll(self):
         if self._req is not None or not self.qr_id:
             return
+        generation = self.generation
 
         def done(res, err):
+            if not shiboken6.isValid(self) or generation != self.generation:
+                return
             self._req = None
-            if not shiboken6.isValid(self) or not self.isVisible():
+            if not self.isVisible():
                 return
             if err:
                 self.status.setText(f'查询{"登录" if self.web else "扫码"}结果失败：{err}')
@@ -1567,26 +1652,55 @@ class QRLoginDialog(QDialog):
                 self.refresh_btn.show()
         self._req = self.engine.call('pollQR', {'provider': self.provider, 'qrId': self.qr_id}, done)
 
+    def _uc_login(self):
+        from . import uc_login
+        self.timer.stop()
+        self.generation += 1
+        self.qr_id = ''
+        if self._req is not None:
+            self.engine.cancel(self._req)
+            self._req = None
+        token = uc_login.login(self)
+        if token:
+            self._verify_token(token)
+        else:
+            self.start()
+
     def _token(self):
         text, placeholder = TOKEN_HELP.get(self.provider, ('粘贴网页版的登录凭证。', ''))
         dlg = TextDialog(self, f'粘贴{self.name}登录凭证', '', hint='备用方式：' + text, placeholder=placeholder)
         if not dlg.exec() or not dlg.value:
             return
+        self._verify_token(dlg.value)
+
+    def _verify_token(self, token):
+        self.timer.stop()
+        self.generation += 1
+        generation = self.generation
+        if self._req is not None:
+            self.engine.cancel(self._req)
+            self._req = None
+        self.refresh_btn.hide()
+        self.qr_id = ''
+        self.img.clear()
         self.status.setText('正在验证…')
 
         def done(res, err):
-            if not shiboken6.isValid(self):
+            if not shiboken6.isValid(self) or generation != self.generation:
                 return
+            self._req = None
             if err:
                 self.status.setText(f'登录失败：{err}')
+                self.refresh_btn.show()
                 return
             self.account = res
             self.timer.stop()
             self.accept()
-        self.engine.call('loginToken', {'provider': self.provider, 'token': dlg.value}, done)
+        self._req = self.engine.call('loginToken', {'provider': self.provider, 'token': token}, done)
 
     def done(self, r):
         self.timer.stop()
+        self.generation += 1
         if self._req is not None:
             self.engine.cancel(self._req)
             self._req = None
@@ -1594,7 +1708,7 @@ class QRLoginDialog(QDialog):
 
 
 
-class CaptchaDialog(QDialog):
+class CaptchaDialog(ui.Modal):
     """网盘要求输入图片验证码（百度偶尔会要）。"""
 
     def __init__(self, parent, cap):
@@ -1656,6 +1770,7 @@ class PanMixin:
         self.pan_cards = {}          # (平台, 分享ID) → PanCard
         self.pan_batches = {}        # 批次 ID → Batch
         self._pan_receipts = {}      # 引擎批次号 → 本地批次 ID，保留已移除的编号以拦住迟到回信
+        self.pan_adding = []         # 正在添加的（引擎可能要读很久的文件夹才回话），见 pan_add_begin
         self.pan_views = {}          # 批次 ID → 下载页卡片
         self.pan_lines = {}          # 批次 ID → 解析页卡片里的进度行
         self._pan_captchas = set()
@@ -1664,6 +1779,7 @@ class PanMixin:
         self.pan.progress.connect(lambda _: self._pan_refresh_views())
         self.pan.add_progress.connect(self._pan_on_add_progress)
         self.pan.captcha.connect(self._pan_on_captcha)
+        self.pan.cleanup_warning.connect(self._pan_cleanup_warning)
         self.pan.failed.connect(self._pan_failed)
         self.pan.ready.connect(self._pan_on_ready)
         if self.history:
@@ -1679,6 +1795,17 @@ class PanMixin:
     def _pan_retry_engine(self):
         self.pan.retry(self.settings.download_dir)
         self._pan_refresh_views()
+
+    def _pan_cleanup_warning(self, data):
+        name = PROVIDERS.get(data.get('provider'), '网盘')
+        pending, kept = data.get('pending', 0), data.get('retained', 0)
+        hints = []
+        if pending:
+            hints.append(f'{pending} 项暂未清理，稍后自动重试')
+        if kept:
+            hints.append(f'有 {kept} 项无法确认归属，已保留，请在网盘核对')
+        if hints:
+            self.notice.show_notice(f'{name}临时转存' + '。'.join(hints) + '。')
 
     def _pan_on_ready(self, data):
         self._pan_receipts.clear()
@@ -1777,6 +1904,19 @@ class PanMixin:
                 card.on_add_progress(data)
 
     # ---- 批次
+    def pan_add_begin(self):
+        """一批文件开始添加了。req：请求的编号；drop：回话之前点了「全部取消」"""
+        self.pan_adding = [a for a in self.pan_adding if self.pan.waiting(a.req)]
+        self.pan_adding.append(SimpleNamespace(req=0, drop=False))
+        return self.pan_adding[-1]
+
+    def pan_add_dropped(self, adding, reply, provider, link, pwd, title, save_dir):
+        """回话了。中间点过「全部取消」的话，已经加进来的马上移除，返回 True"""
+        added = (reply or {}).get('added')
+        if adding.drop and added and (b := self.pan_new_batch(None, provider, link, pwd, title, save_dir, added)):
+            self.pan_clear_batch(b)
+        return adding.drop
+
     def pan_new_batch(self, card, provider, link, pwd, title, save_dir, added, *, recovered=False, owner=''):
         receipt = added[0].get('batchId')
         ids = [t['id'] for t in added]
@@ -1992,7 +2132,7 @@ class PanMixin:
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         st = b.stats(self.pan)
         loc = b.location(self.pan)
-        a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal(loc))
+        a = m.addAction(ic('folder'), '打开所在文件夹', lambda: self.reveal(loc, inside=True))
         a.setEnabled(bool(loc))
         m.addSeparator()
         if st['active']:
@@ -2041,7 +2181,7 @@ class PanMixin:
         if not self.pan.alive:
             self.notify(self.pan.error or '网盘解析组件没有运行', 'error')
             return False
-        dlg = QRLoginDialog(self, self.pan, provider)
+        dlg = XunleiLoginDialog(self, self.pan) if provider == 'xunlei' else QRLoginDialog(self, self.pan, provider)
         if dlg.exec():
             acc = dlg.account or {}
             who = acc.get('nickname') or ''

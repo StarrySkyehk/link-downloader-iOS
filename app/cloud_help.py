@@ -5,12 +5,13 @@
 """
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
+from .ui import Modal
 from .ui_kit import selectable_label as _label
 from .cloud_guide import FAQ, INTRO, STEPS
 
-class CloudHelpDialog(QDialog):
+class CloudHelpDialog(Modal):
     def __init__(self, parent, notify=None):
         super().__init__(parent)
         self.notify = notify or (lambda text, kind='info': None)
@@ -62,7 +63,7 @@ class CloudHelpDialog(QDialog):
     def _copied(btn):
         btn.setText('已复制')
         from PySide6.QtCore import QTimer
-        QTimer.singleShot(1500, lambda: btn.setText('复制'))
+        QTimer.singleShot(1500, btn, lambda: btn.setText('复制'))
 
 
 def show_help(parent, notify=None):

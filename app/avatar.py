@@ -384,7 +384,7 @@ class ZoomSlider(QWidget):
 
 # ---------------------------------------------------------------- 编辑窗口
 
-class AvatarEditor(QDialog):
+class AvatarEditor(ui.Modal):
     """编辑头像：左边框选，右边实时预览。exec() 返回真表示已保存。"""
 
     def __init__(self, parent, img, state=None, source_is_new=True):

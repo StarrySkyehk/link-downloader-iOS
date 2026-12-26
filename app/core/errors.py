@@ -6,6 +6,8 @@ import os
 import re
 import urllib.parse
 from .. import bilibili, fastdl, fragfix, core
+from ..config import ROOT, ffmpeg_dir
+from ..login_check import QISHUI
 
 
 FORMAT_GONE = '所选清晰度已不可用，请重新解析'
@@ -15,6 +17,8 @@ NO_WRITE_ACCESS = '没有权限写入下载文件夹：换一个下载文件夹�
 DISK_FULL = '磁盘空间不足'
 FILE_TOO_BIG = '文件太大，超出磁盘支持的大小'
 DISK_ERROR = '写入磁盘失败：请检查保存位置和磁盘连接'
+PLACE_AWAY = '保存位置打不开（盘没插好、没解锁，或者网络盘没连上）'
+NO_PLACE = PLACE_AWAY + '：弄好以后点重试'        # 下到一半断开的要从头下，别说「会接着下」
 
 NETWORK_FAIL = '网络连接失败：请检查网络或代理设置'
 # 国内要开代理（VPN）才能连上的网站：连不上时直接这么说（以前只说「网络连接失败」，很多人不知道要开代理）
@@ -31,6 +35,12 @@ X_SENSITIVE = ('这条推文的视频要登录 X 才能看（多半是要点「�
 _X_HOST_RE = re.compile(r'(?:^|\.)(?:x\.com|twitter\.com)$', re.I)
 
 YUANBAO_PAGE = '腾讯元宝网页'
+
+
+def _ffmpeg():
+    """正在用的 ffmpeg 在软件文件夹里的哪儿。每一版放在自己的文件夹里，更新以后位置会变，把旧的加进信任不管用"""
+    d = ffmpeg_dir()
+    return os.path.join(os.path.relpath(d, ROOT), 'ffmpeg.exe') if d else 'ffmpeg.exe'
 
 
 # 按顺序决定短提示和解析卡片。登录、X 敏感内容、内核过期等可以同时命中。
@@ -58,6 +68,9 @@ RULES = (
     Rule('soon', r'live event will begin|Premieres? (?:in|will)|will begin (?:in|shortly)', '还没有开始播（预告）：等开播 / 首播以后再解析'),
     Rule('ended', r'live (?:event has ended|stream recording is not available)', '直播已经结束了，没有能下载的回放（有的要等网站处理一阵才出来）'),
     Rule('lock', r'WinError 32|being used by another process|另一个程序正在使用此文件', FILE_LOCKED),
+    Rule('blocked', r'(?:Pre|Post)processing:.*Permission denied',
+         '下载完了，但 ffmpeg 往下载文件夹里写不了文件，没法合并：多半是安全软件拦了它，或者开了 Windows 的「受控制的文件夹访问」。'
+         f'把软件文件夹里的 {_ffmpeg()} 加进信任，再点重试（软件更新以后要重新加一次）；或者换一个下载文件夹，重新下载'),
     Rule('access', r'\[WinError 5\]|\[Errno 13\]', NO_WRITE_ACCESS),
     Rule('bot', r'not a bot', 'YouTube 暂时拦截了当前网络（多半是代理 / VPN 节点被风控）：换一个节点后重试；经常出现的话，在 设置 → 网络与登录 里登录 YouTube', tags=('login', 'yt')),
     Rule('limited', r'rate-limited by YouTube|captcha challenge before playback',
@@ -85,6 +98,7 @@ RULES = (
     Rule('4xx', r'HTTP Error 4\d\d', '网站不让访问：过一会儿再重试', '网站不让访问', '链接可能复制得不完整：在浏览器里打开看看，能看到视频的话，点「分享」重新复制一次{node}。', tags=('maybe',)),
     Rule('network', r'timed out|Timeout|Connection|getaddrinfo|Network|SSL|EOF occurred|ProxyError|Unable to download',
          'NETWORK_FAIL', tags=('retry',)),
+    Rule('processing', r'(?:Pre|Post)processing:.*Conversion failed!', '下载完了，但是合并 / 转换没有成功：点重试会接着处理，不用重新下'),
     Rule('ffmpeg', r'ffmpeg|ffprobe', 'ffmpeg 处理失败（请确认程序目录下的 ffmpeg 文件夹完整）'),
     Rule('missing', r'unavailable|has been (?:removed|deleted)|was deleted|not available|no longer (?:available|exist)|does not exist|doesn.t exist|已删除|不存在',
          '视频不可用（可能已删除、私密或地区限制）', '这个视频看不了', '可能已经删除、设成了私密，或者当前的地区不能看。在浏览器里打开这个链接看看{node2}。', tags=('maybe',)),
@@ -186,7 +200,7 @@ def friendly_error(exc, url=None):
     m = re.search(r'\[[A-Za-z][\w:.-]*\]\s*(?:[A-Za-z0-9_-]+:)?\s*([^\x00-\x7f].*)$', msg)
     if m and re.search(r'[一-鿿]', m.group(1)):
         return m.group(1).split('; please report')[0].strip(), raw
-    for text in (fragfix.TOO_MANY, fragfix.CHANGED, fastdl.PAGE_TEXT):
+    for text in (fragfix.TOO_MANY, fragfix.CHANGED, fragfix.LOCKED, fastdl.PAGE_TEXT):
         if text in msg:
             return text, raw
     host = _url_host(url)
@@ -196,6 +210,8 @@ def friendly_error(exc, url=None):
         if hint := rule.hint:
             if hint == 'NETWORK_FAIL':
                 hint = NEED_PROXY if host and _PROXY_HOST_RE.search(host) else NETWORK_FAIL
+            if host in QISHUI and '里登录' in hint:        # 汽水音乐没有登录的地方
+                hint = next(r.hint for r in RULES if r.key == '4xx')
             return hint, raw
     return (msg[:120] + '…' if len(msg) > 120 else msg) or '未知错误', raw
 

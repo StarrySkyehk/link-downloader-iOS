@@ -85,7 +85,7 @@ def fd_class():
             ok = super().real_download(filename, info_dict)
             try:
                 with open(filename, 'rb') as f:
-                    page = fastdl.is_page(f.read(512))
+                    page = (fastdl.is_reply if info_dict.get('format_id') else fastdl.is_page)(f.read(1024))        # 没有 format_id 的是字幕
             except OSError:
                 return ok
             if page:
@@ -118,12 +118,13 @@ def fd_class():
 
             target = self._get_impersonate_target(info_dict)
             ext = {'impersonate': target} if target is not None else None
+            send = getattr(self.ydl.urlopen, 'raw', self.ydl.urlopen)
 
             def urlopen(url, headers):
                 e = dict(ext or {})
                 if attempt == 0 and headers.get('Range') == 'bytes=0-0':
                     e['timeout'] = 10       # 先问文件多大：第一次 10 秒没回应就重来，不等满 20 秒
-                return self.ydl.urlopen(Request(url, headers=headers, extensions=e))
+                return send(Request(url, headers=headers, extensions=e))
 
             headers = dict(info_dict.get('http_headers') or {})
             chunk = (self.params.get('http_chunk_size')
@@ -162,7 +163,8 @@ def fd_class():
                     expected_size=info_dict.get('filesize') if douyin else None,
                     resource=(info_dict.get('extractor_key'), info_dict.get('vd_source_id', info_dict.get('id')),
                               info_dict.get('format_id')),
-                    state_path=state, max_request=chunk, adopt_partial=True, spread=1, on_stall=self.params.get('vd_on_stall'))
+                    state_path=state, max_request=chunk, adopt_partial=True, spread=1, on_stall=self.params.get('vd_on_stall'),
+                    media=bool(info_dict.get('format_id')))
                 try:
                     dl.run()
                     break
@@ -177,9 +179,10 @@ def fd_class():
                     return self._plain(filename, info_dict)
                 except Exception as e:  # noqa: BLE001
                     if not stopping():
-                        if isinstance(e, HTTPError) and e.status < 500 and e.status != 429:
-                            raise       # 403 / 404 / 410：地址过期了，交给上面重新解析（进度文件留着，换了地址接着下）
-                        if not isinstance(e, (TransportError, fastdl.DownloadFailed, *_RETRYABLE)):
+                        if isinstance(e, HTTPError):
+                            if e.status < 500 and e.status != 429:
+                                raise   # 403 / 404 / 410：地址过期了，交给上面重新解析（进度文件留着，换了地址接着下）
+                        elif not isinstance(e, (TransportError, fastdl.DownloadFailed, *_RETRYABLE)):
                             raise
                         # 断网、服务器出错：等一会儿再试（和 yt-dlp 自己的下载器一样按 retry_sleep_functions 等），
                         # 只有可续传进度确实增加才重置计数。每次从头收到同一段也会增加 fetched，
@@ -189,9 +192,8 @@ def fd_class():
                         best = max(best, saved)
                         if attempt > retries:
                             raise
-                        wait = sleep_fn(n=attempt - 1) if sleep_fn else 1
-                        self.to_screen(f'[download] Got error: {e}. Retrying ({attempt}/{retries}) in {wait:g}s...')
-                        end = time.monotonic() + (wait or 0)
+                        self.to_screen(f'[download] Got error: {e}. Retrying ({attempt}/{retries})...')
+                        end = time.monotonic() + ((sleep_fn(n=attempt - 1) if sleep_fn else 1) or 0)
                         while time.monotonic() < end and not stopping():
                             time.sleep(0.2)
                         if not stopping():

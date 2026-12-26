@@ -13,6 +13,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FOLDER_NAME = '链接解析下载器'
 EXE_NAME = 'LinkDownloader.exe'          # exe 用英文名（中文 exe 名在部分电脑上一启动就闪退，见 build.spec）
+MCP_NAME = 'LinkDownloaderMCP.exe'       # AI 助手的入口
 OLD_EXE_NAME = FOLDER_NAME + '.exe'      # 2.7.0 及以前的 exe 名，不能再打进 zip
 
 # 个人数据：文件名 / 文件夹名（不区分大小写）

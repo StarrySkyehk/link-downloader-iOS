@@ -53,8 +53,11 @@ type store struct {
 	path string
 	prot account.Protector
 
-	mu sync.Mutex
-	st state
+	mu         sync.Mutex
+	st         state
+	generation uint64
+	loggingOut bool
+	choices    map[int64]directChoice // 不写入 state
 }
 
 func openStore(path string, prot account.Protector) (*store, error) {
@@ -129,6 +132,12 @@ func (s *store) user() *User {
 func (s *store) setUser(u *User) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.st.User != nil && (u == nil || s.st.User.ID != u.ID) {
+		s.st.Peers = nil
+	}
+	s.choices = nil
+	s.loggingOut = false
+	s.generation++
 	s.st.User = u
 	return s.saveLocked()
 }
@@ -137,9 +146,16 @@ func (s *store) setUser(u *User) error {
 func (s *store) clearLogin() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.clearLoginLocked()
+}
+
+func (s *store) clearLoginLocked() error {
 	s.st.Session = nil
 	s.st.User = nil
 	s.st.Peers = nil
+	s.choices = nil
+	s.loggingOut = false
+	s.generation++
 	return s.saveLocked()
 }
 
@@ -175,7 +191,7 @@ func (s *store) putPeers(ps ...Peer) {
 	}
 	changed := false
 	for _, p := range ps {
-		if p.ID == 0 || (p.Hash == 0 && p.Kind != kindChat) {
+		if p.Kind == kindDirect || p.ID == 0 || (p.Hash == 0 && p.Kind != kindChat) {
 			continue
 		}
 		keys := []string{p.cacheKey()}

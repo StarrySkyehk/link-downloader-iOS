@@ -3,15 +3,11 @@ package pikpak
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -437,7 +433,7 @@ func source(link string, ts taskSource) *engine.Source {
 	h.Set("User-Agent", ua)
 	src := &engine.Source{URL: link, Header: h, Size: ts.Size, FileName: ts.Name, MaxConns: maxConns}
 	if hash := ts.Hash; len(hash) == 40 {
-		src.Verify = func(ctx context.Context, p string) error { return verifyGCID(ctx, p, hash) }
+		src.Verify = engine.VerifyGCID(hash)
 		src.VerifyName = "GCID"
 	}
 	return src
@@ -480,50 +476,4 @@ func permanentIfGone(err error) error {
 		return engine.Permanent(err)
 	}
 	return err
-}
-
-// verifyGCID 按 PikPak（迅雷）的 GCID 校验文件：分块算 SHA1，再把各块的 SHA1 连起来算一次 SHA1。
-func verifyGCID(ctx context.Context, path, want string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	got, err := gcid(ctx, f, st.Size())
-	if err != nil {
-		return err
-	}
-	if !strings.EqualFold(got, want) {
-		return errors.New("PikPak 校验失败（GCID 不一致）")
-	}
-	return nil
-}
-
-func gcid(ctx context.Context, r io.Reader, size int64) (string, error) {
-	block := int64(256 << 10)
-	for float64(size)/float64(block) > 512 && block < 2<<20 {
-		block <<= 1
-	}
-	all := sha1.New()
-	buf := make([]byte, block)
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		n, err := io.ReadFull(r, buf)
-		if n > 0 {
-			sum := sha1.Sum(buf[:n])
-			all.Write(sum[:])
-		}
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return hex.EncodeToString(all.Sum(nil)), nil
-		}
-		if err != nil {
-			return "", err
-		}
-	}
 }

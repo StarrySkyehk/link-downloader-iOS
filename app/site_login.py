@@ -147,11 +147,15 @@ def listed():
 
 
 def _to_cookie(c):
+    """浏览器给的一条 → Python 的写法。没有名字的（网站只写了内容）要写成 name=内容、value=None，发出去前面才没有等号"""
+    name, value = c.get('name') or '', c.get('value') or ''
+    if not name:
+        name, value = value, None
     exp = c.get('expires')
     exp = int(exp) if isinstance(exp, (int, float)) and exp > 0 and not c.get('session') else None
     domain = c.get('domain') or ''
     return http.cookiejar.Cookie(
-        0, c.get('name') or '', c.get('value') or '', None, False, domain, domain.startswith('.'),
+        0, name, value, None, False, domain, domain.startswith('.'),
         domain.startswith('.'), c.get('path') or '/', True, bool(c.get('secure')), exp, exp is None, None, None,
         {'HttpOnly': None} if c.get('httpOnly') else {})
 

@@ -67,7 +67,7 @@ func TestReloginDispatch(t *testing.T) {
 			t.Errorf("%s 接受了超时指令", method)
 		}
 	}
-	if err := c.Logout(share.Quark); err != nil {
+	if err := c.Logout(context.Background(), share.Quark); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(send("resumeMany", current, 0), "登录状态已变") {

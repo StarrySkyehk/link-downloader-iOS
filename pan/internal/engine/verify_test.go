@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,6 +35,32 @@ func TestVerifyFunctions(t *testing.T) {
 	}
 	if !IsMD5("5d41402abc4b2a76b9719d911017c592") || IsMD5("xyz") {
 		t.Fatal("IsMD5 判断错误")
+	}
+}
+
+func TestVerifyGCID(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "sample")
+	verify := VerifyGCID(" CC67043C7BCFF5EEA5566BD9B1F3C74FD9A5CF5D ")
+	if err := verify(ctx, path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("应保留打开文件时的错误：%v", err)
+	}
+	if err := os.WriteFile(path, []byte("123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(ctx, path); err != nil {
+		t.Fatalf("GCID 一致时应通过：%v", err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := verify(cancelled, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("应支持取消：%v", err)
+	}
+	if err := os.WriteFile(path, []byte("123456780"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(ctx, path); err == nil || err.Error() != "文件校验失败（GCID 不一致）" {
+		t.Fatalf("应返回通用校验错误：%v", err)
 	}
 }
 

@@ -21,6 +21,13 @@ def history_add(key, index, uri, size, suffix='', outputs=''):
                         meta=meta)
 
 
+def gallery_name(key, name):
+    """图文存进手机时用什么名字，标题一样的几篇不混在一起（见 History.own_name）"""
+    from app.history import video_key
+    info, _ = results.video(key)
+    return bridge._history.own_name(video_key(info), name, info.get('title') or info.get('id'))
+
+
 def history_item(row_id):
     row = bridge._history.record(int(row_id))
     return json.dumps(row if row and row.get('kind') == 'video' else None, ensure_ascii=False)
@@ -44,14 +51,26 @@ def history_outputs(row_id):
     return json.dumps(meta.get('outputs'), ensure_ascii=False)
 
 
-def history_details(row_id, media_json, where):
-    """一条下载记录的详细信息：[[名称, 内容, 种类]]。media：手机从文件里读出来的；where：文件在哪（给人看的）"""
+def _details(rec, meta, media=None, where=''):
+    """「详细信息」要显示的：{rows: [[名称, 内容, 种类]], texts: 能单独复制的几段 [[叫什么, 内容]]}"""
     from app import details
+    return json.dumps({'rows': details.rows(rec, meta, media, where), 'texts': details.texts(rec['title'], (meta or {}).get('desc'))},
+                      ensure_ascii=False)
+
+
+def history_details(row_id, media_json, where):
+    """一条下载记录的（见 _details）。media：手机从文件里读出来的；where：文件在哪（给人看的）"""
     rec = bridge._history.record(row_id)
     if not rec:
-        return '[]'
-    return json.dumps(details.rows({**rec, 'filepath': ''}, bridge._history.details([row_id]).get(int(row_id)),
-                                   json.loads(media_json or '{}'), where), ensure_ascii=False)
+        return '{}'
+    return _details({**rec, 'filepath': ''}, bridge._history.details([row_id]).get(int(row_id)), json.loads(media_json or '{}'), where)
+
+
+def parsed_details(key, url):
+    """解析好、还没下载的（见 _details）。解析结果已经不在了、要重新解析的，返回空的"""
+    from app import details
+    info, _ = results.video(key)
+    return _details(*details.parsed(info, bridge._core.platform_name(info), url)) if info else '{}'
 
 
 def history_list(search='', section=-1, limit=500):
@@ -61,6 +80,19 @@ def history_list(search='', section=-1, limit=500):
 
 
 # ---------------------------------------------------------------- 分区（和电脑版共用 app/history.py）
+
+def history_targets(mode, kind, section, search):
+    sec = None if int(section) < 0 else int(section)
+    return json.dumps(bridge._history.targets(mode, kind, sec, search), ensure_ascii=False)
+
+
+def history_delete_selected(mode, kind, section, search, ids_json):
+    sec = None if int(section) < 0 else int(section)
+    ids = json.loads(ids_json)
+    if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+        raise ValueError('记录编号无效')
+    return json.dumps(bridge._history.delete_selected(mode, kind, sec, search, ids))
+
 
 def history_sections():
     """全部分区（视频分区 + 网盘分区），每个带 kind。"""

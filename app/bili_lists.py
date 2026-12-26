@@ -21,7 +21,7 @@ import threading
 import time
 import urllib.parse
 
-from . import bilibili
+from . import bilibili, fastdl
 
 API = 'https://api.bilibili.com'
 MAX_ENTRIES = 1000          # 一个列表最多取多少个（和其它选集一样）
@@ -70,9 +70,7 @@ def _response(r):
 
 def _session(proxy=None):
     s = bilibili._session_with_cookies()
-    proxy = (proxy or '').strip()
-    if proxy:
-        s.proxies = {'http': proxy, 'https': proxy}
+    fastdl.use_proxy(s, proxy)
     return s
 
 
@@ -127,7 +125,7 @@ def _get(s, path, params, sign=False, tries=3, *, posts=False):
 
 # ---------------------------------------------------------------- 认链接
 
-_SPACE = re.compile(r'space\.bilibili\.com/(\d+)', re.I)
+_SPACE = re.compile(r'(?:space\.bilibili\.com|m\.bilibili\.com/space)/(\d+)', re.I)
 _ML = re.compile(r'bilibili\.com/(?:medialist/(?:detail|play)/|list/)ml(\d+)', re.I)
 _LISTS = re.compile(r'space\.bilibili\.com/(\d+)/lists/(\d+)', re.I)
 _CHANNEL = re.compile(r'space\.bilibili\.com/(\d+)/channel/(collectiondetail|seriesdetail)\?(?:[^#]*&)?sid=(\d+)', re.I)

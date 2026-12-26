@@ -57,14 +57,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var renamingParse by historyModel::renamingParse
     var movingParse by historyModel::movingParse
     var sectionEditor by historyModel::sectionEditor
-    fun loadHistory(search: String = historySearch, afterParse: Boolean = false) = historyModel.loadHistory(search, afterParse)
+    fun loadHistory() = historyModel.loadHistory()
     fun search(q: String) = historyModel.search(q)
     fun afterParseRecorded() = historyModel.afterParseRecorded()
     fun showSection(id: Long) = historyModel.showSection(id)
     fun filterKind(kind: String) = historyModel.filterKind(kind)
     fun showDownloads() = historyModel.showDownloads()
     fun deleteHistory(rec: HistoryRecord) = historyModel.deleteHistory(rec)
-    fun clearHistory() = historyModel.clearHistory()
     fun renameRecord(rec: HistoryRecord, title: String) = historyModel.renameRecord(rec, title)
     fun moveRecord(rec: HistoryRecord, sectionId: Long) = historyModel.moveRecord(rec, sectionId)
     fun reparse(url: String) = historyModel.reparse(url)
@@ -119,6 +118,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var wantAudioOnly by settingsModel::wantAudioOnly
         private set
+    val defaultRes get() = settingsModel.defaultRes
+    fun chooseDefaultRes(value: Int) = settingsModel.chooseDefaultRes(value)
     var wantDanmaku by settingsModel::wantDanmaku
     var danmakuFps by settingsModel::danmakuFps
         private set
@@ -198,6 +199,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 正在预览封面的视频 */
     var coverItem by mutableStateOf<VideoItem?>(null)
+
+    /** 正在看「详细信息」的视频（解析好、还没下载的） */
+    var detailsItem by mutableStateOf<VideoItem?>(null)
 
     /** 每次提示 +1（同一句话连着出现也能再弹一次） */
     var toastSeq by mutableIntStateOf(0)
@@ -364,8 +368,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         tasks.reversed().filter { it.canResume }.forEach { DownloadRepo.resume(it) }
     }
 
+    /** 还在解析、说好解析完自动下载的有几个 */
+    val waitingCount get() = items.count { it.autoRes != null && it.state == "parsing" }
+
+    /** 「全部取消」。failed：失败的也一起清掉 */
+    fun cancelVideos(failed: Boolean) {
+        val n = waitingCount
+        items.forEach { it.autoRes = null }         // 没解析成功的也算：以后点「重试」只解析，不下载
+        toast("已取消 ${DownloadRepo.cancelAll(failed) + n} 个任务")
+    }
+
     override fun onCleared() {
         episodeSheet = null
+        commentJob?.let { stopComments(it) }        // 界面没了，结果没有地方放：别在后台占着，再打开就抓不了
         clearVideos()
         pan.detach()
         // 新窗口可能先一步接管，旧窗口只能移除自己登记的回调。
@@ -642,6 +657,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun parse(item: VideoItem) {
         val generation = ++item.generation
         releaseCard(item)
+        item.removedDuringParse = emptySet()
         item.state = "parsing"
         item.error = ""
         item.errorBody = ""
@@ -684,7 +700,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         tg.shares.filter { it.state == "error" }.forEach { tg.open(it) }
     }
 
-    private fun applyParse(item: VideoItem, r: JSONObject) {
+    private fun applyParse(item: VideoItem, r: JSONObject, removed: Set<Long> = item.removedDuringParse) {
+        item.removedDuringParse = emptySet()
         if (r.has("videos")) {
             // 一个链接里有好几个视频（一条推文里的几个视频 / 动图等）：和电脑版一样，第一个填进这张卡片，
             // 其余的各一张卡片接在它后面。已经在列表里的（比如这张卡片之后又重新解析）不重复加
@@ -696,7 +713,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 items.remove(item)
                 toast("这些视频已经在列表里了")
             } else {
-                applyParse(item, results[0])
+                applyParse(item, results[0], removed)
                 var at = items.indexOf(item)
                 // 解析期间这张卡片被移除了：其余的也不加
                 if (at >= 0) for (extra in results.drop(1)) {
@@ -705,7 +722,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         it.autoRes = autoRes
                     }
                     items.add(++at, v)
-                    applyParse(v, extra)
+                    applyParse(v, extra, removed)
                 }
                 if (results.size > 1 && at >= 0) toast("这个链接里有 ${results.size} 个视频")
             }
@@ -749,12 +766,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         item.key = r.getString("key")
         PyBridge.retain(item.key)
         item.videoKey = r.getString("video_key")
+        item.pageUrl = r.optString("url")
         item.title = r.getString("title")
         item.platform = r.optString("platform")
         item.uploader = r.optString("uploader")
         item.duration = r.optDouble("duration", 0.0)
         item.thumbnail = r.optString("thumbnail")
         item.locked = r.optString("locked")
+        item.notice = r.optString("notice")
         item.options = qualityOptions(r)
 
         item.danmaku = r.optBoolean("danmaku")
@@ -764,16 +783,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         item.pick = null
         item.commentCount = r.optInt("comment_count")
         item.subs = subtitleNames(r)
-        item.history = historyHits(r).filter { uriExists(it.uri) }
+        item.history = historyHits(r, removed).filter { uriExists(it.uri) }
 
         item.collection = collectionInfo(r)
 
-        item.selected = if (wantAudioOnly) pickAudio(item.options) else 0
+        item.selected = pickDefaultQuality(item.options, defaultRes, wantAudioOnly, item.autoRes)
         item.state = "ok"
         afterParseRecorded()        // 解析成功会记一条解析记录（Python 那边记的），刷新历史记录
-        item.autoRes?.let { res ->
+        if (item.autoRes != null) {
             item.autoRes = null
-            item.selected = pickByRes(item.options, res)
             if (item.history.none { it.quality == effectiveTag(item) }) startDownload(item)
         }
     }
@@ -860,7 +878,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 一次只读一页。离开选集、换来源或停止后，正在返回的这一页不再写入。 */
     fun readPosts(sheet: EpisodeSheet, all: Boolean) {
-        if (episodeSheet !== sheet || sheet.reader != null || sheet.switching || !sheet.source.startsWith("up:")) return
+        if (episodeSheet !== sheet || sheet.reader != null || sheet.switching || !sheet.isPosts) return
         val source = sheet.source
         sheet.postMessage = ""
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -891,10 +909,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             page.put("posts", state)
                         }
                         val total = state.optInt("total")
-                        card.listInfo = "投稿已读 ${sheet.episodes.size}" + (if (total > 0) " / $total" else "") + " 个"
+                        card.listInfo = (if (sheet.isDouyin) "作品" else "投稿") + "已读 ${sheet.episodes.size}" +
+                            (if (total > 0) " / $total" else "") + " 个"
                     }
                     if (!all || state.optInt("next") == 0) break
-                    delay(500)
+                    delay(if (sheet.isDouyin) 4000L else 500L)
                 } while (true)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -961,7 +980,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         var n = 0
         var skipped = 0
         // 网盘分享：还没下载过、不用先登录的，按勾选的文件下载
-        pan.shares.filter { it.state == "list" && it.note.isEmpty() && it.batchIds.isEmpty() && !it.adding && pan.picked(it).isNotEmpty() }
+        pan.shares.filter { it.readyForBatch }
             .forEach { pan.download(it); n++ }
         // Telegram 频道：按勾选的文件下载（已经点过下载的不重复）
         tg.shares.filter { it.state == "list" && it.batchIds.isEmpty() && !it.adding && it.picked().isNotEmpty() }
@@ -977,7 +996,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         toast(when {
             n > 0 -> "✓ 已加入 $n 个下载" + if (skipped > 0) "，跳过 $skipped 个下载过的" else ""
             skipped > 0 -> "这 $skipped 个视频都下载过了（单独点「下载」可以重新下载）"
-            else -> "没有可下载的视频"
+            pan.shares.any { it.state == "list" && (it.note.isNotEmpty() || it.stageBlocked) } -> "请先按网盘卡片上的提示登录"
+            else -> "没有可下载的结果"
         })
         if (n > 0) maybeAskBattery()
     }
@@ -1004,7 +1024,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (task.videoKey.isNotEmpty()) it.videoKey == task.videoKey
             else task.source.isNotEmpty() && VideoJob.source(it.videoKey, task.option.choice) == task.source
         }.forEach { item ->
-            item.history = listOf(HistoryHit(q, uri, System.currentTimeMillis() / 1000.0)) + item.history.filter { it.quality != q }
+            val hit = HistoryHit(q, uri, System.currentTimeMillis() / 1000.0, task.historyId)
+            item.history = listOf(hit) + item.history.filter { it.quality != q }
         }
         loadHistory()
     }
@@ -1035,13 +1056,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private val commentModel = CommentModel(this)
-    var commentOpts by commentModel::commentOpts
-        private set
     var commentJob by commentModel::commentJob
         private set
     var ytApiKey by commentModel::ytApiKey
         private set
     fun changeYtApiKey(key: String) = commentModel.changeYtApiKey(key)
+    fun commentOptsFor(job: CommentJob) = commentModel.optsFor(job)
     fun openComments(url: String, title: String, count: Int = 0) = commentModel.openComments(url, title, count)
     fun closeComments() = commentModel.closeComments()
     fun stopComments(job: CommentJob) = commentModel.stopComments(job)

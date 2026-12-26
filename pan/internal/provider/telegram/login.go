@@ -391,6 +391,7 @@ func (a *loginAttempt) done(uc tg.UserClass) {
 // Logout 退出登录（在 Telegram 的「设备」列表里也会消失）。
 func (m *Manager) Logout(ctx context.Context) error {
 	m.cancelLogin()
+	m.store.beginLogout()
 	m.closeAllSessions()
 	m.mu.Lock()
 	c := m.cl

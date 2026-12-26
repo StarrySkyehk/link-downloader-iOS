@@ -16,6 +16,7 @@ Telegram\频道名 = 文件夹
 Telegram/频道名 = 文件夹
 …/Telegram/频道名 = 文件夹
 下载/视频解析下载器 = 1.x 版的文件夹
+AI 下载 = 文件夹
 说明文字的第一句 [消息号] = Telegram 文件的取名方式
 
 # 别的软件、网站的按钮和提示
@@ -27,8 +28,6 @@ Export = 浏览器扩展 Get cookies.txt LOCALLY 的按钮
 媒体播放器 = Windows 自带的播放器
 打开 / 添加字幕 = MX Player、VLC 的菜单
 Source code = GitHub 发布页自动带的源代码
-Media is too big = Telegram 网页版的提示
-禁止保存 = Telegram 频道的设置
 
 分享 = 各个 App、网站的分享按钮
 系统代理 = 代理软件里的开关
@@ -56,6 +55,7 @@ Get cookies.txt LOCALLY = 浏览器扩展的名字
 已保护你的电脑 = Windows 拦住不认识的软件时的提示
 允许 = Windows 防火墙窗口上的按钮
 低于正常 = Windows 的进程优先级
+以管理员身份运行 = Windows 右键菜单里的
 自启动 = 手机系统设置
 后台高耗电 = 手机系统设置
 允许后台高耗电 = 手机系统设置
@@ -83,6 +83,9 @@ Get cookies.txt LOCALLY = 浏览器扩展的名字
 合集 2/120 · 选集 = 同上
 合集 2/120 · 选集… = 同上
 合集 133/134 · 选集… = 同上
+复制标题 = 按钮名是「复制」加上 app/details.py 的 texts 给的名字（标题、简介、文案）
+复制简介 = 按钮名是「复制」加上 app/details.py 的 texts 给的名字（标题、简介、文案）
+复制文案 = 按钮名是「复制」加上 app/details.py 的 texts 给的名字（标题、简介、文案）
 
 # 举的例子、平常的话
 选项胶囊 = 功能说明里给输入框左下那排选项起的名字

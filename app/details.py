@@ -1,4 +1,4 @@
-"""下载好的视频的详细信息（右键 / 长按 →「详细信息」）。电脑版和手机版共用。
+"""视频的详细信息（右键 / 长按 →「详细信息」，解析卡片上点标题）。电脑版和手机版共用。
 
 两个来源：
 - 下载时从解析结果里记下来的（collect，存进 history.db 的 meta 一列）：作者、发布时间、简介、标签、封面地址……
@@ -32,11 +32,11 @@ def codec_name(raw, audio=False):
 
 
 def collect(info, option=None):
-    """下载时从解析结果里记下来的：{author, pub, date, dur, views, likes, desc, tags, thumb, id, w, h, fps, vc, ac, hdr}，没有的就不写。"""
+    """下载时从解析结果里记下来的：{author, pub, date, dur, views, likes, comments, desc, tags, thumb, id, w, h, fps, vc, ac, hdr}，没有的就不写。"""
     out = {'author': info.get('uploader') or info.get('channel') or info.get('creator') or '',
            'author_url': info.get('uploader_url') or info.get('channel_url') or '',
            'id': str(info.get('id') or ''), 'dur': round(_num(info.get('duration')), 1),
-           'views': int(_num(info.get('view_count'))), 'likes': int(_num(info.get('like_count'))),
+           'views': int(_num(info.get('view_count'))), 'likes': int(_num(info.get('like_count'))), 'comments': int(_num(info.get('comment_count'))),
            'thumb': info.get('thumbnail') or '', 'desc': (info.get('description') or '').strip()[:MAX_DESC],
            'tags': [str(t) for t in info.get('tags') or [] if t][:MAX_TAGS]}
     ts = _num(info.get('release_timestamp')) or _num(info.get('timestamp'))
@@ -58,6 +58,25 @@ def collect(info, option=None):
         if f.get('acodec') not in (None, 'none'):
             out['ac'] = f['acodec']
     return {k: v for k, v in out.items() if v}
+
+
+def parsed(info, platform, url=''):
+    """解析好、还没下载的：(rec, meta)，和下载记录一样交给 rows 显示。简介是完整的，不像存进记录的那份要截短"""
+    url = info.get('webpage_url') or url
+    return ({'title': info.get('title') or info.get('id') or url, 'platform': platform, 'url': url, 'count': len(info.get('vd_gallery') or ())},
+            {**collect(info), 'desc': info.get('description') or ''})
+
+
+def texts(title, desc):
+    """能单独复制的几段：[(叫什么, 内容)]。抖音、快手没有单独的标题，拿文案当标题（换行合成了空格，小红书的还只取前 100 个字）：
+    两个是一回事，只留带换行的那份，叫「文案」"""
+    title, desc = (title or '').strip(), (desc or '').strip()
+    if desc in ('-', '—'):              # B站没写简介时是「-」
+        desc = ''
+    a, b = ' '.join(title.split()), ' '.join(desc.split())
+    if b and (a == b or len(a) >= 100 and b.startswith(a)):
+        return [('文案', desc)]
+    return [(name, text) for name, text in (('标题', title), ('简介', desc)) if text]
 
 
 def length(sec):
@@ -117,12 +136,14 @@ def rows(rec, meta=None, media=None, where=''):
     add('大小', _size(size) if size else '')
     if rec.get('ts'):
         add('下载时间', datetime.datetime.fromtimestamp(rec['ts']).strftime('%Y-%m-%d %H:%M'))
-    seen = [f'播放 {_count(meta["views"])}' if meta.get('views') else '', f'点赞 {_count(meta["likes"])}' if meta.get('likes') else '']
-    add('下载时的数据', ' · '.join(x for x in seen if x))
+    seen = [f'{name} {_count(meta[k])}' for name, k in (('播放', 'views'), ('点赞', 'likes'), ('评论', 'comments')) if meta.get(k)]
+    add('下载时的数据' if rec.get('ts') else '数据', ' · '.join(seen))
     add('文件位置', where or rec.get('filepath'), 'path')
     add('原链接', rec.get('url'), 'url')
     add('标签', '、'.join(meta.get('tags') or []))
-    add('简介', meta.get('desc'), 'long')
+    for name, text in texts(rec.get('title'), meta.get('desc')):
+        if text != (rec.get('title') or '').strip():        # 标题在最上面，和它一样的不再写一遍
+            add(name, text, 'long')
     return out
 
 

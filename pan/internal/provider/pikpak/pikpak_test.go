@@ -3,7 +3,6 @@ package pikpak
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,9 +67,9 @@ func (f *fake) file(id string) map[string]any {
 }
 
 func newFake(t *testing.T) *fake {
-	f := &fake{tokens: map[string]bool{}, passTokens: map[string]bool{}, blob: make([]byte, 700_000)}
-	_, _ = rand.Read(f.blob)
-	f.hash, _ = gcid(context.Background(), bytes.NewReader(f.blob), int64(len(f.blob)))
+	// 700,000 字节跨三个分块。使用预先算好的校验值，避免拿待测函数生成预期结果。
+	f := &fake{tokens: map[string]bool{}, passTokens: map[string]bool{},
+		blob: bytes.Repeat([]byte("PikPak!"), 100_000), hash: "58156daadd6ed69d3dbb3224250663244a20cd55"}
 	mux := http.NewServeMux()
 	f.mux = mux
 	mux.HandleFunc("/v1/shield/captcha/init", func(w http.ResponseWriter, r *http.Request) {

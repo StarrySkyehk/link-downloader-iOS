@@ -47,6 +47,8 @@ def parse(url, probe=True, note=None, playlet=''):
             if not core.worth_retry(*bridge._plain_error(e, url)):
                 raise
             print(f'解析时网络出错，再试一次：{str(e)[:160]}')         # 偶发的超时、断连：和电脑版一样自动再试一次
+            if again and not again('网络不稳，正在重试'):
+                return json.dumps({'error': '已停止'}, ensure_ascii=False)
             time.sleep(1.5)
             raw_info = core.extract(opts, url, log=bridge._print, again=again)
     except Exception as e:  # noqa: BLE001
@@ -85,9 +87,10 @@ def parse(url, probe=True, note=None, playlet=''):
 def _failed(why, raw, logger):
     """没解析成功。outdated：报错像是解析内核过期了（界面据此马上查一次新内核）；
     latest_error：查到已经是最新内核时换上的话（不再叫人去更新内核）；log：写进日志，出问题时好查"""
+    from app import explain
     core = bridge._core
     return {'error': why.head, 'body': why.body, 'act': why.act, 'site': why.site, 'dead': why.dead, 'help': why.help, 'raw': raw[:500],
-            'outdated': core.looks_outdated(raw) and not why.dead, 'log': '\n'.join(w[:300] for w in logger.warnings),
+            'outdated': explain.outdated(why, raw), 'log': '\n'.join(w[:300] for w in logger.warnings),
             'latest_error': core.OUTDATED_LATEST_TEXT if why.head == core.OUTDATED_TEXT else ''}
 
 
@@ -161,13 +164,13 @@ def collection_switch(key, source):
 
 def collection_more(key, source, cursor, urls):
     """只返回增量。切换或停止前的请求即使晚到，也不能改写选集或推进页码。"""
-    from app import bili_lists
+    from app import collection
     col = results.collection(key) or {}
-    src = next((s for s in col.get('sources', []) if s['key'] == source and s.get('kind') == '投稿视频'), None)
+    src = next((s for s in col.get('sources', []) if s['key'] == source and s.get('kind') in ('投稿视频', '作者作品')), None)
     if not src:
         return json.dumps({'error': '列表已过期，请重新解析'}, ensure_ascii=False)
     try:
-        entries, state = bili_lists.post_page(src, json.loads(cursor), set(urls.splitlines()), proxy=bridge._settings().proxy)
+        entries, state = collection.post_page(src, json.loads(cursor), set(urls.splitlines()), proxy=bridge._settings().proxy)
     except Exception as e:  # noqa: BLE001
         return json.dumps({'error': _bili_error(e)}, ensure_ascii=False)
     return json.dumps({'entries': entries, 'posts': state}, ensure_ascii=False)
@@ -208,6 +211,8 @@ def _playlist_result(raw_info, url, s, logger):
     if col:
         col['platform'] = bridge._core.platform_name(raw_info)
         _list_record(col, url)
+        if col.get('posts'):
+            return {'playlist': _list_sheet(col)}
         col['label'], col['summary'] = collection.kind_label(col), collection.summary(col)
     out = {}
     if videos:
@@ -238,7 +243,8 @@ def _video_result(info, url, s, logger, probe=True):
     subs = [core.sub_name(x) for x in human] + [core.sub_name(x, True) for x in autos]
     hist = []
     try:
-        hist = [{'quality': h['quality'], 'uri': h['filepath'], 'ts': h['ts']} for h in bridge._history.lookup(info)]
+        hist = [{'id': h['id'], 'quality': h['quality'], 'uri': h['filepath'], 'ts': h['ts']}
+                for h in bridge._history.lookup(info)]
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -259,6 +265,7 @@ def _video_result(info, url, s, logger, probe=True):
         'duration': info.get('duration') or 0,
         'thumbnail': _cover_url(info),
         'locked': logger.locked_formats,
+        'notice': core.preview_note(info),
         'subs': subs,
         'danmaku': core.has_danmaku(info),
         'comment_count': info.get('comment_count') or 0,

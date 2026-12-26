@@ -455,11 +455,11 @@ final class AppViewModel: ObservableObject {
     private let ud = UserDefaults.standard
 
     var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.9.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.9.7"
     }
 
     var appBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "22"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "23"
     }
 
     var showUpdateBanner: AppUpdateInfo? {

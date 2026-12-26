@@ -30,19 +30,34 @@ internal fun pickAudio(opts: List<QualityOpt>): Int {
     return (audio.firstOrNull { it.value.tag == "音频" } ?: audio.firstOrNull())?.index ?: 0
 }
 
-/** 0 = 最高；否则选不超过该清晰度里最高的一个 */
+/** 普通解析和选集共用的画质档位，和电脑版输入框下的预设一致。 */
+internal val VIDEO_RESOLUTIONS = mapOf(0 to "最高", 1080 to "1080p", 720 to "720p", 480 to "480p", 360 to "360p")
+internal fun savedResolution(value: Int) = value.takeIf { it in VIDEO_RESOLUTIONS } ?: 0
+
+/** 0 = 最高。优先选不超过该档位的最高画质，都超过时取最低一档。 */
 internal fun pickByRes(opts: List<QualityOpt>, res: Int): Int {
-    if (res <= 0 || opts.firstOrNull()?.kind == "image") return 0       // X 的动图：默认就是存成 GIF
+    if (res <= 0 || opts.firstOrNull()?.kind in listOf("image", "gallery")) return 0
     val videos = opts.withIndex().filter { it.value.kind == "video" && !it.value.preview }
     return videos.firstOrNull { it.value.res in 1..res }?.index ?: videos.lastOrNull()?.index ?: 0
 }
 
-data class HistoryHit(val quality: String, val uri: String, val ts: Double)
+/** 选集自动下载按这次在面板上选的档位。普通解析先看「仅音频」，没有声音可选时仍按默认清晰度。 */
+internal fun pickDefaultQuality(opts: List<QualityOpt>, res: Int, audioOnly: Boolean, autoRes: Int? = null): Int {
+    if (autoRes != null) return pickByRes(opts, autoRes)
+    if (audioOnly) {
+        val index = pickAudio(opts)
+        if (opts.getOrNull(index)?.kind == "audio") return index
+    }
+    return pickByRes(opts, res)
+}
+
+data class HistoryHit(val quality: String, val uri: String, val ts: Double, val id: Long = 0)
 data class CollectionInfo(val kind: String, val title: String, val current: Int, val count: Int, val pos: String = "")
 /** invalid：B站 收藏夹里已经失效（被删 / 下架）的视频，灰着显示、不能勾 */
 /** group：B站 合集里有分P的那一集的标题（这一行是其中一个分P），no：第几集，p：第几P（见 app/collection.py） */
 data class Episode(val index: Int, val url: String, val title: String, val duration: Double, val invalid: Boolean = false,
-                   val group: String = "", val no: Int = 0, val p: Int = 0, val playlet: String = "")
+                   val group: String = "", val no: Int = 0, val p: Int = 0, val playlet: String = "",
+                   val thumbnail: String = "", val date: String = "", val image: Boolean = false)
 /** B站 主页 / 我的收藏夹 的一个来源（投稿视频、某个收藏夹、合集…），选集面板顶上可以切换 */
 data class EpisodeSource(val key: String, val label: String, val count: Int)
 data class HistoryRecord(val id: Long, val title: String, val platform: String, val quality: String, val uri: String,
@@ -84,10 +99,13 @@ class VideoItem(val id: Long, val url: String, override val batch: Int) : Result
     var thumbnail by mutableStateOf("")
     var error by mutableStateOf("")
     var locked by mutableStateOf("")
+    var notice by mutableStateOf("")               // 下载前要知道的：会员歌只有一段试听
     var options by mutableStateOf(listOf<QualityOpt>())
     var selected by mutableStateOf(0)
     var subs by mutableStateOf(listOf<String>())
     var history by mutableStateOf(listOf<HistoryHit>())
+    /** 后台开始解析以后删除的下载记录。结果可能早已读出，回到界面时不能又显示「已下载」。 */
+    internal var removedDuringParse: Set<Long> = emptySet()
     var collection by mutableStateOf<CollectionInfo?>(null)
     var gallery by mutableStateOf("")              // 图文帖：「17 张图片」（空 = 视频）
     var images by mutableStateOf(listOf<GalleryImage>())    // 图文帖的每张图（小缩略图、选图片）
@@ -104,6 +122,7 @@ class VideoItem(val id: Long, val url: String, override val batch: Int) : Result
     var latestError = ""                           // 查到已经是最新内核时换上的报错（不再叫人去更新内核）
     val identity = Any()             // 卡片重解析后仍能找到自己的任务，不用让任务一直拿着卡片
     var key = ""                    // 这次解析
+    var pageUrl = ""                // 作品自己的网址。贴的是短链时，看它才知道是视频还是图文
     var videoKey = ""               // 同一个视频，重新解析也不变
     var generation = 0
     var fromCollection = false
@@ -135,6 +154,8 @@ class EpisodeSheet(val kind: String, val title: String, val current: Int, episod
                    val episodeCount: Int = 0) {      // B站 合集一共几集（有分P展开时和 episodes 的个数不一样）
     var episodes by mutableStateOf(episodes)
     var source by mutableStateOf(source)
+    val isDouyin get() = source.startsWith("douyin:")
+    val isPosts get() = isDouyin || source.startsWith("up:")
     var switching by mutableStateOf(false)
     internal var posts by mutableStateOf<org.json.JSONObject?>(null)
     internal var postRows = episodes

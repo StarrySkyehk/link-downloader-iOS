@@ -21,7 +21,7 @@ class ParsedVideo:
 
 def needs_queue(url):
     """这个链接要单独排队慢慢解析（抖音，见 extractors.needs_queue）。解析内核还没加载时不为了这个去加载它。"""
-    if 'douyin.com' not in url:
+    if 'douyin.com' not in url or 'qishui.douyin.com/' in url or 'music.douyin.com/' in url:        # 汽水音乐不用排
         return False
     ex = sys.modules.get('app.extractors')
     return ex is None or ex.needs_queue(url)
@@ -100,6 +100,9 @@ class Parser:
                 if wanted and not wanted():
                     return
                 msg, raw = core.friendly_error(e, url)
+                if '抖音主页' in raw:
+                    on_error(url, msg, raw)
+                    return
                 # 网络偶发超时 / 断连、服务器一时出错：自动再试一次
                 if attempt == 1 and core.worth_retry(msg, raw):
                     self.log('warning', f'解析 {url} 网络错误，重试中：{raw[:120]}')

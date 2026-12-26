@@ -37,13 +37,13 @@ def _font_faces():
     return '\n'.join(out)
 
 
-def render(title, data_json, logo_svg='', media_json='{}'):
-    """media_json：{相对路径: data: 网址}，图片嵌在网页里时用（手机版）；空 = 图片在旁边的文件夹里"""
-    return (_TEMPLATE.replace('%%TITLE%%', html.escape(f'{title} · 评论存档'))
-            .replace('%%FONTS%%', _font_faces())
-            .replace('%%LOGO%%', logo_svg or _FALLBACK_LOGO)
-            .replace('%%MEDIA%%', media_json or '{}')
-            .replace('%%DATA%%', data_json))
+def parts(title, logo_svg=''):
+    """网页分三段：嵌进网页的图片（手机版，见 comments.write_html）写在前两段中间，评论数据写在后两段中间"""
+    head, _, rest = _TEMPLATE.partition('%%MEDIA%%')
+    middle, _, tail = rest.partition('%%DATA%%')
+    for mark, text in (('%%FONTS%%', _font_faces()), ('%%LOGO%%', logo_svg or _FALLBACK_LOGO), ('%%TITLE%%', html.escape(f'{title} · 评论存档'))):
+        head = head.replace(mark, text)
+    return head, middle, tail
 
 
 # 软件标志「星芒落点」（由 comment_ui.spark_svg() 从界面里的图形生成；手机版没有 Qt，所以直接写在这里）
@@ -158,12 +158,12 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
   overflow:hidden;word-break:break-word;white-space:pre-wrap}
 .quote .qa{font-size:12.5px;color:var(--text3);display:flex;gap:4px 8px;align-items:center;margin-top:auto;flex-wrap:wrap}
 .quote .qa .i{color:var(--accent)}
-.bars{display:flex;flex-direction:column;gap:7px}
-.bar-row{display:grid;grid-template-columns:4.2em 1fr 4.6em;gap:10px;align-items:center;font-size:13px}
+.bars{display:grid;grid-template-columns:fit-content(9em) 1fr auto;gap:7px 10px;align-items:center;font-size:13px}
+.bar-row{display:contents}
 .bar-row .n{color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bar-row .track{height:8px;border-radius:4px;background:var(--subtle);overflow:hidden}
 .bar-row .fill{height:100%;border-radius:4px;background:var(--brand);opacity:.82}
-.bar-row .v{color:var(--text3);text-align:right;font-variant-numeric:tabular-nums}
+.bar-row .v{color:var(--text3);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
 .chart{display:flex;align-items:flex-end;gap:2px;height:112px;padding-top:6px}
 .chart .b{flex:1;min-width:1px;background:var(--brand);opacity:.55;border-radius:2px 2px 0 0;min-height:1px}
 .chart .b:hover{opacity:1}
@@ -218,7 +218,6 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 .name{font-weight:600;font-size:14px;color:var(--text2)}
 .name.vip{color:var(--vip)}
 .vf{font-size:11px;font-weight:700;color:var(--text3);margin-left:-2px}
-.bar-row.who{grid-template-columns:9em 1fr 3.4em}
 .lv{font:700 9.5px/1 var(--sans);padding:2px 4px 2px;border-radius:4px;border:1px solid currentColor;letter-spacing:.02em}
 .lv0,.lv1{color:var(--lv0)}.lv2{color:var(--lv2)}.lv3{color:var(--lv3)}.lv4{color:var(--lv4)}.lv5{color:var(--lv5)}.lv6{color:var(--lv6)}
 .badge{font-size:11px;line-height:1;padding:3px 6px;border-radius:5px;font-weight:600}
@@ -392,18 +391,17 @@ footer .logo svg{width:100%;height:100%}
 <div class="modal" id="dlg" hidden></div>
 <div class="modal lb" id="lb" hidden></div>
 <template id="logo">%%LOGO%%</template>
-<script type="application/json" id="media">%%MEDIA%%</script>
-<script type="application/json" id="data">%%DATA%%</script>
+%%MEDIA%%<script type="application/json" id="data">%%DATA%%</script>
 <script>
 (function () {
 'use strict';
 var D = JSON.parse(document.getElementById('data').textContent);
-var PF = (D.meta && D.meta.platform) || 'B站', YT = PF === 'YouTube';
-var UPN = YT ? '作者' : 'UP 主';                       // 视频作者的叫法
+var PF = (D.meta && D.meta.platform) || 'B站', YT = PF === 'YouTube', DY = PF === '抖音', BILI = !YT && !DY, SP = DY ? '' : ' ';
+var UPN = BILI ? 'UP 主' : '作者';                     // 视频作者的叫法
 var APPROX = !!(D.meta && D.meta.time_approx);       // 时间是按「几天前」估算的（YouTube 内置方式）
 var MEDIA = {};
-try { MEDIA = JSON.parse(document.getElementById('media').textContent) || {}; } catch (e) {}
-function M(p) { return (p && MEDIA[p]) || p; }       // 图片嵌在网页里时（手机版）按路径取
+document.querySelectorAll('script.media').forEach(function (s) { MEDIA[s.getAttribute('data-p')] = s; });
+function M(p) { return p && MEDIA[p] ? MEDIA[p].textContent : p; }       // 图片嵌在网页里时（手机版）按路径取
 var LOGO = document.getElementById('logo').innerHTML;
 var ICON = {
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
@@ -482,7 +480,7 @@ function textNode(text, x) {
     if (m.index > last) plain(box, text.slice(last, m.index));
     if (m[1]) {
       var src = M(x.emotes && x.emotes[m[1]]);
-      if (src) box.append(h('img', {class: 'emo', src: src, alt: m[1], title: m[1], loading: 'lazy'}));
+      if (src) box.append(h('img', {class: 'emo', src: src, alt: m[1], title: m[1], loading: 'lazy', onerror: function () { this.replaceWith(this.alt); }}));
       else plain(box, m[1]);
     } else {
       box.append(h('a', {href: m[2], target: '_blank', rel: 'noopener noreferrer'}, m[2]));
@@ -523,16 +521,21 @@ function picsNode(x) {
   if (!x.pics.length) return null;
   var ps = x.pics, view = ps.filter(function (p) { return !p.gif; });
   var grid = h('div', {class: 'pics n' + Math.min(ps.length, 3)});
+  function link(p, name, why) {
+    return h('a', {class: 'pic gif', href: p.url, target: '_blank', rel: 'noopener noreferrer', title: why},
+      ic('image'), h('span', null, name), h('small', null, '点开在浏览器看'));
+  }
   ps.forEach(function (p) {
-    if (p.gif) {
-      grid.append(h('a', {class: 'pic gif', href: p.url, target: '_blank', rel: 'noopener noreferrer', title: '动图没有保存（体积大）'},
-        ic('image'), h('span', null, '动图'), h('small', null, '点开在浏览器看')));
-      return;
-    }
+    if (p.gif) { grid.append(link(p, '动图', '动图没有保存（体积大）')); return; }
     var long = p.w && p.h && p.h / p.w > 2.4;
+    var img = h('img', {src: M(p.src) || p.url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer'});
     var b = h('button', {class: 'pic', title: '点击查看大图', onclick: function () { lightbox(view, view.indexOf(p)); }},
-      h('img', {src: M(p.src) || p.url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer'}),
-      long ? h('span', {class: 'ptag'}, '长图') : null);
+      img, long ? h('span', {class: 'ptag'}, '长图') : null);
+    img.addEventListener('error', function () {
+      if (p.src) { p.src = ''; img.src = p.url; return; }        // 没有嵌进网页，旁边的文件夹也不在：看网上的
+      view.splice(view.indexOf(p), 1);
+      b.replaceWith(link(p, '图片', '这张图没有存下来'));
+    });
     if (ps.length === 1 && p.w && p.h) b.style.aspectRatio = p.w + ' / ' + Math.min(p.h, p.w * 1.4);
     grid.append(b);
   });
@@ -544,7 +547,7 @@ function head(x, host) {
   var hd = h('div', {class: 'hd'}, nameNode(x),
     x.verified ? h('span', {class: 'vf', title: '已认证'}, '✓') : null,
     x.level != null ? h('span', {class: 'lv lv' + Math.min(6, x.level || 0)}, 'LV' + (x.level || 0)) : null);
-  if (x.up) hd.append(h('span', {class: 'badge up', title: '视频作者'}, YT ? '作者' : 'UP'));
+  if (x.up) hd.append(h('span', {class: 'badge up', title: '视频作者'}, BILI ? 'UP' : '作者'));
   if (host && x.uid && x.uid === host.uid && !x.up) hd.append(h('span', {class: 'badge op', title: '这一层的楼主'}, '层主'));
   if (x.pinned) hd.append(h('span', {class: 'badge pin'}, '置顶'));
   if (host && x.reply_to) {
@@ -563,7 +566,7 @@ function foot(x, host) {
     APPROX ? h('span', {title: '按「' + (x.ago || '几天前') + '」估算，大约是 ' + date(x.time, false)}, x.ago || '约 ' + date(x.time, false))
       : h('span', {title: date(x.time)}, date(x.time)),
     x.ip ? h('span', null, x.ip) : null);
-  if (x.up_like) ft.append(h('span', {class: 'tag'}, ic('heartf'), YT ? '作者点了爱心' : 'UP 主觉得很赞'));
+  if (x.up_like) ft.append(h('span', {class: 'tag'}, ic('heartf'), YT ? '作者点了爱心' : DY ? '作者赞过' : 'UP 主觉得很赞'));
   if (!host && x.up_reply) ft.append(h('span', {class: 'tag'}, ic('chat'), UPN + '回复了'));
   if (host && x.dialog) {
     var group = host.replies.filter(function (r) { return r.dialog === x.dialog; });
@@ -602,7 +605,7 @@ function drawThread(c, w) {
   w.textContent = '';
   var s = ts(c);
   if (!c.replies.length) {
-    w.append(h('div', {class: 'th-none'}, c.rcount + ' 条回复（这次没有保存楼中楼）'));
+    w.append(h('div', {class: 'th-none'}, num(c.rcount) + ' 条回复' + (DY ? '（抖音的网页不给看内容）' : '（这次没有保存楼中楼）')));
     return;
   }
   var reps = sortedReplies(c), note = null;
@@ -787,17 +790,18 @@ function drawTop() {
     h('div', {class: 'meta'}, m.owner ? h('span', null, UPN + ' ', h('b', null, m.owner)) : null,
       m.pubdate ? h('span', null, '发布于 ' + date(m.pubdate, false)) : null,
       (m.video_id || m.bvid) ? h('span', null, m.video_id || m.bvid) : null,
-      h('a', {href: m.url, target: '_blank', rel: 'noopener noreferrer'}, '在 ' + PF + ' 打开 ↗')));
-  top.append(h('div', {class: 'hero'}, m.cover ? h('img', {class: 'cover', src: M(m.cover), alt: ''}) : null, info));
+      h('a', {href: m.url, target: '_blank', rel: 'noopener noreferrer'}, '在' + SP + PF + SP + '打开 ↗')));
+  top.append(h('div', {class: 'hero'}, m.cover ? h('img', {class: 'cover', src: M(m.cover), alt: '', onerror: function () { this.remove(); }}) : null, info));
   var tiles = h('div', {class: 'tiles'});
-  [[m.reply_total ? num(m.reply_total) : '—', PF + ' 显示的评论数'], [num(D.comments.length), '已保存主评论'], [num(nSub), '已保存楼中楼'],
+  [[m.reply_total ? num(m.reply_total) : '—', PF + SP + '显示的评论数'], [num(D.comments.length), '已保存主评论'],
+   DY ? [num(D.comments.reduce(function (n, c) { return n + c.rcount; }, 0)), '它们的回复（只有条数）'] : [num(nSub), '已保存楼中楼'],
    YT ? [num(nPeople), '参与的人'] : [num(nPics), '已保存图片']].forEach(function (t) {
     tiles.append(h('div', {class: 'tile'}, h('div', {class: 'num'}, t[0]), h('div', {class: 'lab'}, t[1])));
   });
   top.append(tiles);
   var sub = {all: '每层全部', limit: '每层最多 ' + o.sub_limit + ' 条', none: '不含楼中楼'}[o.sub_mode] || '';
-  top.append(h('div', {class: 'fine'}, '保存于 ' + date(D.fetched_at) + ' · ' + (o.sort === 'hot' ? '按热度' : '按最新') +
-    ' · 主评论' + (o.max_main ? '前 ' + o.max_main + ' 条' : '全部') + ' · 楼中楼' + sub));
+  top.append(h('div', {class: 'fine'}, '保存于 ' + date(D.fetched_at) + ' · ' + (DY ? '按抖音网页的顺序' : o.sort === 'hot' ? '按热度' : '按最新') +
+    ' · 主评论' + (o.max_main ? '前 ' + o.max_main + ' 条' : '全部') + (DY ? '' : ' · 楼中楼' + sub)));
   var notes = (D.stopped ? ['没有抓完：' + D.stopped + '（下面是已经保存的部分）'] : []).concat(D.notes || []);
   if (notes.length) {
     var box = h('div', {class: 'notes'});
@@ -854,7 +858,7 @@ function whoCard() {
   if (!top.length) { card.append(h('div', {class: 'empty-s'}, '每个人都只说了一句')); return card; }
   var bars = h('div', {class: 'bars'}), mx = top[0][1];
   top.forEach(function (t) {
-    bars.append(h('div', {class: 'bar-row who', title: t[0] + '：' + t[1] + ' 条'}, h('span', {class: 'n'}, t[0]),
+    bars.append(h('div', {class: 'bar-row', title: t[0] + '：' + t[1] + ' 条'}, h('span', {class: 'n'}, t[0]),
       h('span', {class: 'track'}, h('span', {class: 'fill', style: 'display:block;width:' + Math.max(2, t[1] / mx * 100) + '%'})),
       h('span', {class: 'v'}, t[1] + ' 条')));
   });
@@ -909,7 +913,7 @@ qEl.addEventListener('input', function () {
   timer = setTimeout(function () { Q = qEl.value.trim().toLowerCase(); TS = {}; redraw(); }, 180);
 });
 var sortEl = document.getElementById('sort');
-[['default', D.options.sort === 'hot' ? '热度' : '最新'], ['like', '最多赞'], ['reply', '最多回复'], ['new', '最新'], ['old', '最早']]
+[['default', DY ? '默认' : D.options.sort === 'hot' ? '热度' : '最新'], ['like', '最多赞'], ['reply', '最多回复'], ['new', '最新'], ['old', '最早']]
   .forEach(function (o, i) {
     if (i === 3 && D.options.sort !== 'hot') return;      // 本来就是按最新抓的：不重复
     sortEl.append(h('button', {'data-k': o[0], class: SORT === o[0] ? 'on' : '', onclick: function () {
@@ -968,8 +972,9 @@ function barH() {
 }
 addEventListener('resize', barH);
 
-document.getElementById('foot').append(h('span', {class: 'logo'}), '这份评论存档由「链接解析下载器」生成，数据来自 ' + PF + ' 公开的评论区。',
-  h('br'), '评论的内容和图片属于各自的作者，请只用于个人存档、阅读和研究。动图没有保存，点开会在浏览器里打开原图。');
+document.getElementById('foot').append(h('span', {class: 'logo'}), '这份评论存档由「链接解析下载器」生成，数据来自' + SP + PF + SP + '公开的评论区。',
+  h('br'), '评论的内容和图片属于各自的作者，请只用于个人存档、阅读和研究。' +
+  (/"gif":\s*true/.test(document.getElementById('data').textContent) ? '动图没有保存，点开会在浏览器里打开原图。' : ''));
 document.querySelector('#foot .logo').innerHTML = LOGO;
 drawOverview();
 redraw();

@@ -4,19 +4,23 @@ import UIKit
 let PAN_PROVIDERS: [String: String] = [
     "baidu": "百度网盘",
     "quark": "夸克网盘",
+    "uc": "UC 网盘",
+    "xunlei": "迅雷云盘",
     "pan123": "123云盘",
     "mega": "Mega",
     "pikpak": "PikPak",
     "torrent": "BT 种子",
 ]
 
-let PAN_LOGIN_PROVIDERS: [String] = ["baidu", "quark", "pan123", "pikpak"]
+let PAN_LOGIN_PROVIDERS: [String] = ["baidu", "quark", "uc", "pan123", "pikpak"]
 let PAN_BROWSER_LOGIN: Set<String> = ["pikpak"]
-let PAN_STAGE_PROVIDERS: Set<String> = ["baidu", "quark", "pikpak"]
+let PAN_STAGE_PROVIDERS: Set<String> = ["baidu", "quark", "uc", "pikpak"]
 
 let PAN_LOGOS: [String: String] = [
     "baidu": "brand_baidupan",
     "quark": "brand_quark",
+    "uc": "cloud",
+    "xunlei": "cloud",
     "pan123": "brand_123pan",
     "mega": "brand_mega",
     "pikpak": "brand_pikpak",

@@ -146,7 +146,7 @@ func TestRefreshAccount(t *testing.T) {
 	if p, err := c.PollQRLogin(ctx, share.Pan123, "1"); err != nil || p.Account == nil || p.Account.Expired || !p.Account.Checked {
 		t.Fatalf("重新登录：%+v %v", p, err)
 	}
-	if _ = c.Logout(share.Pan123); c.view(share.Pan123).Checked || c.view(share.Pan123).LoggedIn {
+	if _ = c.Logout(context.Background(), share.Pan123); c.view(share.Pan123).Checked || c.view(share.Pan123).LoggedIn {
 		t.Fatal("退出登录以后什么都不该留着")
 	}
 }

@@ -1,7 +1,6 @@
 package telegram
 
 import (
-	"encoding/base64"
 	"fmt"
 	"mime"
 	"path/filepath"
@@ -11,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/gotd/td/telegram/thumbnail"
 	"github.com/gotd/td/tg"
 
 	"pandl/internal/fsutil"
@@ -20,6 +18,8 @@ import (
 // 媒体类型（也是扫描时的分类）
 const (
 	KindVideo = "video" // 视频
+	KindPhoto = "photo" // 以照片形式发的图片
+	KindGIF   = "gif"   // 动图（Telegram 经常用 MP4 保存）
 	KindAudio = "audio" // 音频文件（音乐）
 	KindVoice = "voice" // 语音消息
 	KindRound = "round" // 圆形视频消息
@@ -27,17 +27,19 @@ const (
 )
 
 // Kinds 是扫描分类的顺序（界面按这个顺序显示）。
-var Kinds = []string{KindVideo, KindAudio, KindVoice, KindRound, KindFile}
+var Kinds = []string{KindVideo, KindPhoto, KindGIF, KindAudio, KindVoice, KindRound, KindFile}
 
 var kindFilters = map[string]tg.MessagesFilterClass{
 	KindVideo: &tg.InputMessagesFilterVideo{},
+	KindPhoto: &tg.InputMessagesFilterPhotos{},
+	KindGIF:   &tg.InputMessagesFilterGif{},
 	KindAudio: &tg.InputMessagesFilterMusic{},
 	KindVoice: &tg.InputMessagesFilterVoice{},
 	KindRound: &tg.InputMessagesFilterRoundVideo{},
 	KindFile:  &tg.InputMessagesFilterDocument{},
 }
 
-// Item 是频道里一个可以下载的文件（一条消息里的视频 / 音频 / 文件）。
+// Item 是一条消息里可下载的附件。下载所需的引用只留在引擎里。
 type Item struct {
 	ID        string `json:"id"`    // 消息号（字符串，界面里当作行的 ID）
 	MsgID     int    `json:"msgId"` // 消息号
@@ -57,32 +59,36 @@ type Item struct {
 	Song      string `json:"song,omitempty"`
 	Views     int    `json:"views,omitempty"`
 
-	doc     *tg.Document
-	fileArg string // 文档里的文件名
+	doc       *tg.Document
+	photo     *tg.Photo
+	photoSize string
+	fileArg   string // 文档里的文件名
 }
 
-// itemFromMessage 从一条消息里取出可以下载的文件；没有（或是贴纸、图片之类）时返回 nil。
+func protected(msg *tg.Message) bool {
+	if msg.Noforwards || msg.TTLPeriod > 0 {
+		return true
+	}
+	switch m := msg.Media.(type) {
+	case *tg.MessageMediaPhoto:
+		return m.TTLSeconds != 0
+	case *tg.MessageMediaDocument:
+		return m.TTLSeconds != 0
+	}
+	return false
+}
+
+// itemFromMessage 只处理消息自己的附件，不跟进网页预览或付费内容。
 func itemFromMessage(mc tg.MessageClass) *Item {
 	msg, ok := mc.(*tg.Message)
-	if !ok {
-		return nil
-	}
-	md, ok := msg.Media.(*tg.MessageMediaDocument)
-	if !ok {
-		return nil
-	}
-	doc, ok := md.Document.(*tg.Document)
-	if !ok {
+	if !ok || protected(msg) {
 		return nil
 	}
 	it := &Item{
 		ID:      strconv.Itoa(msg.ID),
 		MsgID:   msg.ID,
-		Size:    doc.Size,
-		Mime:    doc.MimeType,
 		Date:    int64(msg.Date),
 		Caption: limitRunes(strings.TrimSpace(msg.Message), 1000),
-		doc:     doc,
 	}
 	if g, ok := msg.GetGroupedID(); ok {
 		it.Grouped = strconv.FormatInt(g, 10)
@@ -90,6 +96,62 @@ func itemFromMessage(mc tg.MessageClass) *Item {
 	if v, ok := msg.GetViews(); ok {
 		it.Views = v
 	}
+	var thumbs []tg.PhotoSizeClass
+	switch m := msg.Media.(type) {
+	case *tg.MessageMediaPhoto:
+		p, ok := m.Photo.(*tg.Photo)
+		if !ok || !it.setPhoto(p) {
+			return nil
+		}
+		thumbs = p.Sizes
+	case *tg.MessageMediaDocument:
+		doc, ok := m.Document.(*tg.Document)
+		if !ok || !it.setDocument(m, doc) {
+			return nil
+		}
+		thumbs = doc.Thumbs
+	default:
+		return nil
+	}
+	for _, t := range thumbs {
+		if s, ok := t.(*tg.PhotoStrippedSize); ok {
+			it.Thumb = blurred(s.Bytes)
+			break
+		}
+	}
+	it.Title = displayTitle(it)
+	return it
+}
+
+// 普通照片有多个尺寸。渐进式 JPEG 的 Sizes 是一组前缀长度，最长的一项才是全图大小。
+// 内嵌的小图和轮廓只能预览，不拿来冒充原图。
+func (it *Item) setPhoto(p *tg.Photo) bool {
+	for _, t := range p.Sizes {
+		var typ string
+		var w, h, size int
+		switch v := t.(type) {
+		case *tg.PhotoSize:
+			typ, w, h, size = v.Type, v.W, v.H, v.Size
+		case *tg.PhotoSizeProgressive:
+			typ, w, h = v.Type, v.W, v.H
+			for _, n := range v.Sizes {
+				size = max(size, n)
+			}
+		}
+		if typ == "" || w <= 0 || h <= 0 || size <= 0 {
+			continue
+		}
+		area, prev := int64(w)*int64(h), int64(it.Width)*int64(it.Height)
+		if area > prev || (area == prev && int64(size) > it.Size) {
+			it.photoSize, it.Width, it.Height, it.Size = typ, w, h, int64(size)
+		}
+	}
+	it.photo, it.Kind, it.Mime = p, KindPhoto, "image/jpeg"
+	return it.photoSize != ""
+}
+
+func (it *Item) setDocument(md *tg.MessageMediaDocument, doc *tg.Document) bool {
+	it.doc, it.Mime, it.Size = doc, doc.MimeType, doc.Size
 	var isVideo, isRound, isAudio, isVoice, isSticker, isGif bool
 	for _, a := range doc.Attributes {
 		switch v := a.(type) {
@@ -108,12 +170,19 @@ func itemFromMessage(mc tg.MessageClass) *Item {
 			isSticker = true
 		case *tg.DocumentAttributeAnimated:
 			isGif = true
+		case *tg.DocumentAttributeImageSize:
+			it.Width, it.Height = v.W, v.H
 		}
 	}
-	if isSticker || isGif {
-		return nil // 贴纸、GIF 动图不算
-	}
 	switch {
+	case isSticker:
+		// 没有独立的贴纸搜索接口。链接直接指向一份可下载的贴纸时按文件保存。
+		if doc.ID == 0 || doc.Size <= 0 {
+			return false
+		}
+		it.Kind = KindFile
+	case isGif || doc.MimeType == "image/gif":
+		it.Kind = KindGIF
 	case isRound:
 		it.Kind = KindRound
 	case isVoice:
@@ -127,16 +196,7 @@ func itemFromMessage(mc tg.MessageClass) *Item {
 	default:
 		it.Kind = KindFile
 	}
-	for _, t := range doc.Thumbs {
-		if s, ok := t.(*tg.PhotoStrippedSize); ok {
-			if jpg, err := thumbnail.Expand(s.Bytes); err == nil {
-				it.Thumb = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpg)
-			}
-			break
-		}
-	}
-	it.Title = displayTitle(it)
-	return it
+	return true
 }
 
 var (
@@ -180,6 +240,10 @@ func displayTitle(it *Item) string {
 		return it.fileArg
 	}
 	switch it.Kind {
+	case KindPhoto:
+		return "图片 " + it.ID
+	case KindGIF:
+		return "动图 " + it.ID
 	case KindVoice:
 		return "语音 " + time.Unix(it.Date, 0).Format("2006-01-02 15:04")
 	case KindRound:
@@ -192,6 +256,10 @@ func displayTitle(it *Item) string {
 // 同一个文件每次算出来都一样（界面靠它判断是不是已经下载过）；消息号保证同一频道里不会重名。
 // albumCaption 是相册的说明文字（相册里只有一个文件带说明文字时，其它文件也用它当标题）。
 func fileName(it *Item, albumCaption, channelTitle string) string {
+	return fileNameID(it, albumCaption, channelTitle, strconv.Itoa(it.MsgID))
+}
+
+func fileNameID(it *Item, albumCaption, channelTitle, id string) string {
 	ext := extFor(it)
 	base := ""
 	switch it.Kind {
@@ -222,16 +290,32 @@ func fileName(it *Item, albumCaption, channelTitle string) string {
 		base = channelTitle
 	}
 	base = limitRunes(strings.TrimSpace(base), 80)
-	name := fmt.Sprintf("%s [%d]%s", base, it.MsgID, ext)
+	name := fmt.Sprintf("%s [%s]%s", base, id, ext)
 	return fsutil.SanitizeName(name)
 }
 
 // extFor 返回扩展名：优先用文档自己的文件名，否则按 MIME 类型。
 func extFor(it *Item) string {
+	if it.Kind == KindPhoto {
+		return ".jpg"
+	}
+	if it.Kind == KindGIF && it.Mime == "video/mp4" {
+		return ".mp4"
+	}
 	if e := strings.ToLower(filepath.Ext(it.fileArg)); e != "" && len(e) <= 8 {
 		return e
 	}
 	switch strings.ToLower(it.Mime) {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "application/x-tgsticker":
+		return ".tgs"
 	case "video/mp4":
 		return ".mp4"
 	case "video/quicktime":

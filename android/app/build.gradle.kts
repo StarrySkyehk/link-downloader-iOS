@@ -21,8 +21,8 @@ android {
         applicationId = "com.videodl.app"
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 24
-        versionName = "2.9.2"
+        versionCode = 26
+        versionName = "2.9.7"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }
@@ -125,8 +125,12 @@ tasks.named("preBuild") { dependsOn(buildPanEngine) }
 // 只带本端的文本。按实际打包的运行时依赖核对，测试工具不进清单。
 val noticeDir = rootProject.file("../notices")
 val copyNotices = tasks.register<Sync>("copyNotices") {
-    from(noticeDir) { include("common.txt", "android.txt") }
-    into(layout.buildDirectory.dir("noticeAssets/notices"))
+    from(noticeDir) {
+        include("common.txt", "android.txt")
+        into("notices")
+    }
+    from(rootProject.file("../app/xunlei_web.js"))
+    into(layout.buildDirectory.dir("noticeAssets"))
     inputs.file(noticeDir.resolve("manifest.json"))
     doFirst {
         val manifest = JsonSlurper().parse(noticeDir.resolve("manifest.json")) as Map<*, *>
@@ -165,7 +169,7 @@ val syncPythonCore = tasks.register<Sync>("syncPythonCore") {
     from(rootProject.file("../app")) {
         include("__init__.py", "core/*.py", "extractors.py", "collection.py", "bilibili.py", "danmaku.py", "config.py", "fsutil.py", "explain.py", "login_check.py",
             "history.py", "details.py", "task_files.py", "fastdl.py", "fastfd.py", "ffprog.py", "fragfix.py", "clip.py", "bili_lists.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
-            "page_sniff.py", "sniffer.py", "browser.py", "motion_photo.py", "comments.py", "comment_page.py", "help_guide.py",
+            "page_sniff.py", "sniffer.py", "browser.py", "motion_photo.py", "song_tags.py", "comments.py", "comment_page.py", "help_guide.py", "douyin_posts.py", "douyin_comments.py",
             "fonts/VDSans-Regular.ttf", "fonts/VDSans-SemiBold.ttf", "fonts/VDSerif-Regular.ttf", "fonts/VDSerif-SemiBold.ttf",
             "fonts/OFL.txt")       // 评论存档网页里嵌的英文字体（SIL OFL）
     }
@@ -199,6 +203,7 @@ chaquopy {
             install("yt-dlp-ejs==$ytDlpEjsVersion")
             install("requests==2.34.2")
             install("segno==1.6.6")
+            install("mutagen==1.48.1")      // 把歌名、歌词写进歌曲文件，见 app/song_tags.py
         }
     }
     sourceSets {

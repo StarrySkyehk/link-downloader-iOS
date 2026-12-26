@@ -22,6 +22,8 @@ object LineIcons {
     val EyeOff by lazy { build("eye_off", listOf("M3.5 3.5l17 17M10.6 10.7a2 2 0 0 0 2.7 2.7M9.5 5.7A9 9 0 0 1 12 5.3c4.3 0 7.6 3 8.7 6.7a11 11 0 0 1-2.4 3.9M6.6 6.8A11 11 0 0 0 3.3 12c1.1 3.7 4.4 6.7 8.7 6.7a9 9 0 0 0 4.1-1"), listOf()) }
     val Download by lazy { build("download", listOf("M12 4.5v10.5M7.2 10.5 12 15.3l4.8-4.8M5 19.5h14"), listOf()) }
     val Cloud by lazy { build("cloud", listOf("M7.2 18.5h9.9a4.1 4.1 0 0 0 .7-8.15 5.9 5.9 0 0 0-11.3 1.4A3.4 3.4 0 0 0 7.2 18.5z"), listOf()) }
+    val DriveUc by lazy { build("drive_uc", listOf("M4 7v6.7a3.1 3.1 0 0 0 6.2 0V7M20 8.2a4 4 0 0 0-6.7 3v1.6a4 4 0 0 0 6.7 3"), listOf()) }
+    val DriveXunlei by lazy { build("drive_xunlei", listOf("M7 17.5a3.6 3.6 0 0 1-.5-7.2 5.9 5.9 0 0 1 11.4-1.1 4.2 4.2 0 0 1-.4 8.3M13.5 10l-4 5h5l-4 5"), listOf()) }
     val CloudUp by lazy { build("cloud_up", listOf("M7.2 18.5h9.9a4.1 4.1 0 0 0 .7-8.15 5.9 5.9 0 0 0-11.3 1.4A3.4 3.4 0 0 0 7.2 18.5z", "M12 16v-5.2M9.8 12.8 12 10.6l2.2 2.2"), listOf()) }
     val Settings by lazy { build("settings", listOf("M12.00,5.00L13.79,2.98L15.52,3.50L15.89,6.18L16.95,7.05L19.65,6.89L20.50,8.48L18.87,10.63L19.00,12.00L21.02,13.79L20.50,15.52L17.82,15.89L16.95,16.95L17.11,19.65L15.52,20.50L13.37,18.87L12.00,19.00L10.21,21.02L8.48,20.50L8.11,17.82L7.05,16.95L4.35,17.11L3.50,15.52L5.13,13.37L5.00,12.00L2.98,10.21L3.50,8.48L6.18,8.11L7.05,7.05L6.89,4.35L8.48,3.50L10.63,5.13Z", "M9,12a3,3 0 1,0 6,0a3,3 0 1,0 -6,0Z"), listOf()) }
     val Search by lazy { build("search", listOf("M4.5,11a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0Z", "m16 16 4 4"), listOf()) }
@@ -134,6 +136,8 @@ object LineIcons {
         "eye_off" to { EyeOff },
         "download" to { Download },
         "cloud" to { Cloud },
+        "drive_uc" to { DriveUc },
+        "drive_xunlei" to { DriveXunlei },
         "cloud_up" to { CloudUp },
         "settings" to { Settings },
         "search" to { Search },

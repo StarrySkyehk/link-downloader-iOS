@@ -9,6 +9,7 @@ from unittest.mock import patch
 from testkit import needs
 from app import core, help_guide
 from .sites import core_pan_url
+from . import _TMP
 
 
 class DetailsTest(unittest.TestCase):
@@ -54,6 +55,33 @@ class DetailsTest(unittest.TestCase):
         self.assertEqual([n for n, _, _ in old], ['作者', '平台', '下载的是', '大小', '下载时间', '文件位置', '原链接'])
         self.assertIn('作者：作者\n平台：B站', self.d.as_text('标题', old))
         self.assertEqual([self.d.codec_name(x) for x in ('avc1.64', 'x-vnd', 'none', None, 'dvh1.08')], ['H.264', 'x-vnd', '', '', '杜比视界'])
+
+    def test_texts(self):
+        """能单独复制的几段：标题、简介分开。抖音、快手没有单独的标题，拿文案当的：只留带换行的那份，叫「文案」"""
+        texts = self.d.texts
+        self.assertEqual(texts('标题', ' 第一行\n第二行 '), [('标题', '标题'), ('简介', '第一行\n第二行')])
+        self.assertEqual(texts('第一行 第二行 #话题', '第一行\n第二行\n\n#话题 '), [('文案', '第一行\n第二行\n\n#话题')])
+        self.assertEqual(texts('一样', '一样'), [('文案', '一样')])
+        for none in ('', None, '-', '—'):
+            self.assertEqual(texts('标题', none), [('标题', '标题')])
+        long = '第一行\n' + '字' * 150              # 小红书没写标题的：拿正文的前 100 个字当标题
+        self.assertEqual(texts(' '.join(long.split())[:100], long), [('文案', long)])
+        self.assertEqual(texts('', ''), [])
+
+    def test_parsed(self):
+        """还没下载的（解析卡片上点开）：简介不截短，不说「下载时」"""
+        text = '第一行\n' + '字' * 9999
+        info = {**self.INFO, 'title': ' '.join(text.split()), 'description': text, 'comment_count': 12345, 'vd_gallery': [{}, {}]}
+        rec, meta = self.d.parsed(info, '抖音', 'https://b/BV1?share=1')
+        rows = self.d.rows(rec, meta)
+        self.assertEqual([n for n, _, _ in rows], ['作者', '平台', '发布时间', '时长', '图片', '数据', '原链接', '标签', '文案'])
+        got = {name: value for name, value, _ in rows}
+        self.assertEqual((got['图片'], got['数据'], got['原链接'], got['文案']),
+                         ('2 张', '播放 1.1 亿 · 点赞 9999 · 评论 1.2 万', 'https://b/BV1', text))
+        info['webpage_url'] = ''
+        self.assertEqual(self.d.parsed(info, '抖音', 'https://b/BV1?share=1')[0]['url'], 'https://b/BV1?share=1')
+        info.update(title='就一行', description='就一行')           # 和标题一模一样：标题就在最上面，不再写一遍
+        self.assertNotIn('文案', [n for n, _, _ in self.d.rows(*self.d.parsed(info, '抖音'))])
 
     def test_generic_history_after_downgrade(self):
         from app.history import History, video_key
@@ -367,8 +395,9 @@ class SettingsPanelTest(unittest.TestCase):
                 card = types.SimpleNamespace(provider=provider, stage_row=host, stage_btn=QPushButton(host),
                                              stage_icon=QLabel(host), stage_label=QLabel(host), dl_btn=QPushButton(host),
                                              _stage_blocked=False, adding=False, tree=Mock(), result={},
-                                             win=types.SimpleNamespace(settings_panel=None))
+                                             win=types.SimpleNamespace(settings_panel=None, _update_res_label=Mock()))
                 PanCard._show_stage(card, dict(text='登录已失效', warn=True, login=True))
+                self.assertEqual(card.win._update_res_label.called, provider in ('baidu', 'quark'))
                 self.assertFalse(card.stage_btn.isHidden())
                 self.assertEqual(card.dl_btn.isEnabled(), provider == 'pikpak')
                 PanCard._show_stage(card, dict(text='已重新检查', warn=False, login=False))
@@ -851,6 +880,12 @@ class PlainTitleTest(unittest.TestCase):
 
 
 class LogSafeTest(unittest.TestCase):
+    def test_drive_share_fields(self):
+        from app.core.redaction import redact
+        for key in ('pass', 'pass_code', 'pass_code_token', 'fid_token', 'pwd_id', '__pus', '__puus'):
+            self.assertNotIn('sampleSecret', redact(f'{{"{key}":"sampleSecret"}}'))
+            self.assertNotIn('sampleSecret', redact(f'https://example.invalid/?{key}=sampleSecret&size=5'))
+
     def test_quoted_fields(self):
         from app import logsafe
         for secret in ['"Access_Token" : "Xsample one"', "'sessionid' = 'Xsample two'",
@@ -1010,6 +1045,68 @@ class QrImportTest(unittest.TestCase):
 
 @needs('PySide6')
 class MirrorTargetTest(unittest.TestCase):
+    def test_pending_update_wait_and_cancel(self):
+        from app import update_ui
+        from unittest.mock import Mock
+        dlg = Mock(_run=1, _busy=True)
+        dlg._busy_count.return_value = 2
+        dlg._on_done = lambda *args: update_ui.UpdateDialog._on_done(dlg, *args)
+        with patch.object(update_ui.QTimer, 'singleShot') as timer:
+            dlg._on_done(1, 'setup', '')
+            dlg._finished.assert_not_called()
+            later = timer.call_args.args[-1]
+            update_ui.UpdateDialog._later(dlg)
+            dlg._busy_count.return_value = 0
+            later()
+            dlg._finished.assert_called_once_with('', 'cancel')
+            dlg._on_done(dlg._run, 'setup', '')
+            dlg._finished.assert_called_with('setup', '')
+
+    def test_install_after_saving_all_queues(self):
+        from unittest.mock import Mock
+        from app import update_mixin, install_update, task_store
+        win = update_mixin.UpdateMixin()
+        win.manager = Mock(tasks=[Mock(status=s) for s in (core.QUEUED, core.RUNNING, core.MERGING, core.PAUSED)])
+        win._pan_counts = Mock(return_value={'running': 1, 'queued': 1})
+        win.cloud = Mock()
+        win.cloud.pending.return_value = 1
+        win.ai = Mock()
+        win.ai.pending.return_value = 1         # 软件替 AI 工具下的，还有 AI 工具自己开的下载进程
+        win.settings = Mock()
+        win._quit, win._append_log = Mock(), Mock()
+        win._comment_dialogs = [Mock(running=True), Mock(running=False)]        # 转到后台的评论，一个还在抓
+        rel = {'digest': 'a' * 64, 'version': '9.0.0'}
+        self.assertEqual(win._update_busy_count(), 8)
+        win.ai.pending.assert_called_with(everyone=True)
+        with patch.object(update_mixin.ui, 'alert'), patch.object(task_store, 'save') as save, \
+                patch.object(install_update, 'launch') as launch:
+            win._install_update('test', rel)
+            save.assert_not_called()
+            win.manager.tasks = win.manager.tasks[-1:]
+            win._pan_counts.return_value = {'running': 0, 'queued': 0}
+            win.cloud.pending.return_value = 0
+            win._install_update('test', rel)        # 只剩 AI 工具在下，也要等
+            save.assert_not_called()
+            win.ai.pending.return_value = 0
+            win._install_update('test', rel)        # 只剩评论在抓，也要等
+            save.assert_not_called()
+            win._comment_dialogs[0].running = False
+            save.side_effect = OSError('disk full')
+            win._install_update('test', rel)
+            save.assert_called_once()
+            save.side_effect = None
+            win.cloud.checkpoint.return_value = False
+            win._install_update('test', rel)
+            launch.assert_not_called()
+            win.cloud.checkpoint.return_value = True
+            launch.side_effect = OSError('busy')
+            win._install_update('test', rel)
+            win._quit.assert_not_called()
+            launch.side_effect = None
+            win._install_update('test', rel)
+            launch.assert_called_with('test', rel['digest'])
+            win._quit.assert_called_once()
+
     def test_no_digest(self):
         from app import update_ui
         from unittest import mock
@@ -1127,15 +1224,18 @@ class PanSubmissionTest(unittest.TestCase):
         from unittest.mock import Mock
         from PySide6.QtCore import QObject
         from app import pan_ui, tg_ui
-        for cls in (pan_ui.PanCard, tg_ui.TgCard):
-            with self.subTest(card=cls.__name__):
+        for cls, direct in ((pan_ui.PanCard, False), (tg_ui.TgCard, False), (tg_ui.TgCard, True)):
+            with self.subTest(card=cls.__name__, private=direct):
                 card = QObject()
+                card.direct = direct
                 self.addCleanup(shiboken6.delete, card)
                 card.download = types.MethodType(cls.download, card)
                 card.win, card.engine = self.window(), Mock()
                 card.session, card.provider, card.save_dir = 's', 'quark', 'out'
                 card.adding, card.result, card.tree = False, {}, Mock()
                 card._stage_blocked = False
+                card.win.pan_adding, card.res, card.share_url = [], {}, Mock(return_value='')
+                card.link, card.pwd, card.list = {}, '', None
                 card.dl_btn, card.add_label, card._update_summary = Mock(), Mock(), Mock()
                 card.picked = card.tree.picked = Mock(return_value=[dict(id='1', name='sample')])
                 card.file_state = Mock(return_value='')
@@ -1153,8 +1253,90 @@ class PanSubmissionTest(unittest.TestCase):
                 self.assertEqual(call.call_args.args[1]['repeatBatch'], 'original')
                 # 已经通过任务事件建卡，又手动移除，这时正常回信也不能重新标成排队。
                 card.win.pan_new_batch, card.win.notify = Mock(return_value=None), Mock()
-                card.link, card.pwd, card.res, card.list = {}, '', {}, None
-                card.share_url, card.queued, card.checked = Mock(return_value=''), set(), {'1'}
+                card.queued, card.checked = set(), {'1'}
                 call.call_args.args[2](dict(added=[dict(id='late')]), '')
                 self.assertFalse(card.queued)
                 card.win.notify.assert_not_called()
+
+
+class NeutralHooksTest(unittest.TestCase):
+    """默认字体常量、pan-engine extra_env 钩子与浏览器 _kill_pid 辅助函数"""
+
+    def test_danmaku_default_font(self):
+        from app import danmaku
+        self.assertEqual(danmaku.DEFAULT_FONT, 'Microsoft YaHei')
+        self.assertIn('Style: Danmaku,Microsoft YaHei,', danmaku.to_ass([]))
+        with patch.object(danmaku, 'DEFAULT_FONT', 'CustomCJK'):
+            self.assertIn('Style: Danmaku,CustomCJK,', danmaku.to_ass([]))
+            self.assertIn('Style: Danmaku,ExplicitFont,', danmaku.to_ass([], font='ExplicitFont'))
+
+    @needs('PySide6')
+    def test_theme_font_constants(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from app import theme
+        QApplication.instance() or QApplication([])
+        self.assertEqual(theme.DEFAULT_SANS, 'Microsoft YaHei UI')
+        self.assertEqual(theme.MONO, 'Consolas')
+        with patch.object(theme, 'MONO', 'TestMono'), patch.object(theme, 'SANS', 'TestSans'):
+            self.assertIn('font-family: TestMono, "TestSans";', theme.stylesheet())
+
+    @needs('PySide6')
+    def test_pan_extra_env_hook(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from app import pan
+        QApplication.instance() or QApplication([])
+        fake_exe = os.path.join(_TMP, 'fake-pan-engine')
+        open(fake_exe, 'wb').close()
+        seen_envs = []
+
+        def fake_popen(cmd, **kw):
+            seen_envs.append(kw.get('env'))
+            raise OSError('stop after capturing env')
+
+        eng = pan.Engine()
+        with patch.object(pan, 'engine_path', lambda: fake_exe), \
+                patch.object(pan, 'migrate_pandl_accounts', lambda: None), \
+                patch.object(pan.subprocess, 'Popen', fake_popen):
+            with patch.object(pan, 'extra_env', None):
+                eng.start(_TMP)
+            with patch.object(pan, 'extra_env', lambda: {'PAN_TEST_HOOK': '1'}):
+                eng.start(_TMP)
+        self.assertEqual(len(seen_envs), 2)
+        self.assertIsNone(seen_envs[0])
+        self.assertEqual(seen_envs[1]['PAN_TEST_HOOK'], '1')
+
+    def test_browser_kill_pid_helper(self):
+        from unittest.mock import Mock
+        from app import browser
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+            return Mock(returncode=0)
+
+        with patch.object(browser.subprocess, 'run', fake_run):
+            browser._kill_pid(123)
+            browser._kill_pid(456, force=True)
+        self.assertEqual([c[0] for c in calls], [
+            ['taskkill', '/PID', '123'],
+            ['taskkill', '/F', '/T', '/PID', '456'],
+        ])
+
+        killed = []
+        b = object.__new__(browser.Browser)
+        b.proc = Mock(pid=789)
+        b.proc.poll.return_value = None
+        b._port_file = os.path.join(_TMP, 'nonexistent_port_file')
+        with patch.object(browser, '_kill_pid', lambda pid, force=False: killed.append((pid, force))):
+            b.kill()
+        self.assertEqual(killed, [(789, True)])
+
+        killed.clear()
+        seq = [[(10, True), (11, False)], [(11, False)]]
+        with patch.object(browser, 'profile_processes', lambda: seq.pop(0) if seq else []), \
+                patch.object(browser, '_kill_pid', lambda pid, force=False: killed.append((pid, force))), \
+                patch.object(browser.time, 'sleep', lambda _: None):
+            browser.close_plain(timeout=0)
+        self.assertEqual(killed, [(10, False), (10, True), (11, True)])

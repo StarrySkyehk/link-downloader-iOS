@@ -155,7 +155,7 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
     VdTheme(vm.themeMode, vm.darkOled, vm.fontScale / 100f) { CompositionLocalProvider(LocalShowTips provides vm.showTips) {
         var page by rememberSaveable { mutableStateOf("home") }
         val drawer = rememberDrawerState(DrawerValue.Closed)
-        LaunchedEffect(page) { if (page != "history") vm.historyModel.selection = null }
+        LaunchedEffect(page) { if (page != "history") vm.historyModel.picker.cancel() }
         LaunchedEffect(vm.homeRequest) {
             if (vm.homeRequest) { page = "home"; drawer.snapTo(DrawerValue.Closed); vm.homeRequest = false }
         }
@@ -175,6 +175,8 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
         val chooseAvatar = { pickAvatar.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
         BackHandler(enabled = drawer.isOpen) { scope.launch { drawer.close() } }
         BackHandler(enabled = page != "home" && !drawer.isOpen) { page = "home" }
+        // 评论还在抓：退到后台接着抓。安卓 11 及以前按返回会关掉界面，抓到的就没了
+        BackHandler(enabled = page == "home" && !drawer.isOpen && vm.commentJob?.running == true) { activity.moveTaskToBack(true) }
 
         ModalNavigationDrawer(
             drawerState = drawer,
@@ -221,6 +223,7 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
         vm.diagText?.let { VdAlert("弹幕版详情", it, "知道了", onConfirm = { vm.diagText = null }, onDismiss = { vm.diagText = null }) }
         vm.renaming?.let { RenameDialog(it, vm) }
         vm.detailsOf?.let { DetailsSheet(it, vm) }
+        vm.detailsItem?.let { DetailsSheet(it, vm) }
         vm.moving?.let { MoveDialog(it, vm) }
         vm.renamingParse?.let { ParseRenameDialog(it, vm) }
         vm.movingParse?.let { ParseMoveDialog(it, vm) }

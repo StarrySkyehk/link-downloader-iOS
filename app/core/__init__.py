@@ -77,6 +77,8 @@ YT_BLOCK = _errors.YT_BLOCK
 DISK_FULL = _errors.DISK_FULL
 FILE_TOO_BIG = _errors.FILE_TOO_BIG
 DISK_ERROR = _errors.DISK_ERROR
+NO_PLACE = _errors.NO_PLACE
+PLACE_AWAY = _errors.PLACE_AWAY
 _ERROR_HINTS = _errors._ERROR_HINTS
 NETWORK_FAIL = _errors.NETWORK_FAIL
 NEED_PROXY = _errors.NEED_PROXY
@@ -111,6 +113,7 @@ ensure_js_runtime = _options.ensure_js_runtime
 _OUTDATED_RE = _errors._OUTDATED_RE
 looks_outdated = _errors.looks_outdated
 _retry_sleep = _options._retry_sleep
+rest_until_stopped = _options.rest_until_stopped
 _FILE_RETRY_WAIT = _options._FILE_RETRY_WAIT
 _file_retry_sleep = _options._file_retry_sleep
 base_options = _options.base_options
@@ -143,6 +146,7 @@ _NO_PICTURE_RE = _extractors_api._NO_PICTURE_RE
 _site_cookies = _extractors_api._site_cookies
 _endless = _extractors_api._endless
 tidy_live = _extractors_api.tidy_live
+secure_covers = _extractors_api.secure_covers
 name_hls_audio = _extractors_api.name_hls_audio
 _AUDIO_CODECS = _extractors_api._AUDIO_CODECS
 one_list = _extractors_api.one_list
@@ -184,6 +188,7 @@ GALLERY_TAG = _quality.GALLERY_TAG
 is_gallery = _quality.is_gallery
 gallery_summary = _quality.gallery_summary
 short_summary = _quality.short_summary
+preview_note = _quality.preview_note
 gallery_options = _quality.gallery_options
 GIF_LIMIT = _quality.GIF_LIMIT
 gif_options = _quality.gif_options
@@ -195,6 +200,8 @@ _ALL_SUBS = _subtitles._ALL_SUBS
 _lang_key = _subtitles._lang_key
 _zh_sub = _subtitles._zh_sub
 sub_name = _subtitles.sub_name
+subs_label = _subtitles.subs_label
+LYRICS = _subtitles.LYRICS
 _orig_lang = _subtitles._orig_lang
 pick_subtitles = _subtitles.pick_subtitles
 _CUE_RE = _subtitles._CUE_RE
@@ -233,6 +240,7 @@ LIVE_CUT = _manager.LIVE_CUT
 LIVE_REFUSED = _manager.LIVE_REFUSED
 _EMBED_EXTS = _manager._EMBED_EXTS
 _IDENTITY_KEYS = _manager._IDENTITY_KEYS
+same_song = _manager.same_song
 _stream_ids = _manager._stream_ids
 _file_size = _manager._file_size
 _sniffed = _manager._sniffed
@@ -246,16 +254,16 @@ __all__ = (
     'collection', 'core_update', 'danmaku', 'explain', 'fastdl', 'fragfix', 'login_check', 'runtime_update',
     'secure_store', 'DATA', 'ROOT', 'ffmpeg_dir', 'startup_log', 'yt', 'preload', 'extract_urls', 'unwrap_links',
     'no_link_reason', 'PLATFORM_NAMES', 'platform_name', 'FORMAT_GONE', 'FILE_LOCKED', 'NO_WRITE_ACCESS',
-    'YT_BLOCK', 'DISK_FULL', 'FILE_TOO_BIG', 'DISK_ERROR', 'NETWORK_FAIL', 'NEED_PROXY', 'X_SENSITIVE', 'HINTS',
+    'YT_BLOCK', 'DISK_FULL', 'FILE_TOO_BIG', 'DISK_ERROR', 'NO_PLACE', 'PLACE_AWAY', 'NETWORK_FAIL', 'NEED_PROXY', 'X_SENSITIVE', 'HINTS',
     'YUANBAO_PAGE', 'needs_login', 'site_cookies_fresh', 'site_logged_in', 'login_saved', 'friendly_error',
     'worth_retry', 'retry_reason', 'OUTDATED_TEXT', 'OUTDATED_LATEST_TEXT', 'parse_message', 'JS_RUNTIME_TEXT',
     'ensure_js_runtime', 'looks_outdated', 'base_options', 'BROWSER_COOKIE_TTL', 'browser_mode_cookies',
     'COOKIE_DIR', 'imported_plain', 'folder_cookies', 'cookie_file_names', 'SITE_PREFIX',
-    'adopt_stray_cookie_files', 'ydl_opener', 'pick_fast_urls', 'page_fetch', 'new_ydl', 'tidy_live',
+    'adopt_stray_cookie_files', 'ydl_opener', 'pick_fast_urls', 'page_fetch', 'new_ydl', 'tidy_live', 'secure_covers',
     'name_hls_audio', 'one_list', 'past_bot_check', 'extract', 'QualityOption', 'CODEC_PREFS', 'codec_family',
     'short_side', 'fmt_size', 'fmt_rate', 'pick_format', 'HDR_ONLY_MSG', 'hdr_only', 'GALLERY_TAG', 'is_gallery',
-    'gallery_summary', 'short_summary', 'gallery_options', 'GIF_LIMIT', 'gif_options', 'build_options', 'SUB_ZH',
-    'SUB_NAMES', 'sub_name', 'pick_subtitles', 'fix_hls_subs', 'BURNED_MARK', 'has_danmaku', 'ParsedVideo',
+    'gallery_summary', 'short_summary', 'preview_note', 'gallery_options', 'GIF_LIMIT', 'gif_options', 'build_options', 'SUB_ZH',
+    'SUB_NAMES', 'LYRICS', 'sub_name', 'subs_label', 'pick_subtitles', 'fix_hls_subs', 'BURNED_MARK', 'has_danmaku', 'ParsedVideo',
     'needs_queue', 'Parser', 'QUEUED', 'RUNNING', 'MERGING', 'PAUSED', 'DONE', 'EXISTS', 'FAILED', 'CANCELED',
     'STATUS_TEXT', 'DownloadTask', 'gallery_items', 'picked_label', 'gallery_files', 'gallery_paths', 'IMAGE_EXTS',
     'VIDEO_EXTS', 'sniff_ext', 'existing_variant', 'fetch_file', 'LIVE_CUT', 'LIVE_REFUSED', 'DownloadManager',

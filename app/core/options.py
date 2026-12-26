@@ -4,7 +4,7 @@ import re
 import shutil
 import time
 from .. import runtime_update, core
-from ..config import ROOT, ffmpeg_dir
+from ..config import ROOT, exe_name, ffmpeg_dir, ffmpeg_executable
 
 
 _ALREADY_RE = re.compile(r'\[download\] (.+) has already been downloaded')
@@ -16,6 +16,7 @@ class _Logger:
     def __init__(self, sink=None, prefix='', stream_ids=()):
         self.sink, self.prefix = sink, prefix
         self.on_retry = None            # (报错, 第几次, 一共几次)：yt-dlp 在重试一片 / 一条连接（下载卡片上显示「正在重试」）
+        self.waiting = None             # 重试之前等着的那几秒里一直叫
         self.already_downloaded = False
         self.locked_formats = ''
         self.warnings = []              # 内核的警告（最多留几条）：解析失败时和原始报错一起写进日志
@@ -69,7 +70,7 @@ def _find_js_runtimes(verify=True):
     for name in ('deno', 'node', 'bun'):
         if name in runtimes:
             continue
-        bundled = os.path.join(ROOT, 'runtime', f'{name}.exe')
+        bundled = os.path.join(ROOT, 'runtime', exe_name(name))
         if os.path.isfile(bundled):
             runtimes[name] = {'path': bundled}
         elif shutil.which(name):
@@ -111,9 +112,23 @@ def ensure_js_runtime(url, settings, status=None, log=None):
 
 def _retry_sleep(n):
     """下载断了以后第 n+1 次重试前等几秒：1、2、4、8，之后每次 10 秒（10 次重试共等 75 秒）。
-    以前不等、立刻连试 10 次：电脑刚从睡眠中醒来、Wi-Fi 还没连上时一两秒就试完了，任务直接变成「失败」。
-    最多等 10 秒：等的时候点「暂停」要等这一下过去才生效。"""
+    以前不等、立刻连试 10 次：电脑刚从睡眠中醒来、Wi-Fi 还没连上时一两秒就试完了，任务直接变成「失败」。"""
     return min(10, 2 ** n)
+
+
+def rest_until_stopped(opts, stopped, waiting=None):
+    """下载断了、等几秒再试的那一下（最多 10 秒），点暂停、取消要马上停，不能等它过去。
+    yt-dlp 问要等几秒时，在这里等完，告诉它不用等了。waiting()：等的时候一直叫，卡片上说一声正在重试"""
+    def rest(n):
+        end = time.monotonic() + core._retry_sleep(n)
+        while (left := end - time.monotonic()) > 0:
+            if stopped():
+                raise core.yt().DownloadCancelled()
+            if waiting:
+                waiting()
+            time.sleep(min(0.1, left))
+        return 0
+    opts['retry_sleep_functions'] = {**(opts.get('retry_sleep_functions') or {}), 'http': rest, 'fragment': rest}
 
 
 # 下载完把「xxx.part」改成正式文件名、删掉临时文件时，Windows 上常被杀毒软件 / 搜索索引 / 资源管理器生成缩略图
@@ -146,8 +161,11 @@ def base_options(settings, logger):
         opts['file_access_retries'] = len(core._FILE_RETRY_WAIT)
         opts['retry_sleep_functions']['file_access'] = _file_retry_sleep
     ff = ffmpeg_dir()
+    executable = ffmpeg_executable()
+    if os.path.isabs(executable):
+        # 指定实际文件。打包版就算丢了自带的工具，也不去工作目录找同名程序。
+        opts['ffmpeg_location'] = executable
     if ff:
-        opts['ffmpeg_location'] = ff
         # yt-dlp 的片段下载只在 PATH 里找 ffmpeg（不认 ffmpeg_location），把自带的加到本进程 PATH 前面
         if ff not in os.environ.get('PATH', '').split(os.pathsep):
             os.environ['PATH'] = ff + os.pathsep + os.environ.get('PATH', '')
