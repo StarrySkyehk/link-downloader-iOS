@@ -219,6 +219,8 @@ def _phone_formats(info):
 def _phone_options(info):
     """iOS 版的清晰度列表：MP4 容器配 AAC 音轨，过滤掉需要 ffmpeg 转换的选项（GIF 由 Swift GifMaker 制作，M4A 由 AVAssetExportSession 提取）。"""
     core = _core
+    if core.is_novel(info):
+        return info, core.build_options(info)
     info = _phone_formats(info)
     formats = info.get('formats') or []
     main = [f for f in formats if f.get(_CONTAINER) != 'webm']
@@ -462,7 +464,7 @@ def _video_result(info, url, s, logger, probe=True):
         _infos[key] = (info, options)
         if col:
             _cols[key] = col
-    human, autos = core.pick_subtitles(info, 'zh_orig')
+    human, autos = ([], []) if core.is_novel(info) else core.pick_subtitles(info, 'zh_orig')
     subs = [core.sub_name(x) for x in human] + [core.sub_name(x, True) for x in autos]
     hist = []
     try:
@@ -495,6 +497,7 @@ def _video_result(info, url, s, logger, probe=True):
         'history': hist,
         'collection': _col_summary(col),
         'gallery': core.gallery_summary(info) if core.is_gallery(info) else '',
+        'novel': core.novel_summary(info) if core.is_novel(info) else '',
         'images': [[it['i'], it['thumb'], it['live'], it['url']] for it in core.gallery_items(info)]
         if core.is_gallery(info) else [],
         'options': [{'label': o.label, 'tag': o.tag, 'kind': o.kind, 'size': o.size, 'res': o.res,
@@ -701,13 +704,14 @@ def download(key, index, out_dir, token, want_subs=True, pick=''):
     got = -1
     idle = tries = stuck = 0
     since = time.monotonic()
+    speeds = {}
     while i < len(cands):
         cand = cands[i]
         frag.next_round()
         try:
             if callback.is_cancelled():
                 raise _Cancelled()
-            files, nodes = _download_option(info, cand, out_dir, callback, frag, plain=stuck > 1)
+            files, nodes = _download_option(info, cand, out_dir, callback, frag, plain=stuck > 1, known=speeds)
         except _Cancelled:
             _halfway[out_dir] = i, frag
             return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
@@ -715,6 +719,8 @@ def download(key, index, out_dir, token, want_subs=True, pick=''):
             return json.dumps({'error': '原来的进度无法核实，请确认后重新下载。', 'restart': True}, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
             now = time.monotonic()
+            if not isinstance(e, fastdl.Starved):
+                speeds = {}
             if callback.top > got:
                 idle = 0 if callback.top else idle
                 got, tries, stuck, since = callback.top, 0, 0, now
@@ -768,7 +774,7 @@ def download(key, index, out_dir, token, want_subs=True, pick=''):
             if i < len(cands):
                 _clear_dir(out_dir)
                 callback.restart(f'换成 {cands[i].tag} 重试')
-                frag, got, tries, stuck = core.fragfix.FragState(), -1, 0, 0
+                frag, got, tries, stuck, speeds = core.fragfix.FragState(), -1, 0, 0, {}
             continue
         if info.get('extractor_key') == 'Twitter':
             from app import extractors
@@ -883,6 +889,7 @@ def _refresh_info(key, opt, callback, strict=False):
     try:
         o = core.base_options(_settings(), core._Logger())
         o['writesubtitles'] = True
+        o['vd_want'] = [fid for fid, _ in opt.streams]
         new = core.yt().YoutubeDL.sanitize_info(fastdl.cancellable(
             lambda: core.extract(o, url, again=lambda _text: not callback.is_cancelled()), callback.is_cancelled), True)
         if new.get('_type') == 'playlist' or not new.get('formats'):
@@ -994,7 +1001,7 @@ def _clear_dir(path):
             pass
 
 
-def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
+def _download_option(info, opt, out_dir, callback, frag=None, plain=True, known=None):
     core = _core
     from app import fastdl
     s = _settings()
@@ -1006,7 +1013,7 @@ def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
     done = {fid: _on_disk(fid, out_dir) for fid, _ in streams}
     last = [0.0]
     data_at = [0.0]
-    nodes_known = {}
+    known = {} if known is None else known
 
     def stage_of(fid):
         ids = [f for f, _ in streams]
@@ -1041,7 +1048,7 @@ def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
                     totals[fid] = t_
                 callback.on_progress(sum(done.values()), sum(totals.values()), sp, stage_of(fid))
             try:
-                path, node = _fast_download(info, f, fid, out_dir, callback, on_prog, nodes_known,
+                path, node = _fast_download(info, f, fid, out_dir, callback, on_prog, known,
                                             lambda text: callback.on_progress(sum(done.values()), sum(totals.values()), 0, text))
                 files.append(path)
                 nodes.append(node)
@@ -1167,9 +1174,18 @@ def _clip_failed(e, info):
 
 
 def _clip_reader(key, opt, info, f, callback):
-    from app import clip
+    from app import clip, fastdl
     core = _core
-    ydl = core.new_ydl(dict(core.base_options(_settings(), core._Logger()), vd_cancel_http=lambda: r.closed or callback.is_cancelled()))
+
+    class Pace(fastdl.Pace):
+        def heard(self, now):
+            if self._told:
+                callback.on_retry('')
+            super().heard(now)
+
+    ydl = core.new_ydl(dict(core.base_options(_settings(), core._Logger()),
+                            vd_cancel_http=lambda: r.closed or callback.is_cancelled(),
+                            vd_pace=Pace(), vd_on_stall=lambda: callback.on_retry('网络没有反应，正在重新连接')))
 
     def urls(x):
         return (x.get('url_candidates') or [x['url']]) if x else []
@@ -1613,7 +1629,7 @@ _SITE_NAMES = {'youtube.com': 'YouTube', 'tiktok.com': 'TikTok', 'x.com': 'X', '
                'instagram.com': 'Instagram', 'facebook.com': 'Facebook', 'vimeo.com': 'Vimeo',
                'bilibili.com': 'B站', 'douyin.com': '抖音', 'kuaishou.com': '快手', 'twitch.tv': 'Twitch',
                'reddit.com': 'Reddit', 'nicovideo.jp': 'niconico', 'weibo.com': '微博', 'xiaohongshu.com': '小红书',
-               'tencent.com': '腾讯元宝'}
+               'pixiv.net': 'Pixiv', 'tencent.com': '腾讯元宝'}
 
 
 def _site_of(domain):
@@ -1920,6 +1936,8 @@ def app_download(rel, folder, token, mirror=True):
         return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
     except app_update.BadPackage as e:
         return json.dumps({'error': str(e), 'bad': True}, ensure_ascii=False)
+    except fastdl.Starved:
+        return json.dumps({'error': '一直收不到剩下的数据（网太慢，或者服务器不给）。过一会儿点「重试」会接着下，或者用浏览器下载'}, ensure_ascii=False)
     except fastdl.DownloadFailed as e:
         page = str(e) == fastdl.PAGE_TEXT
         return json.dumps({'error': '收到的是一个网页，不是安装包。公共 Wi-Fi 要先在浏览器里登录，登录好再点「重试」' if page else str(e)},

@@ -79,6 +79,7 @@ final class TgItem: ObservableObject, Identifiable {
     let width: Int
     let height: Int
     let date: Int64
+    let protected: Bool
     let thumb: UIImage?
 
     @Published var checked: Bool = false
@@ -98,6 +99,7 @@ final class TgItem: ObservableObject, Identifiable {
         self.kind = (dict["kind"] as? String) ?? "file"
         let n = (dict["name"] as? String) ?? ""
         self.name = n
+        self.protected = (dict["protected"] as? Bool) ?? false
         let t = (dict["title"] as? String) ?? ""
         self.title = t.isEmpty ? (n.isEmpty ? "文件 #\(parsedId)" : n) : t
         self.caption = (dict["caption"] as? String) ?? ""
@@ -463,13 +465,14 @@ final class TgModel: ObservableObject {
 
     func setAll(_ s: TgShare, _ on: Bool) {
         for item in s.visible() {
-            if !on || item.state != "done" {
+            if !on || (item.state != "done" && !item.protected) {
                 item.checked = on
             }
         }
     }
 
     func only(_ s: TgShare, item: TgItem) {
+        guard !item.protected else { return }
         s.byId.values.forEach { $0.checked = false }
         item.checked = true
     }

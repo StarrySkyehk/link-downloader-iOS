@@ -228,22 +228,28 @@ private struct TgItemRow: View {
     @Environment(\.typo) private var typo
 
     var body: some View {
-        let dim = (item.state == "done" || item.state == "queued")
+        let dim = (item.state == "done" || item.state == "queued" || item.protected)
         HStack(spacing: 10) {
             Button {
-                item.checked.toggle()
+                if !item.protected { item.checked.toggle() }
             } label: {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(item.checked ? P.primary : Color.clear)
-                        .frame(width: 18, height: 18)
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .stroke(item.checked ? P.primary : P.borderStrong, lineWidth: 1.5)
-                        .frame(width: 18, height: 18)
-                    if item.checked { LIcon("check", tint: P.onPrimary, size: 12) }
+                    if item.protected {
+                        LIcon("lock", tint: P.text4, size: 15)
+                    } else {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(item.checked ? P.primary : Color.clear)
+                            .frame(width: 18, height: 18)
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(item.checked ? P.primary : P.borderStrong, lineWidth: 1.5)
+                            .frame(width: 18, height: 18)
+                        if item.checked { LIcon("check", tint: P.onPrimary, size: 12) }
+                    }
                 }
+                .frame(width: 18, height: 18)
             }
             .buttonStyle(.plain)
+            .disabled(item.protected)
 
             ZStack {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -278,7 +284,9 @@ private struct TgItemRow: View {
                     if !meta.isEmpty {
                         Text(meta).font(typo.sans(11.5)).foregroundColor(P.text3).lineLimit(1)
                     }
-                    if item.state == "done" {
+                    if item.protected {
+                        Text("禁止保存").font(typo.sans(11.5, weight: .medium)).foregroundColor(P.text4)
+                    } else if item.state == "done" {
                         Text("已下载").font(typo.sans(11.5, weight: .medium)).foregroundColor(P.ok)
                     } else if item.state == "queued" {
                         Text("已加入下载").font(typo.sans(11.5, weight: .medium)).foregroundColor(P.brand)
@@ -290,7 +298,7 @@ private struct TgItemRow: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
         .onTapGesture {
-            item.checked.toggle()
+            if !item.protected { item.checked.toggle() }
         }
         .contextMenu {
             let msgUrl = share.messageUrl(item)

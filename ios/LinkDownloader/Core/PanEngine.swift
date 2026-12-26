@@ -101,7 +101,7 @@ final class PanEngine: ObservableObject {
         stopping = false
         let dataDir = StorageManager.panDataDir.path
         let dlDir = StorageManager.panDownloadRootURL.path
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.7"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.8"
         let keyHex = PanKey.getHex() ?? ""
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -253,15 +253,7 @@ final class PanEngine: ObservableObject {
             tasksLoaded = false
             if let d = payload as? [String: Any] {
                 if let s = d["settings"] as? [String: Any] { settings = s }
-                var warnings: [String] = []
-                if let lw = d["loginWarning"] as? String, !lw.isEmpty { warnings.append(lw) }
-                if let cl = d["cleanup"] as? [String: Any] {
-                    let retained = (cl["retained"] as? NSNumber)?.intValue ?? 0
-                    if retained > 0 {
-                        warnings.append("有 \(retained) 个临时转存副本无法确认归属，已保留，请在网盘中核对")
-                    }
-                }
-                startupWarning = warnings.joined(separator: "；")
+                startupWarning = (d["loginWarning"] as? String) ?? ""
             }
             call("listTasks") { [weak self] r, e in
                 guard let self else { return }

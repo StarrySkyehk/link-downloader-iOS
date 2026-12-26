@@ -57,12 +57,13 @@ mkdir -p "$PYCORE_DIR/app/core" "$PYCORE_DIR/app/fonts"
 CORE_FILES=(
   __init__.py app_update.py bili_lists.py bilibili.py browser.py clip.py
   cloud_guide.py collection.py comment_page.py comments.py config.py
-  core_update.py danmaku.py details.py douyin_comments.py douyin_posts.py
-  explain.py extractors.py fastdl.py fastfd.py ffdl.py ffmpeg_runner.py
-  ffprog.py fmt.py fragfix.py fsutil.py gdrive.py gif.py help_guide.py
-  history.py login_check.py logsafe.py motion_photo.py page_sniff.py
-  proc_job.py render_files.py runtime_update.py secure_store.py site_login.py
-  sniffer.py song_tags.py stdio.py task_files.py webpage.py
+  core_update.py danmaku.py details.py douyin_comments.py douyin_detail.py
+  douyin_posts.py explain.py extractors.py fastdl.py fastfd.py ffdl.py
+  ffmpeg_runner.py ffprog.py fmt.py fragfix.py fsutil.py gdrive.py gif.py
+  help_guide.py history.py login_check.py logsafe.py motion_photo.py
+  page_sniff.py pixiv.py pixiv_lists.py pixiv_novel.py proc_job.py
+  render_files.py runtime_update.py secure_store.py site_login.py sniffer.py
+  song_tags.py stdio.py task_files.py webpage.py
 )
 for f in "${CORE_FILES[@]}"; do
   cp "$ROOT_DIR/app/$f" "$PYCORE_DIR/app/$f"

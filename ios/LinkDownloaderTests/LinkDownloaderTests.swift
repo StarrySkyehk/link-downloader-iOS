@@ -350,4 +350,42 @@ final class LinkDownloaderTests: XCTestCase {
 
         eng.stop()
     }
+
+    func testVersion298Features() async throws {
+        // TgItem protected flag (v2.9.8 protocol.json tgScan schema)
+        let protItem = TgItem(dict: ["id": "43", "kind": "video", "title": "Protected", "size": 512, "protected": true])
+        XCTAssertTrue(protItem.protected)
+        let normalItem = TgItem(dict: ["id": "42", "kind": "video", "title": "Sample", "size": 1024])
+        XCTAssertFalse(normalItem.protected)
+
+        // PanEngine ready event clears startupWarning when loginWarning is empty
+        let eng = PanEngine.shared
+        eng.start()
+        let deadline = Date().addingTimeInterval(15)
+        while !eng.alive && eng.error.isEmpty && Date() < deadline {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(eng.alive, "PanEngine failed to start: \(eng.error)")
+        let prevWarn = eng.startupWarning
+        defer {
+            eng.startupWarning = prevWarn
+            eng.stop()
+        }
+        eng.startupWarning = "stale warning"
+        eng.handleEventLine(#"{"event":"ready","data":{"version":"1.1.0","settings":{},"loginWarning":""}}"#)
+        XCTAssertEqual(eng.startupWarning, "")
+        eng.handleEventLine(#"{"event":"cleanupWarning","data":{"provider":"quark","pending":0,"retained":1}}"#)
+        XCTAssertTrue(eng.startupWarning.contains("夸克网盘"))
+
+        // Refactored app/core package & new v2.9.8 modules initialize cleanly
+        try await Task.detached(priority: .userInitiated) {
+            try PyBridge.shared.ensureInitialized()
+        }.value
+        let info = await Task.detached { PyBridge.shared.coreInfo() }.value
+        XCTAssertFalse(((info["version"] as? String) ?? "").isEmpty)
+        let help = await Task.detached { PyBridge.shared.helpJSON() }.value
+        let guide = AppViewModel.parseHelpGuide(help)
+        XCTAssertFalse(guide.steps.isEmpty)
+        XCTAssertFalse(guide.faq.isEmpty)
+    }
 }
